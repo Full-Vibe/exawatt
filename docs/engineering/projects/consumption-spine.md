@@ -1967,6 +1967,55 @@ launch of this worktree against its own dev server in the community data
 namespace (never the installed app's), with the real Claude, Codex and Google
 reads, screenshots recorded in the landing report.
 
+### Every pass on a thread of its own (landed 2026-12-23)
+
+**Outcome: Electron main no longer reads or parses a corpus byte.** Each
+pass runs on a worker thread (`electron/main/consumption/scan-thread.ts`
+starts `scan-worker.ts`, which runs core's `runConsumptionPass`), and main
+merges the pass's ordered messages, each bounded by one read chunk's parse.
+Results are the same: on a frozen corpus the settled snapshots of both builds
+hashed alike, cold and after a relaunch, at the default and the longest
+retention.
+
+**Measured** in Electron 43.8.3's main process, three alternating cold passes
+per build over one frozen corpus (3.28 GB read, 1,191 files, 29,191 retained
+samples), throwaway profiles, the Mac held awake:
+
+| Cold pass           | On main's thread | On its own thread |
+| ------------------- | ---------------- | ----------------- |
+| Main thread CPU     | 13.4 to 13.8 s   | 0.36 to 0.38 s    |
+| Whole process CPU   | 18.6 to 19.2 s   | 16.4 to 17.9 s    |
+| Wall clock          | 14.7 to 15.4 s   | 13.9 to 15.2 s    |
+| Longest main stall  | 32 to 35 ms      | 10 to 29 ms       |
+| Peak process memory | 450 to 459 MB    | 430 to 465 MB     |
+
+The gain is main's CPU, not a faster scan. An incremental pass costs the same
+on main (0.04 to 0.05 s) and about 0.1 s more CPU in the process, for starting
+its thread. Time a scan only with the Mac held awake (`caffeinate -i -s`):
+macOS Maintenance Sleep added minutes to some runs of both builds.
+
+**How a pass ends.** The stream closes with exactly one `end`, after every
+source has stopped. It carries each finished source's coverage, so an
+unreadable folder still reads as incomplete rather than empty (BUG-364), and a
+failure's name and code, never its message, which can hold a path. A thread
+that cannot load, throws, exits or runs out of memory ends the stream the same
+way: the pass fails, main goes on, and the next pass resumes from the last
+file whose mark arrived. In the packaged app the thread loads from inside
+`app.asar`; quit, SIGTERM, SIGHUP and SIGKILL during a first scan each left no
+process behind, and the next launch finished the scan with the same samples.
+A main thread blocked for a whole pass held the queued messages at 423 MB for
+the process.
+
+**Held by** `scanner-service.test.ts` ("the pass thread"): the production
+launcher's pass serves the same snapshot as a pass on the test's thread, an
+unreadable folder included, while main's `fs` sees no corpus path, and a
+control proves the detector sees a pass that does run on main; cancel, dispose
+and each way a thread can die. Core's `consumption-incremental.test.ts` pins
+the stream: each file's samples before its watermark, one end, one message per
+read chunk. `scripts/consumption-scan-eval.mjs` fails if main's thread spends a
+quarter of a cold pass's CPU. Tests that need a filesystem double run the pass
+on their own thread through the same channel (`scan-pass.test-support.ts`).
+
 ## 9. Open questions for the operator
 
 1. **Cold-scan cost** (§5) — RESOLVED 2026-08-10 by the E5 scanner: the first

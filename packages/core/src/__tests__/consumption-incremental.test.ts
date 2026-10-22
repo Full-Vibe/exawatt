@@ -19,6 +19,10 @@ import type {
   ConsumptionWatermark,
 } from '../consumption/ports';
 import { scanConsumption } from '../consumption/scan';
+import {
+  runConsumptionPass,
+  type ConsumptionPassMessage,
+} from '../consumption/scan-pass';
 import { mergeSamples, totalTokens } from '../consumption/merge';
 import {
   MIN_RATE_SPAN_MS,
@@ -487,9 +491,13 @@ describe('derivePlanWindowRates', () => {
     const rates = derivePlanWindowRates([
       obs({ ...weekly, observedAtMs: at, usedPercent: 0 }),
       obs({ ...weekly, observedAtMs: at + 10 * HOUR, usedPercent: 20 }),
-      obs({ ...weekly, observedAtMs: at + 10 * HOUR + 15 * 60_000, usedPercent: 25 }),
+      obs({
+        ...weekly,
+        observedAtMs: at + 10 * HOUR + 15 * 60_000,
+        usedPercent: 25,
+      }),
     ]);
-    const cycle = 25 / (10.25);
+    const cycle = 25 / 10.25;
     expect(rates[planWindowKey(obs(weekly))]).toBeCloseTo(cycle, 5);
   });
 
@@ -567,5 +575,102 @@ describe('scanConsumption window observations', () => {
     );
 
     expect(scan.windowObservations).toHaveLength(observations.length);
+  });
+});
+
+/**
+ * The pass a worker thread runs, as the stream its consumer merges.
+ * Order is what the persisting consumer relies on, and chunk granularity is
+ * what keeps each message's merge bounded.
+ */
+describe('the pass stream', () => {
+  const request = (maxChunkBytes: number) => ({
+    claudeRoot: '/root/claude',
+    codexRoot: '/root/codex',
+    grokRoot: '/root/grok',
+    watermarks: {},
+    reread: [],
+    maxChunkBytes,
+  });
+
+  async function stream(maxChunkBytes: number) {
+    const messages: ConsumptionPassMessage[] = [];
+    const fileSystem = new BoundedMemoryFileSystem(ALL_FIXTURES);
+    await runConsumptionPass(fileSystem, request(maxChunkBytes), message =>
+      messages.push(message)
+    );
+    return { messages, reads: fileSystem.reads.length };
+  }
+
+  it('streams the same corpus as one scan, each file before its watermark, then ends once', async () => {
+    const { messages } = await stream(64);
+    const whole = await scanConsumption(
+      adapters(),
+      new BoundedMemoryFileSystem(ALL_FIXTURES)
+    );
+
+    const ends = messages.filter(m => m.kind === 'end');
+    expect(ends).toEqual([messages[messages.length - 1]]);
+    expect(ends[0]).toMatchObject({ failure: null });
+
+    const streamed = messages.flatMap(m =>
+      m.kind === 'samples' ? m.samples : []
+    );
+    expect(sortedKeys(mergeSamples(streamed).samples)).toEqual(
+      sortedKeys(whole.samples)
+    );
+
+    // No sample arrives after the watermark that certifies its file.
+    const certified = new Set<string>();
+    for (const message of messages) {
+      if (message.kind === 'file-scanned') certified.add(message.mark.path);
+      if (message.kind !== 'samples') continue;
+      for (const sample of message.samples) {
+        expect(certified.has(sample.sourceFile ?? '')).toBe(false);
+      }
+    }
+  });
+
+  it('a source that throws ends the stream only after its siblings, by name and never by message', async () => {
+    const real = new BoundedMemoryFileSystem(ALL_FIXTURES);
+    const messages: ConsumptionPassMessage[] = [];
+    await runConsumptionPass(
+      {
+        listFiles: async root => {
+          if (root === '/root/claude') {
+            throw Object.assign(new RangeError('/root/claude/private'), {
+              code: 'ERR_FIXTURE',
+            });
+          }
+          return real.listFiles(root);
+        },
+        readFrom: (path, from, max) => real.readFrom(path, from, max),
+      },
+      request(64),
+      message => messages.push(message)
+    );
+
+    expect(messages.some(m => m.kind === 'samples')).toBe(true);
+    const ends = messages.filter(m => m.kind === 'end');
+    expect(ends).toEqual([messages[messages.length - 1]]);
+    expect(ends[0].failure).toEqual({
+      name: 'RangeError',
+      code: 'ERR_FIXTURE',
+    });
+    expect(ends[0].sources.map(result => result.source)).toEqual([
+      'codex',
+      'grok',
+    ]);
+  });
+
+  it('posts samples per read chunk, never per corpus', async () => {
+    const small = await stream(64);
+    const samplesMessages = small.messages.filter(m => m.kind === 'samples');
+    // Every message is one read's parse: there are never more than reads,
+    // and a corpus of a few files arrives as many messages.
+    expect(samplesMessages.length).toBeLessThanOrEqual(small.reads);
+    expect(samplesMessages.length).toBeGreaterThan(
+      Object.keys(ALL_FIXTURES).length
+    );
   });
 });

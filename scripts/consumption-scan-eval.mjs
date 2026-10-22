@@ -61,11 +61,13 @@ async function dirBytes(dir) {
   return total;
 }
 
-class HeapWatch {
+/** Peak of the whole process: a pass's heap is its own thread's, and
+ *  `heapUsed` reads only this one's. */
+class MemoryWatch {
   constructor() {
     this.peak = 0;
     this.timer = setInterval(() => {
-      this.peak = Math.max(this.peak, process.memoryUsage().heapUsed);
+      this.peak = Math.max(this.peak, process.memoryUsage.rss());
     }, 50);
     this.timer.unref();
   }
@@ -90,20 +92,26 @@ try {
   console.log('[consumption-scan-eval] COLD first scan (real corpus)');
   gcNow();
   const heapBefore = process.memoryUsage().heapUsed;
-  const watch = new HeapWatch();
+  const rssBefore = process.memoryUsage.rss();
+  const watch = new MemoryWatch();
   const cold = new ConsumptionScannerService({
     stateDir,
     watch: false,
     initialDelayMs: 0,
   });
+  const cpuMs = usage => (usage.user + usage.system) / 1_000;
+  const processCpu0 = process.cpuUsage();
+  const mainCpu0 = process.threadCpuUsage();
   const t0 = performance.now();
   await cold.snapshot(); // starts the background scan
   await cold.settle();
   const coldWallMs = performance.now() - t0;
+  const mainCpuMs = cpuMs(process.threadCpuUsage(mainCpu0));
+  const processCpuMs = cpuMs(process.cpuUsage(processCpu0));
   const tAssemble = performance.now();
   const snapshot = await cold.snapshot();
   const assembleMs = performance.now() - tAssemble;
-  const heapPeak = watch.stop();
+  const peakDelta = watch.stop() - rssBefore;
   gcNow();
   const heapAfter = process.memoryUsage().heapUsed;
   const DAY_MS = 24 * 3_600_000;
@@ -120,7 +128,8 @@ try {
 
   console.log(`  wall clock        ${fmtMs(coldWallMs)}   (baseline inline scan: ${fmtMs(BASELINE.wallMs)})`);
   console.log(`  bytes read        ${(d.bytesRead / 1e9).toFixed(2)} GB (baseline ${BASELINE.gigabytesRead} GB)`);
-  console.log(`  heap peak         ${fmtMB(heapPeak)}   (baseline delta ~${BASELINE.heapMB} MB)`);
+  console.log(`  main thread CPU   ${fmtMs(mainCpuMs)} of the process's ${fmtMs(processCpuMs)}`);
+  console.log(`  memory peak       ${fmtMB(peakDelta)} over the start (baseline heap delta ~${BASELINE.heapMB} MB)`);
   console.log(`  heap resident     ${fmtMB(Math.max(0, heapAfter - heapBefore))} after GC`);
   console.log(`  files / samples   ${d.filesSeen} files -> ${snapshot.samples.length} samples (${d.duplicatesMerged} duplicates merged)`);
   console.log(`  plan windows      ${snapshot.planWindows.length} live buckets, ${snapshot.discardedDegenerateWindows} degenerate discarded, ${snapshot.windowObservations.length} history points`);
@@ -164,8 +173,15 @@ try {
   );
   check(
     'transient peak stays far below the corpus size',
-    mb(heapPeak) < 1_024 && heapPeak < d.bytesRead / 4,
-    `${fmtMB(heapPeak)} peak`
+    mb(peakDelta) < 1_024 && peakDelta < d.bytesRead / 4,
+    `${fmtMB(peakDelta)} peak`
+  );
+  // The pass runs on a thread of its own; what is left on this one is the
+  // merge. A pass back on main's thread is nearly all of the CPU.
+  check(
+    "main's thread merges and does not scan",
+    mainCpuMs < processCpuMs / 4,
+    `${fmtMs(mainCpuMs)} of ${fmtMs(processCpuMs)}`
   );
 
   /* ------------------------------------------------------------ warm */

@@ -14,6 +14,7 @@ import type {
   ConsumptionChunk,
   ConsumptionFileSystem,
   ConsumptionListing,
+  ConsumptionPassMessage,
   ConsumptionUpdatedEvent,
 } from '@exawatt/core';
 import {
@@ -29,6 +30,8 @@ import {
   CLAUDE_ORDINARY_JSONL,
 } from '../../../packages/core/src/__tests__/consumption-fixtures';
 import { configureJsonStoreDiagnostics } from '../atomic-json-file';
+import { inThreadPassLauncher } from './scan-pass.test-support';
+import { launchPassThread } from './scan-thread';
 import { ConsumptionScannerService } from './scanner-service';
 import { ConsumptionStateStore } from './state-store';
 
@@ -236,6 +239,8 @@ function makeService(
     // wider than the default sample retention (BUG-032), so these tests widen
     // it explicitly; retention itself is asserted in its own test below.
     sampleHorizonMs: CONSUMPTION_SAMPLE_MAX_HORIZON_MS,
+    // From source on this thread; `the pass thread` below runs real ones.
+    launchPass: inThreadPassLauncher(),
     ...overrides,
   });
   services.push(service);
@@ -559,7 +564,7 @@ describe('a usage folder that cannot be read (BUG-364)', () => {
       const recorded: Array<[string, Record<string, unknown> | undefined]> = [];
       const fileSystem = new FullReadCounter();
       const service = makeService({
-        fileSystem,
+        launchPass: inThreadPassLauncher(fileSystem),
         record: (event, fields) => recorded.push([event, fields]),
       });
       await service.snapshot();
@@ -628,7 +633,9 @@ describe('a usage folder that cannot be read (BUG-364)', () => {
         return { fromByte: from, toByte: from + 3, text: 'abc' };
       }
     );
-    const service = makeService({ fileSystem });
+    const service = makeService({
+      launchPass: inThreadPassLauncher(fileSystem),
+    });
     await expect(service.settledSampleView(0)).rejects.toThrow(
       /could not be read completely/
     );
@@ -642,7 +649,9 @@ describe('a usage folder that cannot be read (BUG-364)', () => {
 
   it('drains delayed siblings after rejection and requires a new successful pass', async () => {
     const fileSystem = new NodeConsumptionFileSystem();
-    const service = makeService({ fileSystem });
+    const service = makeService({
+      launchPass: inThreadPassLauncher(fileSystem),
+    });
     await service.settledSampleView(0);
     const original = fileSystem.listFiles.bind(fileSystem);
     let release!: () => void;
@@ -678,7 +687,9 @@ describe('a usage folder that cannot be read (BUG-364)', () => {
   it('refuses a view the file cap cut short', async () => {
     const recorded: Array<[string, Record<string, unknown> | undefined]> = [];
     const service = makeService({
-      fileSystem: new NodeConsumptionFileSystem({ maxFiles: 1 }),
+      launchPass: inThreadPassLauncher(
+        new NodeConsumptionFileSystem({ maxFiles: 1 })
+      ),
       record: (event, fields) => recorded.push([event, fields]),
     });
     await service.snapshot();
@@ -752,7 +763,9 @@ describe('cancellation', () => {
   }
 
   it('cancel keeps completed work, reads phase idle, and a later pass finishes the job', async () => {
-    const service = makeService({ fileSystem: new SlowFileSystem(60) });
+    const service = makeService({
+      launchPass: inThreadPassLauncher(new SlowFileSystem(60)),
+    });
     const events: ConsumptionUpdatedEvent[] = [];
     service.onUpdated(event => events.push(event));
     await service.snapshot(); // starts the slow first scan
@@ -835,7 +848,7 @@ describe('state saved before BUG-249', () => {
     await fs.promises.writeFile(grokFile, `${grokLine}\n`);
     const reads = new CountingFileSystem();
 
-    const first = makeService({ fileSystem: reads });
+    const first = makeService({ launchPass: inThreadPassLauncher(reads) });
     await first.snapshot();
     await first.settle();
     const grokKeys = (await first.snapshot()).samples
@@ -868,7 +881,7 @@ describe('state saved before BUG-249', () => {
     for (const failure of ['read', 'cap'] as const) {
       const real = new NodeConsumptionFileSystem();
       const interrupted = makeService({
-        fileSystem: {
+        launchPass: inThreadPassLauncher({
           listFiles: async dir =>
             dir === grokRoot && failure === 'cap'
               ? {
@@ -882,7 +895,7 @@ describe('state saved before BUG-249', () => {
               : real.listFiles(dir),
           readFrom: async (file, from, max) =>
             file === grokFile ? null : real.readFrom(file, from, max),
-        },
+        }),
       });
       await expect(interrupted.settledSampleView(0)).rejects.toThrow(
         /could not be read completely/
@@ -896,7 +909,7 @@ describe('state saved before BUG-249', () => {
     }
     const readsBefore = new Map(reads.fullReads);
 
-    const repaired = makeService({ fileSystem: reads });
+    const repaired = makeService({ launchPass: inThreadPassLauncher(reads) });
     const lost = await repaired.snapshot();
     expect(lost.samples.some(s => s.source === 'grok')).toBe(false);
     await repaired.settle();
@@ -914,13 +927,215 @@ describe('state saved before BUG-249', () => {
       );
     }
 
-    const later = makeService({ fileSystem: reads });
+    const later = makeService({ launchPass: inThreadPassLauncher(reads) });
     await later.snapshot();
     await later.settle();
     const kept = await later.snapshot();
     expect(kept.samples.filter(s => s.source === 'grok')).toHaveLength(1);
     // The repair is recorded: a third launch reads the Grok file no more.
     expect(reads.fullReads.get(grokFile)).toBe(2);
+  });
+});
+
+/**
+ * A fresh profile's first pass reads the operator's whole history, gigabytes
+ * of it on a heavy user's Mac, which on Electron main's thread was tens of
+ * seconds of CPU shared with every IPC reply. The invariant is where the
+ * reading happens, not how long it takes: main's thread never opens, stats or
+ * lists a corpus file. The thread loads core's built runtime (`dist-cjs`),
+ * which the type-check and `electron:compile` rebuild.
+ */
+describe('the pass thread', () => {
+  /** Every corpus path main's own `fs` is asked about while `run` runs. */
+  async function corpusTouchesOnMain(run: () => Promise<void>) {
+    const touched: string[] = [];
+    const inCorpus = (p: unknown) => {
+      const file = typeof p === 'string' ? p : String(p);
+      return [claudeRoot, codexRoot].some(dir => file.startsWith(dir));
+    };
+    const spies = (
+      ['readdir', 'stat', 'lstat', 'open', 'readFile'] as const
+    ).map(name => {
+      const real = fs.promises[name].bind(fs.promises) as (
+        ...args: unknown[]
+      ) => Promise<unknown>;
+      return vi.spyOn(fs.promises, name).mockImplementation((async (
+        p: unknown,
+        ...rest: unknown[]
+      ) => {
+        if (inCorpus(p)) touched.push(`${name} ${String(p)}`);
+        return real(p, ...rest);
+      }) as never);
+    });
+    try {
+      await run();
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+    return touched;
+  }
+
+  /** Everything a pass decides, without when it ran. */
+  async function scanned(service: ConsumptionScannerService) {
+    await service.snapshot();
+    await service.settle();
+    const {
+      generatedAtMs: _generated,
+      scanState: { lastScanAt: _at, revision: _revision, ...scanState },
+      samples,
+      ...rest
+    } = await service.snapshot();
+    return {
+      ...rest,
+      scanState,
+      samples: samples.sort((left, right) =>
+        left.idempotencyKey < right.idempotencyKey ? -1 : 1
+      ),
+    };
+  }
+
+  /** A pass thread whose body is `source`, with `port` and `request` bound. */
+  async function threadRunning(source: string) {
+    const entry = path.join(root, 'pass-thread.cjs');
+    await fs.promises.writeFile(
+      entry,
+      `const { parentPort: port, workerData: request } = require('worker_threads');\n${source}`
+    );
+    return (request: Parameters<typeof launchPassThread>[0]) =>
+      launchPassThread(request, entry);
+  }
+
+  it("reads the whole corpus without main's thread touching a corpus file", async () => {
+    // A folder that cannot be read has to cross the thread too (BUG-364).
+    const locked = path.join(claudeRoot, '-w-locked');
+    await fs.promises.mkdir(locked);
+    await fs.promises.chmod(locked, 0o000);
+    try {
+      // Control: the same detector sees a pass that runs on this thread, so
+      // an empty result below is the pass's absence, not a blind detector.
+      let onThisThread: unknown;
+      const touchedInThread = await corpusTouchesOnMain(async () => {
+        onThisThread = await scanned(makeService());
+      });
+      expect(touchedInThread.length).toBeGreaterThan(0);
+
+      stateDir = path.join(root, 'state-worker');
+      let viaPassThread: Awaited<ReturnType<typeof scanned>> | undefined;
+      const touched = await corpusTouchesOnMain(async () => {
+        // The production launcher: no `launchPass`, so a worker thread.
+        viaPassThread = await scanned(makeService({ launchPass: undefined }));
+      });
+      expect(touched).toEqual([]);
+      expect(viaPassThread!.samples.length).toBeGreaterThan(0);
+      expect(viaPassThread).toEqual(onThisThread);
+    } finally {
+      await fs.promises.chmod(locked, 0o700);
+    }
+  });
+
+  it('stops at the next boundary when asked to cancel', async () => {
+    const pass = launchPassThread({
+      claudeRoot,
+      codexRoot,
+      grokRoot: path.join(root, 'grok-sessions'),
+      watermarks: {},
+      reread: [],
+      maxChunkBytes: 64,
+    });
+    try {
+      const ended = new Promise<ConsumptionPassMessage>(resolve =>
+        pass.onMessage(message => {
+          if (message.kind === 'end') resolve(message);
+        })
+      );
+      pass.cancel();
+      expect(await ended).toMatchObject({
+        failure: null,
+        sources: expect.arrayContaining([
+          expect.objectContaining({ aborted: true }),
+        ]),
+      });
+    } finally {
+      pass.close();
+    }
+  });
+
+  it.each([
+    [
+      'throws',
+      'setImmediate(() => { throw new TypeError("/a/path"); });',
+      'TypeError',
+    ],
+    ['exits', 'process.exit(3);', 'UsageScanThreadExit'],
+    ['cannot load', 'require("./not-in-this-build.js");', 'Error'],
+  ])(
+    'a thread that %s fails its pass, keeps what it merged, and the next pass resumes',
+    async (_how, death, errorName) => {
+      const done = path.join(claudeRoot, '-w-acme', 'sess-claude-1.jsonl');
+      const { size, mtimeMs } = await fs.promises.stat(done);
+      const mark = { path: done, size, mtimeMs, consumedBytes: size };
+      const dying = await threadRunning(
+        `port.postMessage(${JSON.stringify({ kind: 'file-scanned', mark })});\n${death}`
+      );
+      const reads = new Set<string>();
+      const real = new NodeConsumptionFileSystem();
+      const healthy = inThreadPassLauncher({
+        listFiles: dir => real.listFiles(dir),
+        readFrom: (file, from, max) => {
+          reads.add(file);
+          return real.readFrom(file, from, max);
+        },
+      });
+      let passes = 0;
+      const recorded: Array<[string, Record<string, unknown> | undefined]> = [];
+      const service = makeService({
+        launchPass: request => (passes++ === 0 ? dying : healthy)(request),
+        record: (event, fields) => recorded.push([event, fields]),
+      });
+
+      // A pass that died is not a finished scan, so nothing publishes it.
+      await expect(service.settledSampleView(0)).rejects.toThrow(/incomplete/);
+      const failed = await service.snapshot();
+      expect(failed.scanState).toMatchObject({
+        phase: 'idle',
+        firstScanComplete: false,
+        cancelled: false,
+      });
+      const failure = recorded.find(
+        ([event]) => event === 'consumption.pass-failed'
+      );
+      expect(failure?.[1]).toMatchObject({ errorName });
+      expect(JSON.stringify(failure)).not.toContain('/a/path');
+
+      service.rescan();
+      await expect(service.settledSampleView(0)).resolves.toBeDefined();
+      expect(reads.size).toBeGreaterThan(0);
+      expect(reads.has(done)).toBe(false);
+    }
+  );
+
+  it('disposing mid-pass asks the thread to stop and waits for it', async () => {
+    // Ends only when told to: without the cancel, `dispose` never resolves.
+    const obedient = await threadRunning(
+      `port.on('message', () => port.postMessage({ kind: 'end', sources: [], failure: null }));`
+    );
+    let started!: () => void;
+    const running = new Promise<void>(resolve => {
+      started = resolve;
+    });
+    const service = makeService({
+      launchPass: request => {
+        started();
+        return obedient(request);
+      },
+    });
+    await service.snapshot();
+    await running;
+    await service.dispose();
+    expect((await service.snapshot()).scanState).toMatchObject({
+      phase: 'idle',
+      firstScanComplete: false,
+    });
   });
 });
 
@@ -1048,7 +1263,7 @@ describe('sample retention', () => {
       };
       const bounded = makeService({
         sampleHorizonMs: CONSUMPTION_SAMPLE_HORIZON_MS,
-        fileSystem,
+        launchPass: inThreadPassLauncher(fileSystem),
       });
       await bounded.snapshot();
       try {

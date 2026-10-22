@@ -5,11 +5,13 @@
  * measurement (cold scan: 19.3 s wall, ~617 MB heap, 2.66 GB read) retired
  * inline scanning permanently, so this service is built around three rules:
  *
- * 1. **Nothing here ever blocks the workspace.** The first full scan is
- *    explicitly backgrounded and cancellable, reads in bounded chunks (every
- *    chunk boundary is an event-loop turn, so PTY and IPC traffic keeps
- *    flowing), yields between files, and reports progress. `snapshot()` never
- *    waits on scanning — it returns what is known now.
+ * 1. **Nothing here ever blocks the workspace.** Every pass runs on a thread of
+ *    its own (`scan-thread.ts`): main's thread never lists, reads or parses a
+ *    corpus file. It merges the pass's messages, each bounded by one read
+ *    chunk's parse, so its share of a cold scan grows with retained samples
+ *    and files, never with the gigabytes read. Passes are cancellable and
+ *    report progress. `snapshot()` never waits on scanning — it returns what
+ *    is known now.
  * 2. **A byte is read at most once per life of its file.** Per-file
  *    watermarks (offset + size + mtime + Codex session context) persist
  *    across launches in the userData state store; a warm launch loads parsed
@@ -32,10 +34,7 @@
 import * as fsNode from 'fs';
 import {
   CONSUMPTION_SAMPLE_HORIZON_MS,
-  ClaudeConsumptionAdapter,
-  CodexConsumptionAdapter,
   ConsumptionSampleWindow,
-  GrokConsumptionAdapter,
   LIVE_CONSUMPTION_SNAPSHOT_VERSION,
   WindowObservationAccumulator,
   addDiagnostics,
@@ -43,15 +42,12 @@ import {
   derivePlanWindowRates,
   emptyDiagnostics,
   planWindowKey,
-  type ConsumptionDiagnostics,
   type ConsumptionFileProgress,
-  type ConsumptionFileRef,
-  type ConsumptionFileSystem,
   type ConsumptionIncompleteSource,
+  type ConsumptionPassFailure,
+  type ConsumptionPassMessage,
   type ConsumptionSample,
-  type ConsumptionScanOptions,
   type ConsumptionScanState,
-  type ConsumptionSourceAdapter,
   type ConsumptionSourceId,
   type ConsumptionUpdatedEvent,
   type ConsumptionWatermark,
@@ -63,13 +59,17 @@ import {
   type PlanWindowObservation,
 } from '@exawatt/core';
 import {
-  NodeConsumptionFileSystem,
   defaultClaudeConsumptionRoot,
   defaultCodexConsumptionRoot,
   defaultGrokConsumptionRoot,
 } from '@exawatt/core/server';
 import type { ConsumptionScannerLike } from '../consumption-ipc';
 import type { DiagnosticRecorder } from '../diagnostics-log';
+import {
+  launchPassThread,
+  type ConsumptionPassChannel,
+  type ConsumptionPassLauncher,
+} from './scan-thread';
 import {
   CONSUMPTION_STATE_REPAIR_VERSION,
   ConsumptionStateStore,
@@ -93,7 +93,8 @@ export interface ConsumptionScannerServiceOptions {
   claudeRoot?: string;
   codexRoot?: string;
   grokRoot?: string;
-  fileSystem?: ConsumptionFileSystem;
+  /** Where passes run. Defaults to a worker thread per pass. */
+  launchPass?: ConsumptionPassLauncher;
   /** Live read of the durable-Session ↔ provider-conversation index. */
   identities?: () => ProviderIdentityRecord[];
   /** Watch the corpus roots for changes. Default true. */
@@ -105,9 +106,8 @@ export interface ConsumptionScannerServiceOptions {
   /** A snapshot pull older than this kicks an insurance pass. */
   staleAfterMs?: number;
   /**
-   * Chunk bound. 4 MB parses in tens of milliseconds, and every chunk
-   * boundary returns to the event loop, so this is the worst continuous
-   * main-process stall the scan can cause.
+   * Chunk bound: the input behind one `samples` message, and so the most
+   * merge work one message hands main's thread.
    */
   maxChunkBytes?: number;
   /** Files between state-store appends during a pass. */
@@ -140,6 +140,15 @@ function failureFields(error: unknown): Record<string, unknown> {
   };
 }
 
+/** The pass's own account of why it ended early, as the error it was. */
+function passError(failure: ConsumptionPassFailure): Error {
+  const { name, code } = failure;
+  return Object.assign(new Error('Usage scan did not finish'), {
+    name,
+    ...(code === undefined ? {} : { code }),
+  });
+}
+
 /**
  * The store records its own write failures (`store.write-failed`). A write
  * the pass does not wait on must still not become an unhandled rejection.
@@ -147,6 +156,9 @@ function failureFields(error: unknown): Record<string, unknown> {
 function unawaited(write: Promise<void>): void {
   write.catch(() => undefined);
 }
+
+/** How a pass's stream ended. */
+type PassEnd = Extract<ConsumptionPassMessage, { kind: 'end' }>;
 
 interface AppendBuffer {
   samples: ConsumptionSample[];
@@ -159,11 +171,9 @@ function emptyBuffer(): AppendBuffer {
   return { samples: [], observations: [], marks: [], files: 0 };
 }
 
-const yieldLoop = () => new Promise<void>(resolve => setImmediate(resolve));
-
 export class ConsumptionScannerService implements ConsumptionScannerLike {
   private readonly store: ConsumptionStateStore;
-  private readonly fileSystem: ConsumptionFileSystem;
+  private readonly launchPass: ConsumptionPassLauncher;
   private readonly claudeRoot: string;
   private readonly codexRoot: string;
   private readonly grokRoot: string;
@@ -217,6 +227,7 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
   private started = false;
   private ready: Promise<void> | null = null;
   private passAbort: { aborted: boolean } | null = null;
+  private passChannel: ConsumptionPassChannel | null = null;
   private passPromise: Promise<void> | null = null;
   private lastPassEndedMs = 0;
   private scheduled: NodeJS.Timeout | null = null;
@@ -237,8 +248,7 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
     this.store = new ConsumptionStateStore(options.stateDir, {
       sampleHorizonMs: this.resolveSampleHorizonMs,
     });
-    this.fileSystem =
-      options.fileSystem ?? new NodeConsumptionFileSystem({ maxFiles: 50_000 });
+    this.launchPass = options.launchPass ?? launchPassThread;
     this.claudeRoot = options.claudeRoot ?? defaultClaudeConsumptionRoot();
     this.codexRoot = options.codexRoot ?? defaultCodexConsumptionRoot();
     this.grokRoot = options.grokRoot ?? defaultGrokConsumptionRoot();
@@ -357,6 +367,7 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
 
   cancelScan(): void {
     if (this.passAbort) this.passAbort.aborted = true;
+    this.passChannel?.cancel();
   }
 
   onUpdated(listener: (event: ConsumptionUpdatedEvent) => void): () => void {
@@ -531,6 +542,7 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
     const passDiagnostics = { value: emptyDiagnostics() };
     let corpusDuplicates = 0;
     let buffer = emptyBuffer();
+    const streamedMarks: ConsumptionWatermarks = {};
     let contentDirty = false;
     let lastProgressPublish = 0;
     let lastContentBump = this.now();
@@ -554,6 +566,8 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
       );
     };
 
+    // Each handler is one message's merge: bounded by what one read chunk
+    // parsed, never by the corpus.
     const sink = {
       samples: (incoming: ConsumptionSample[]) => {
         for (const sample of incoming) {
@@ -585,14 +599,15 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
           if (retained) buffer.observations.push(retained);
         }
       },
-      fileScanned: (_file: ConsumptionFileRef, mark: ConsumptionWatermark) => {
+      fileScanned: (mark: ConsumptionWatermark) => {
+        streamedMarks[mark.path] = mark;
         buffer.marks.push(mark);
         buffer.files += 1;
         if (buffer.files >= this.appendEveryFiles) flushBuffer();
       },
     };
 
-    const onFileScanned = async (progress: ConsumptionFileProgress) => {
+    const onFileScanned = (progress: ConsumptionFileProgress) => {
       this.progressBySource.set(progress.source, {
         filesSeen: progress.filesSeen,
         filesTotal: progress.filesTotal,
@@ -611,29 +626,31 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
         lastProgressPublish = at;
         this.publish();
       }
-      await yieldLoop();
     };
 
-    const scanOptions: ConsumptionScanOptions = {
-      watermarks: this.watermarks,
-      signal: abort,
-      maxChunkBytes: this.maxChunkBytes,
-      onFileScanned,
-      sink,
+    /** Merges one message; returns the stream's end when this is it. */
+    const receive = (message: ConsumptionPassMessage): PassEnd | null => {
+      switch (message.kind) {
+        case 'samples':
+          sink.samples(message.samples);
+          return null;
+        case 'windows':
+          sink.planWindows(message.windows);
+          return null;
+        case 'file-scanned':
+          sink.fileScanned(message.mark);
+          return null;
+        case 'progress':
+          onFileScanned(message.progress);
+          return null;
+        case 'end':
+          return message;
+      }
     };
-    const adapters: ConsumptionSourceAdapter[] = [
-      new ClaudeConsumptionAdapter(this.claudeRoot),
-      new CodexConsumptionAdapter(this.codexRoot),
-      new GrokConsumptionAdapter(this.grokRoot),
-    ];
 
     // A repair owed by the saved state (BUG-249) re-reads its sources from
     // byte 0: their watermarks certify samples the old store dropped.
     const reread = sourcesOwedReread(this.repairVersion);
-    const rereadOptions: ConsumptionScanOptions = {
-      ...scanOptions,
-      watermarks: {},
-    };
 
     let aborted = false;
     let finished = false;
@@ -641,20 +658,40 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
     const incompleteSources: ConsumptionIncompleteSource[] = [];
     const returnedMarks: ConsumptionWatermarks = {};
     try {
-      // The adapters share a streaming sink. Even after one rejects the pass
-      // owns it until every sibling has stopped writing.
-      const settled = await Promise.allSettled(
-        adapters.map(adapter =>
-          adapter.scan(
-            this.fileSystem,
-            reread.has(adapter.source) ? rereadOptions : scanOptions
-          )
-        )
-      );
-      for (let i = 0; i < settled.length; i += 1) {
-        const outcome = settled[i];
-        if (outcome.status === 'rejected') throw outcome.reason;
-        const result = outcome.value;
+      const channel = this.launchPass({
+        claudeRoot: this.claudeRoot,
+        codexRoot: this.codexRoot,
+        grokRoot: this.grokRoot,
+        watermarks: this.watermarks,
+        reread: [...reread],
+        maxChunkBytes: this.maxChunkBytes,
+      });
+      this.passChannel = channel;
+      // A cancel that landed while the saved scan was being read again.
+      if (abort.aborted) channel.cancel();
+      let end: PassEnd;
+      try {
+        end = await new Promise<PassEnd>((resolve, reject) => {
+          let over = false;
+          channel.onMessage(message => {
+            if (over) return;
+            try {
+              const ended = receive(message);
+              if (!ended) return;
+              over = true;
+              resolve(ended);
+            } catch (error) {
+              // A merge that throws fails this pass, never main.
+              over = true;
+              reject(error);
+            }
+          });
+        });
+      } finally {
+        this.passChannel = null;
+        channel.close();
+      }
+      for (const result of end.sources) {
         passDiagnostics.value = addDiagnostics(
           passDiagnostics.value,
           result.diagnostics
@@ -665,14 +702,15 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
           // Zero files from a root that could not be read says nothing about
           // whether the harness is installed.
           incompleteSources.push({
-            source: adapters[i].source,
+            source: result.source,
             unreadable: result.coverage.unreadable,
             truncated: result.coverage.truncated,
           });
         } else if (result.diagnostics.filesSeen === 0) {
-          emptySources.push(adapters[i].source);
+          emptySources.push(result.source);
         }
       }
+      if (end.failure) throw passError(end.failure);
       finished = true;
     } finally {
       flushBuffer();
@@ -680,9 +718,11 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
       passDiag.duplicatesMerged += corpusDuplicates;
       this.diagnostics = addDiagnostics(this.diagnostics, passDiag);
       if (!finished) {
-        // An adapter threw. What it reached keeps its marks; the pass says
-        // nothing else about the corpus, and `schedulePass` records it.
-        Object.assign(this.watermarks, returnedMarks);
+        // An adapter threw, or the pass's thread died. Every file whose mark
+        // arrived was merged first and keeps it, so the next pass resumes
+        // there instead of starting over; the pass says nothing else about
+        // the corpus, and `schedulePass` records it.
+        Object.assign(this.watermarks, streamedMarks, returnedMarks);
       } else if (aborted || abort.aborted) {
         // Keep marks for everything that finished; files never reached keep
         // their previous marks, which are already in `this.watermarks`.

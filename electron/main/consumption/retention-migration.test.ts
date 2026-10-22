@@ -35,6 +35,7 @@ import {
   recordOperatorProfilePublicationState,
 } from '../settings-store';
 import { sampleRetentionPolicy } from './retention-policy';
+import { inThreadPassLauncher } from './scan-pass.test-support';
 import { ConsumptionScannerService } from './scanner-service';
 
 const DAY = 24 * 3_600_000;
@@ -158,6 +159,7 @@ function makeService(
     minPassIntervalMs: 0,
     staleAfterMs: Number.POSITIVE_INFINITY,
     sampleHorizonMs,
+    launchPass: inThreadPassLauncher(),
   });
   services.push(service);
   return service;

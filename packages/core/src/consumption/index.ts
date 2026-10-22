@@ -126,6 +126,13 @@ export type {
 } from './sample-window';
 export { scanConsumption } from './scan';
 export type { ConsumptionScan } from './scan';
+export { consumptionPassFailure, runConsumptionPass } from './scan-pass';
+export type {
+  ConsumptionPassFailure,
+  ConsumptionPassMessage,
+  ConsumptionPassRequest,
+  ConsumptionPassSourceResult,
+} from './scan-pass';
 export {
   LIVE_CONSUMPTION_SNAPSHOT_VERSION,
   emptyLiveConsumptionSnapshot,

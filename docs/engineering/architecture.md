@@ -738,7 +738,9 @@ derived, and unavailable assurance explicit.
 
 The desktop privilege boundary remains narrow and preference-governed. Electron
 main's incremental Consumption service is the only reader of machine-local
-harness logs; Operator stats requests a settled, samples-only projection from
+harness logs, and it reads them off main's thread: each pass runs on a worker
+thread of its own (`scan-worker.ts`), and main merges that pass's
+messages, each bounded by one read chunk's parse. Operator stats requests a settled, samples-only projection from
 that service and never starts a second corpus scan or assembles unrelated plan-
 window history. The renderer schedules the scan only while the durable, off-by-
 default `operatorProfile.autoPublish` preference is on, then receives only
