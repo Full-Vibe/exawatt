@@ -39,6 +39,7 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip';
 import { AgentSourceMark } from '@/components/workspace/agent-source-mark';
+import { EXAWATT_HOSTED_ORIGIN } from '@/lib/analytics/config';
 import { cn } from '@/lib/utils';
 import {
   agentSourceDeclaration,
@@ -300,7 +301,7 @@ export function SourceDisclosureText({
     <>
       {disclosure.text}{' '}
       <a
-        href={disclosure.href}
+        href={new URL(disclosure.href, EXAWATT_HOSTED_ORIGIN).href}
         target="_blank"
         rel="noreferrer"
         className="underline underline-offset-2"

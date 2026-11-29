@@ -134,6 +134,11 @@ opens its adapter-declared installation guide. Only the minimum identity
 exposed by a status command crosses to the renderer. Provider tokens,
 organization metadata, and OpenClaw connection secrets do not.
 
+For Codex, the launch drawer and Settings link to [browser setup](../guides/codex-browser.md).
+Enter `/app` at the Codex prompt for a desktop browser handoff. Inspect `/mcp`
+in the current Agent to find a project-configured browser server. Availability
+for a particular site requires a successful tool call in the intended Session.
+
 If registry IPC fails, Settings keeps the last known facts as explicitly stale
 when possible, or shows the registry as unavailable. The composer does not
 launch from fallback declarations. Electron main validates source readiness at

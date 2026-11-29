@@ -787,7 +787,7 @@ be a valid lower-fidelity fallback for public semantic content, but it is not
 evidence of rendered layout, interaction, authenticated state, hover behavior,
 or responsive behavior. The verified 2026-07-22 trace and supported alternatives
 are recorded in the
-[Agent Terminal Workspace project history](projects/agent-terminal-workspace.md#dogfood-investigation-codex-browser-capability-boundary-2026-07-22).
+[Agent Terminal Workspace project history](projects/agent-terminal-workspace.md#dogfood-investigation-codex-browser-capability-boundary-2026-07-22). The Codex disclosure links to the desktop handoff and the tested project-scoped MCP path in the [browser setup guide](../product/guides/codex-browser.md).
 
 Codex delegation uses a separate read-side boundary without taking ownership
 of that PTY Session. Electron version- and shape-probes the installed Codex

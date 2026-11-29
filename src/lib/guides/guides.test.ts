@@ -1,5 +1,6 @@
 // @scans docs/product/guides/**
 import { describe, expect, it } from 'vitest';
+import { agentSourceDeclaration } from '@/generated/agent-source-declarations';
 import { guidePath, parseGuides, publishedGuides } from './guides';
 
 const guide = (
@@ -31,6 +32,14 @@ describe('the guides (ENG-031 W26)', () => {
         '/guides/agents-review-each-other',
         '/guides/gemini',
       ])
+    );
+  });
+
+  it('resolves the Codex browser setup link from the launch drawer to a published guide', () => {
+    const disclosure = agentSourceDeclaration('codex').disclosure;
+    expect(disclosure).toBeDefined();
+    expect(publishedGuides().map(guide => guidePath(guide.slug))).toContain(
+      disclosure?.href
     );
   });
 

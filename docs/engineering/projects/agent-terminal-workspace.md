@@ -403,6 +403,14 @@ but direct retrieval is not interchangeable with interactive inspection.
   Exawatt-owned browser surface and adapter. The discovered private host socket
   is not a documented integration contract and should not be assumed to be one.
 
+### 2026-11-29 follow-up
+
+Brave is now supported in ChatGPT desktop. Its working side chat still did not
+supply a host to an Exawatt CLI session. A fresh local Codex thread successfully
+read a page through project-configured Playwright MCP using an isolated Brave
+process. Current recovery options and evidence are in
+[incident 0043](../incidents/0043-codex-browser-host.md).
+
 ## Resolved adoption follow-up
 
 The day-one parity questions are resolved. Installation, exact-ID relaunch,

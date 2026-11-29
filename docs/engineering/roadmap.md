@@ -1804,7 +1804,7 @@ Scope:
 - separate global source/account facts in Settings from the
   Project-effective model and effort shown at the Agent altitude
 - describe each source's supported launch policies, reported activity, available evidence, and actual enforcement owner without converting unknowns into safety claims
-- distinguish installed or advertised skills/tools from capabilities actually connected to the active Session; represent unavailable runtime backends explicitly. The [verified Codex CLI browser case](projects/agent-terminal-workspace.md#dogfood-investigation-codex-browser-capability-boundary-2026-07-22) is the first concrete evidence for this requirement
+- distinguish installed or advertised skills/tools from capabilities actually connected to the active Session; represent unavailable runtime backends explicitly. The [verified Codex CLI browser case](projects/agent-terminal-workspace.md#dogfood-investigation-codex-browser-capability-boundary-2026-07-22) is the first concrete evidence for this requirement. [Incident 0043](incidents/0043-codex-browser-host.md) adds the same-chat desktop handoff and isolated MCP proof
 - normalize declared intent, proposed/attempted actions, resulting effects, and the independent reported/observed/authorized/enforced/verified assurance facets when sources expose them
 - keep harness manufacturers and user-chosen systems responsible for near-term security enforcement; preserve an adapter seam for later Exawatt-owned or third-party mediation
 - decide the local evidence-retention default: redacted structured metadata by default with detailed content opt-in, or durable evidence entirely opt-in; secret values are never evidence

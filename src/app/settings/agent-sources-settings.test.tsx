@@ -21,6 +21,7 @@ import {
   AGENT_SOURCE_DECLARATIONS,
   localAgentSourceDeclaration,
 } from '@/generated/agent-source-declarations';
+import { EXAWATT_HOSTED_ORIGIN } from '@/lib/analytics/config';
 import { AgentSourcesSettings } from './agent-sources-settings';
 import {
   useConnectedSources,
@@ -216,60 +217,67 @@ describe('Agent Source Settings', () => {
     ).toBeInTheDocument();
   });
 
-  it('opens an unconfirmed sign-in in a workspace Shell, with its disclosure', async () => {
-    const base = fallbackAgentSourceRegistry('all');
-    const declaration = AGENT_SOURCE_DECLARATIONS.find(
-      candidate => candidate.harness !== null && 'disclosure' in candidate
-    );
-    if (!declaration || declaration.harness === null) {
-      throw new Error('no local source declares a disclosure');
+  it.each(
+    AGENT_SOURCE_DECLARATIONS.filter(
+      source => source.harness !== null && 'disclosure' in source
+    )
+  )(
+    'opens the $adapterId sign-in in a Shell and resolves its disclosure',
+    async declaration => {
+      const base = fallbackAgentSourceRegistry('all');
+      const registry = {
+        ...base,
+        sources: base.sources.map(source =>
+          source.adapterId === declaration.adapterId
+            ? {
+                ...source,
+                state: 'unknown' as const,
+                observation: { origin: 'live' as const },
+                unobservedProbes: [],
+                actions: {
+                  ...source.actions,
+                  recheck: true,
+                  authenticate: true,
+                },
+              }
+            : source
+        ),
+      };
+      const act = vi.fn();
+      installBridgeDouble({
+        platform: 'darwin',
+        agentSources: { list: vi.fn(async () => registry), act },
+      });
+      const launches: unknown[] = [];
+      const onLaunch = (event: Event) =>
+        launches.push((event as CustomEvent).detail);
+      window.addEventListener(LAUNCH_EVENT, onLaunch);
+      render(<AgentSourcesSettings />);
+      const source = registry.sources.find(
+        candidate => candidate.adapterId === declaration.adapterId
+      )!;
+      fireEvent.click(
+        await screen.findByRole('button', {
+          name: `${source.label}, ${source.connectionName}, ${source.stateLabel}`,
+        })
+      );
+      const steps = document.querySelectorAll('[data-source-step]');
+      expect(steps).toHaveLength(1);
+      fireEvent.click(steps[0]);
+      window.removeEventListener(LAUNCH_EVENT, onLaunch);
+      consumePendingLaunch();
+      expect(launches).toEqual([
+        { harness: 'shell', shellCommand: declaration.signIn.command },
+      ]);
+      expect(routerPush).toHaveBeenCalledWith('/workspace');
+      expect(act).not.toHaveBeenCalled();
+      expect(
+        document
+          .querySelector('[data-source-disclosure] a')
+          ?.getAttribute('href')
+      ).toBe(new URL(declaration.disclosure.href, EXAWATT_HOSTED_ORIGIN).href);
     }
-    const registry = {
-      ...base,
-      sources: base.sources.map(source =>
-        source.adapterId === declaration.adapterId
-          ? {
-              ...source,
-              state: 'unknown' as const,
-              observation: { origin: 'live' as const },
-              unobservedProbes: [],
-              actions: { ...source.actions, recheck: true, authenticate: true },
-            }
-          : source
-      ),
-    };
-    const act = vi.fn();
-    installBridgeDouble({
-      platform: 'darwin',
-      agentSources: { list: vi.fn(async () => registry), act },
-    });
-    const launches: unknown[] = [];
-    const onLaunch = (event: Event) =>
-      launches.push((event as CustomEvent).detail);
-    window.addEventListener(LAUNCH_EVENT, onLaunch);
-    render(<AgentSourcesSettings />);
-    const source = registry.sources.find(
-      candidate => candidate.adapterId === declaration.adapterId
-    )!;
-    fireEvent.click(
-      await screen.findByRole('button', {
-        name: `${source.label}, ${source.connectionName}, ${source.stateLabel}`,
-      })
-    );
-    const steps = document.querySelectorAll('[data-source-step]');
-    expect(steps).toHaveLength(1);
-    fireEvent.click(steps[0]);
-    window.removeEventListener(LAUNCH_EVENT, onLaunch);
-    consumePendingLaunch();
-    expect(launches).toEqual([
-      { harness: 'shell', shellCommand: declaration.signIn.command },
-    ]);
-    expect(routerPush).toHaveBeenCalledWith('/workspace');
-    expect(act).not.toHaveBeenCalled();
-    expect(
-      document.querySelector('[data-source-disclosure] a')?.getAttribute('href')
-    ).toBe(declaration.disclosure?.href);
-  });
+  );
 
   it('ignores a late install-guide response after changing sources', async () => {
     const base = fallbackAgentSourceRegistry('all');

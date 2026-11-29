@@ -55,6 +55,11 @@
         "delegationObservation": "Codex app-server parent/child lifecycle",
         "enforcementOwner": "Codex"
       },
+      "disclosure": {
+        "text": "ChatGPT’s browser extension runs in its desktop app. Type /app in a Codex chat to continue there, or use a browser MCP server in Exawatt.",
+        "linkLabel": "Browser setup",
+        "href": "/guides/codex-browser"
+      },
       "signIn": {
         "label": "Sign in to Codex",
         "command": "codex login",
