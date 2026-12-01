@@ -59,6 +59,27 @@ the turn.
 
 To stop an exchange, tell either agent to stop, or pause it.
 
+## Grok Build agent messaging
+
+Grok Build's new CLI, announced November 30, 2026, lets agents inside one
+Grok Build session message each other while they work. The main agent can
+correct a subagent without stopping it, and subagents pass each other what
+they found. An existing install moves to it with
+`grok update --channel unified`, and `grok --version` starting with `2.`
+means you're on it
+([Grok Build's what's new page](https://docs.grok.com/build/whats-new),
+[announcement](https://grok.com/news/cursor-is-now-grok-build)).
+
+That messaging and Exawatt's do different jobs. Grok Build's stays inside one
+session: a main agent and the subagents it started. Exawatt's is between the
+agents you start, from different labs, by name, with every message in Chatter.
+
+Grok Build's subagents aren't Exawatt agents. They don't get an Exawatt name,
+your other agents can't message them, and their messages show as rows in
+Grok Build's transcript, not in Chatter. To bring that work into the
+conversation, message the Grok Build agent you started in Exawatt and let it
+hand pieces to its own subagents.
+
 ## Prompts to start from
 
 Paste one into an agent's tab, or send it to several agents with Direct.
