@@ -1136,8 +1136,9 @@ lost stop an ordinary event on any version.
 - **Evidence.** `wireReportedTurnTruth` writes `delegation.census-expired`
   to `logs/main.jsonl` — session id, harness, child ids, agent types, the
   parent's reported turn, `quietMs`, `staleMs` — through
-  `boundDiagnosticRecorder` (30/min, 500/run, one `.suppressed` and one
-  `.exhausted` line), so the next report is a file read.
+  `boundDiagnosticRecorder` (30/min; since BUG-360 also 60 an hour and 240
+  a day, all refilling, with one `.suppressed` line per dropped stretch), so
+  the next report is a file read.
 - **Unchanged on purpose.** Byte-quiescence thresholds, decision `0018`'s
   latch, the no-children reclaim, the gate exemption, and the no-report arm.
 

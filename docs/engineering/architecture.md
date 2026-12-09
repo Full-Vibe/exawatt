@@ -1517,10 +1517,25 @@ Built:
   A sampled heartbeat measures its own lateness, and one wrapper at the single
   trusted-IPC door names the work that was open, or that started and finished,
   inside the blocked window. It records to a bounded, rotated, rate-limited
-  local JSONL that rides along in a diagnostics bundle, and it fails closed —
+  local JSONL that rides along in a diagnostics bundle, and a recorder that
+  throws makes it stand back for ten minutes, never switch off —
   instrumentation may never become the reason the app is slow. Lateness
   between the system's `suspend` and `resume` is sleep, not a stall, since
   every clock Node exposes on macOS counts through sleep (BUG-223);
+- one bounded recorder for every source that can repeat
+  (`boundDiagnosticRecorder`, `electron/main/diagnostics-log.ts`), and its
+  budget refills. A source gets a burst per minute and a ceiling per hour and
+  per day, chosen from its real rate; no budget lasts the run, because a run
+  lasts weeks and a run-long budget went dark on exactly the failures it was
+  for (BUG-360). A stretch that was dropped leaves one `<label>.suppressed`
+  line saying what, how many and over how long, so a rotated log still shows
+  that records are missing; a failure line that repeats is counted and
+  rewritten in full once an hour. Rotation, not the budgets, bounds the disk:
+  two generations of the log's byte cap. A log that cannot be written keeps
+  its newest hundred lines in memory, retries every thirty seconds, writes
+  `diagnostics.log-recovered` and the kept lines when it can, and answers
+  `diagnosticsLogHealth` meanwhile. Modules record through an injected
+  `DiagnosticRecorder`; that file's header is the one place that says how;
 - one egress for those logs: the diagnostics bundle
   (`electron/main/diagnostics-report.ts`) is the only artifact that carries
   them off the machine, and it replaces every id Exawatt derives from a
@@ -1533,7 +1548,7 @@ Built:
   every Chromium helper on the machine). Every renderer, helper and
   renderer-server death is recorded to `logs/main.jsonl` with Chromium's
   reason and exit code, bounded per event family so one crash loop cannot
-  silence another (a dropped minute leaves one `<family>.suppressed` line
+  silence another (a dropped stretch leaves one `<family>.suppressed` line
   with its count); the app-level death listeners live in
   `watchProcessDeaths` (`main-diagnostics.ts`) and the per-window one in
   `window.ts`. A helper our own code stopped is not a death: the renderer
