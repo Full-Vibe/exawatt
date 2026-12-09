@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
-import { observeHostPower } from './host-power';
+import { SLEEP_ENTRY_GRACE_MS, observeHostPower } from './host-power';
 
 function powerSource() {
   return Object.assign(new EventEmitter(), {
@@ -186,5 +186,117 @@ describe('host power observations', () => {
     expect(changed).not.toHaveBeenCalled();
     expect(sibling).toHaveBeenCalledOnce();
     expect(source.eventNames()).toEqual(['on-battery']);
+  });
+
+  describe('a sleep whose resume never arrives (BUG-364)', () => {
+    function asleep() {
+      const source = powerSource();
+      let wall = 1_000_000;
+      const timers: { fn: () => void; ms: number }[] = [];
+      const record = vi.fn();
+      const changed = vi.fn();
+      const observer = observeHostPower(source, changed, {
+        now: () => wall,
+        setTimer: (fn, ms) => {
+          const entry = { fn, ms };
+          timers.push(entry);
+          return () => {
+            const index = timers.indexOf(entry);
+            if (index >= 0) timers.splice(index, 1);
+          };
+        },
+        record,
+      });
+      source.emit('suspend');
+      expect(observer.getSnapshot().systemSleep).toBe('suspended');
+      return {
+        source,
+        observer,
+        timers,
+        record,
+        changed,
+        advance: (ms: number) => {
+          wall += ms;
+        },
+      };
+    }
+
+    it('keeps the sleep while the process may still be on its way in', () => {
+      const { source, observer, advance, record } = asleep();
+      advance(SLEEP_ENTRY_GRACE_MS - 1);
+      source.emit('on-battery');
+      source.emit('lock-screen');
+      expect(observer.getSnapshot().systemSleep).toBe('suspended');
+      expect(record).not.toHaveBeenCalled();
+      observer.dispose();
+    });
+
+    it('ends the sleep on a read, and re-reads power and lock', () => {
+      const { source, observer, advance, record, changed } = asleep();
+      source.isOnBatteryPower.mockReturnValue(true);
+      source.getScreenLockState.mockReturnValue('locked');
+      advance(SLEEP_ENTRY_GRACE_MS);
+      expect(observer.getSnapshot()).toMatchObject({
+        systemSleep: 'awake',
+        powerSource: 'battery',
+        screenLock: 'locked',
+      });
+      expect(changed).toHaveBeenLastCalledWith(
+        expect.objectContaining({ systemSleep: 'awake' })
+      );
+      expect(record).toHaveBeenCalledWith(
+        'host-power.resume-missed',
+        expect.objectContaining({ evidence: 'read' })
+      );
+      observer.dispose();
+    });
+
+    it('ends the sleep on a power event and re-reads a known lock', () => {
+      const { source, observer, advance } = asleep();
+      source.getScreenLockState.mockReturnValue('locked');
+      advance(SLEEP_ENTRY_GRACE_MS);
+      source.emit('on-battery');
+      expect(observer.getSnapshot()).toMatchObject({
+        systemSleep: 'awake',
+        powerSource: 'battery',
+        screenLock: 'locked',
+      });
+      observer.dispose();
+    });
+
+    it('ends the sleep on an unlock at once', () => {
+      const { source, observer } = asleep();
+      source.emit('unlock-screen');
+      expect(observer.getSnapshot()).toMatchObject({
+        systemSleep: 'awake',
+        screenLock: 'unlocked',
+      });
+      observer.dispose();
+    });
+
+    it('ends the sleep at its own deadline with nothing else arriving', () => {
+      const { observer, timers, advance, record, changed } = asleep();
+      expect(timers.map(timer => timer.ms)).toEqual([SLEEP_ENTRY_GRACE_MS]);
+      advance(SLEEP_ENTRY_GRACE_MS);
+      timers.shift()!.fn();
+      expect(changed).toHaveBeenLastCalledWith(
+        expect.objectContaining({ systemSleep: 'awake' })
+      );
+      expect(record).toHaveBeenCalledWith(
+        'host-power.resume-missed',
+        expect.objectContaining({ evidence: 'deadline' })
+      );
+      expect(timers).toHaveLength(0);
+      observer.dispose();
+    });
+
+    it('drops the deadline when resume does arrive', () => {
+      const { source, observer, timers, record } = asleep();
+      source.emit('resume');
+      expect(timers).toHaveLength(0);
+      expect(observer.getSnapshot().systemSleep).toBe('awake');
+      expect(record).not.toHaveBeenCalled();
+      observer.dispose();
+    });
   });
 });
