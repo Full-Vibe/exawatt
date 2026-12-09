@@ -23,7 +23,7 @@ import type { DesktopBridgeRequestChannel } from './channels';
  *   quit confirmation). No deadline: a folder picker can stay open for
  *   minutes, and giving up on it would answer for the operator.
  */
-export type BridgeChannelClass =
+type BridgeChannelClass =
   | 'read'
   | 'write'
   | 'probe'
