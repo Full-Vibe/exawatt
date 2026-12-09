@@ -99,6 +99,12 @@ interface PermissionStatus {
   state: PermissionState;
   /** When the state was last read, in epoch ms; null when it never was. */
   checkedAt: number | null;
+  /**
+   * Present when the latest read failed or timed out. `state` is then the
+   * last status the system gave, at `checkedAt`: a failed read replaces
+   * nothing, so a grant is never withdrawn by one.
+   */
+  stale?: true;
 }
 
 export type PermissionsSnapshot = readonly PermissionStatus[];

@@ -6,6 +6,8 @@ import {
   type PermissionsSnapshot,
 } from '@exawatt/core';
 import {
+  PERMISSION_PROMPT_TIMEOUT_MS,
+  PERMISSION_READ_TIMEOUT_MS,
   createPermissionService,
   type PermissionProvider,
 } from './permission-service';
@@ -53,14 +55,40 @@ function service(
 ) {
   const published: PermissionsSnapshot[] = [];
   const offerPrimer = vi.fn(() => options.offer ?? true);
+  const recorded: Array<[string, Record<string, unknown> | undefined]> = [];
+  /** Deadlines the service armed and has not cancelled, fired by hand. */
+  const deadlines: { fn: () => void; ms: number }[] = [];
   const instance = createPermissionService({
     providers: { notifications: fake.provider },
     declarations: options.declarations,
     now: () => 1000,
     publish: snapshot => published.push(snapshot),
     offerPrimer,
+    record: (event, fields) => recorded.push([event, fields]),
+    setTimer: (fn, ms) => {
+      const entry = { fn, ms };
+      deadlines.push(entry);
+      return () => {
+        const index = deadlines.indexOf(entry);
+        if (index >= 0) deadlines.splice(index, 1);
+      };
+    },
   });
-  return { instance, fake, published, offerPrimer };
+  /** Let the deadline of that length pass. */
+  const expire = (ms: number) => {
+    const index = deadlines.findIndex(entry => entry.ms === ms);
+    if (index < 0) throw new Error(`no ${ms}ms deadline is armed`);
+    deadlines.splice(index, 1)[0]!.fn();
+  };
+  return {
+    instance,
+    fake,
+    published,
+    offerPrimer,
+    recorded,
+    deadlines,
+    expire,
+  };
 }
 
 const state = (snapshot: PermissionsSnapshot) => snapshot[0]!.state;
@@ -93,6 +121,142 @@ describe('reading status', () => {
     const thrown = service();
     thrown.fake.provider.read.mockRejectedValueOnce(new Error('no addon'));
     expect(state(await thrown.instance.refresh())).toBe('unknown');
+  });
+});
+
+describe('a read that fails after one that answered (BUG-364)', () => {
+  it('keeps the grant, marks it stale, and still lets notifications through', async () => {
+    const { instance, fake, published, recorded } = service(
+      fakeProvider({ ok: true, state: 'granted' })
+    );
+    await instance.refresh();
+    fake.set({ ok: false });
+
+    const after = await instance.refresh();
+
+    expect(after[0]).toMatchObject({ state: 'granted', stale: true });
+    expect(await instance.require('notifications', 'why')).toBe(true);
+    expect(published.at(-1)![0]).toMatchObject({
+      state: 'granted',
+      stale: true,
+    });
+    // One line for the run of failures, not one per read.
+    expect(recorded).toEqual([
+      [
+        'permissions.read-failed',
+        { id: 'notifications', cause: 'unavailable', keeping: 'granted' },
+      ],
+    ]);
+
+    fake.set({ ok: true, state: 'granted' });
+    expect((await instance.refresh())[0]).not.toHaveProperty('stale');
+  });
+
+  it('keeps a denial a failed read cannot confirm, and invents nothing', async () => {
+    const { instance, fake } = service(
+      fakeProvider({ ok: true, state: 'denied' })
+    );
+    await instance.refresh();
+    fake.provider.read.mockRejectedValueOnce(new Error('usernoted went away'));
+    expect((await instance.refresh())[0]).toMatchObject({
+      state: 'denied',
+      stale: true,
+    });
+  });
+
+  it('gives a read that never settles a deadline, and stacks no second one on it', async () => {
+    const { instance, fake, recorded, expire } = service(
+      fakeProvider({ ok: true, state: 'granted' })
+    );
+    await instance.refresh();
+    let answer!: (read: PermissionRead) => void;
+    fake.provider.read.mockImplementationOnce(
+      () =>
+        new Promise<PermissionRead>(resolve => {
+          answer = resolve;
+        })
+    );
+    const reads = fake.provider.read.mock.calls.length;
+
+    const hung = instance.refresh();
+    const sharing = instance.require('notifications', 'why');
+    await vi.waitFor(() =>
+      expect(fake.provider.read).toHaveBeenCalledTimes(reads + 1)
+    );
+    expire(PERMISSION_READ_TIMEOUT_MS);
+
+    expect((await hung)[0]).toMatchObject({ state: 'granted', stale: true });
+    expect(await sharing).toBe(true);
+    expect(recorded).toContainEqual([
+      'permissions.read-failed',
+      { id: 'notifications', cause: 'timeout', keeping: 'granted' },
+    ]);
+    // While that native call is still out, a new read asks nothing more.
+    expect(await instance.require('notifications', 'why')).toBe(true);
+    expect(fake.provider.read).toHaveBeenCalledTimes(reads + 1);
+
+    // Its answer still counts when it finally comes.
+    answer({ ok: true, state: 'denied' });
+    await vi.waitFor(() =>
+      expect(instance.snapshot()[0]).toEqual({
+        id: 'notifications',
+        state: 'denied',
+        checkedAt: 1000,
+      })
+    );
+  });
+
+  it('shares one native read between callers that ask at the same time', async () => {
+    const { instance, fake } = service();
+    await Promise.all([
+      instance.refresh(),
+      instance.refresh(),
+      instance.require('notifications', 'why'),
+    ]);
+    expect(fake.provider.read).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('a system prompt nobody answers (BUG-364)', () => {
+  it('stops holding the status at its deadline, and says so', async () => {
+    const { instance, fake, recorded, expire } = service();
+    await instance.ensure('notifications', { reason: 'x', primed: true });
+    // macOS reports `denied` while the prompt is up; that is not shown yet.
+    expect(state(await instance.refresh())).toBe('not-determined');
+
+    expire(PERMISSION_PROMPT_TIMEOUT_MS);
+
+    await vi.waitFor(() => expect(state(instance.snapshot())).toBe('denied'));
+    expect(recorded).toContainEqual([
+      'permissions.prompt-unanswered',
+      { id: 'notifications', afterMs: PERMISSION_PROMPT_TIMEOUT_MS },
+    ]);
+    // The answer is still read when the user gets to it.
+    fake.answer('granted');
+    await vi.waitFor(() => expect(state(instance.snapshot())).toBe('granted'));
+  });
+
+  it('lets the user ask again once the first prompt stopped being waited on', async () => {
+    const { instance, fake, expire } = service();
+    await instance.ensure('notifications', { reason: 'x', primed: true });
+    await instance.ensure('notifications', { reason: 'x', primed: true });
+    expect(fake.provider.request).toHaveBeenCalledTimes(1);
+
+    expire(PERMISSION_PROMPT_TIMEOUT_MS);
+    await vi.waitFor(() => expect(state(instance.snapshot())).toBe('denied'));
+    fake.set({ ok: true, state: 'not-determined' });
+    await instance.ensure('notifications', { reason: 'x', primed: true });
+
+    expect(fake.provider.request).toHaveBeenCalledTimes(2);
+  });
+
+  it('drops the deadline when the prompt is answered', async () => {
+    const { instance, fake, deadlines, recorded } = service();
+    await instance.ensure('notifications', { reason: 'x', primed: true });
+    fake.answer('granted');
+    await vi.waitFor(() => expect(state(instance.snapshot())).toBe('granted'));
+    expect(deadlines).toEqual([]);
+    expect(recorded).toEqual([]);
   });
 });
 

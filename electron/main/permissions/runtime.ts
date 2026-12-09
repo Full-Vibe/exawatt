@@ -1,5 +1,6 @@
 import { BrowserWindow, Notification, app, shell } from 'electron';
 import { permissionDeclaration } from '@exawatt/core';
+import type { DiagnosticRecorder } from '../diagnostics-log';
 import { broadcastToWindows } from '../window-broadcast';
 import {
   createNativeNotifier,
@@ -30,6 +31,8 @@ interface PermissionsRuntimeOptions {
   bundleId: string | null;
   /** A test launch may stand in for the native read (`EXAWATT_TEST=1`). */
   testAuthorization: NotificationAuthorization | null;
+  /** `logs/main.jsonl`: a status read or a prompt that did not answer. */
+  record: DiagnosticRecorder;
 }
 
 export function installPermissions(
@@ -48,6 +51,7 @@ export function installPermissions(
         openExternal: url => shell.openExternal(url),
       }),
     },
+    record: options.record,
     publish: snapshot =>
       broadcastToWindows(windows(), 'permissions:changed', snapshot),
     offerPrimer: request => {

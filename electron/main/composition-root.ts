@@ -542,6 +542,7 @@ app.whenReady().then(() => {
     installPermissions({
       bundleId: app.isPackaged ? identity.stateNamespace : null,
       testAuthorization: testNotificationAuthorization(isTest, env),
+      record: mainDiagnostics,
     })
   );
   installUnreadableStateNotice(identity.productName);
@@ -558,7 +559,8 @@ app.whenReady().then(() => {
         'app:host-power-changed',
         snapshot
       );
-    }
+    },
+    { record: mainDiagnostics }
   );
   runtime.hostPower = hostPower;
   handleTrusted('app:host-power', () => hostPower.getSnapshot());
