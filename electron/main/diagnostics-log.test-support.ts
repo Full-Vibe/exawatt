@@ -1,6 +1,6 @@
 import type { DiagnosticFields, DiagnosticRecorder } from './diagnostics-log';
 
-export interface RecordedDiagnostic {
+interface RecordedDiagnostic {
   event: string;
   fields: DiagnosticFields;
 }

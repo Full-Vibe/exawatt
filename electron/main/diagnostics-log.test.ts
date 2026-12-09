@@ -9,6 +9,7 @@ import {
   createDiagnosticsLog,
   diagnosticsLogHealth,
   noopDiagnosticRecorder,
+  type DiagnosticsLogHealth,
 } from './diagnostics-log';
 import { recordingDiagnostics } from './diagnostics-log.test-support';
 
@@ -365,6 +366,13 @@ describe('createDiagnosticsLog', () => {
     fs.rmSync(directory, { recursive: true, force: true });
   });
 
+  /** The health of a log the test opened. */
+  function healthOf(logPath: string): DiagnosticsLogHealth {
+    const health = diagnosticsLogHealth(logPath);
+    if (!health) throw new Error(`no log was opened at ${logPath}`);
+    return health;
+  }
+
   const read = (file: string) =>
     fs
       .readFileSync(file, 'utf8')
@@ -427,7 +435,7 @@ describe('createDiagnosticsLog', () => {
     vi.advanceTimersByTime(10 * SECOND);
     record('second.failure', { n: 2 });
 
-    const health = diagnosticsLogHealth(logPath)!;
+    const health = healthOf(logPath);
     expect(health.failingSince).toBe('2026-12-09T12:00:00.000Z');
     expect(typeof health.error).toBe('string');
     expect(health.unwritten.map(line => JSON.parse(line).event)).toEqual([
@@ -469,7 +477,7 @@ describe('createDiagnosticsLog', () => {
 
     for (let n = 0; n < 150; n += 1) record('x', { n });
 
-    const health = diagnosticsLogHealth(logPath)!;
+    const health = healthOf(logPath);
     expect(health.unwritten).toHaveLength(100);
     expect(health.lost).toBe(50);
     expect(JSON.parse(health.unwritten[0])).toMatchObject({ n: 50 });
