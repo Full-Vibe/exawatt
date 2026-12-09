@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { readBridgeTimeout } from '@exawatt/core/desktop-bridge';
 import {
   createBridgeDouble,
   installBridgeDouble,
   removeBridgeDouble,
+  unansweredBridgeCall,
 } from './desktop-bridge-double';
 
 /**
@@ -12,7 +14,48 @@ import {
  * accept a member, or a callback, that preload cannot carry.
  */
 describe('the desktop bridge double', () => {
-  afterEach(() => removeBridgeDouble());
+  afterEach(() => {
+    removeBridgeDouble();
+    vi.useRealTimers();
+  });
+
+  it('models a call main never answers the way preload ends it: a timeout that is only a message (BUG-362)', async () => {
+    vi.useFakeTimers();
+    installBridgeDouble({
+      pty: { closeSession: unansweredBridgeCall('pty:close-session', 1_000) },
+    });
+    const settled = vi.fn();
+    const call = window.electron!.pty.closeSession('session-1');
+    call.then(settled, settled);
+
+    await vi.advanceTimersByTimeAsync(999);
+    expect(settled).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+
+    const error = await call.catch(e => e);
+    expect(readBridgeTimeout(error)).toEqual({
+      channel: 'pty:close-session',
+      deadlineMs: 1_000,
+    });
+    // No more capable than the bridge: nothing but `message` (and the stack
+    // every Error has) crosses contextBridge.
+    expect(Object.keys(error)).toEqual([]);
+    expect(error.constructor).toBe(Error);
+  });
+
+  it('leaves a call that waits on the person pending, as the bridge does', async () => {
+    vi.useFakeTimers();
+    installBridgeDouble({
+      dialog: {
+        openDirectory: unansweredBridgeCall('dialog:openDirectory', null),
+      },
+    });
+    const settled = vi.fn();
+    void window.electron!.dialog.openDirectory().then(settled, settled);
+    await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
+    expect(settled).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
 
   it('installs a partial bridge and removes it', () => {
     const list = vi.fn(async () => []);

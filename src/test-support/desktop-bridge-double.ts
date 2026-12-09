@@ -1,7 +1,9 @@
-import type {
-  DesktopBridge,
-  PtySessionInfo,
-  PtySessionRecord,
+import {
+  bridgeTimeoutMessage,
+  type DesktopBridge,
+  type DesktopBridgeRequestChannel,
+  type PtySessionInfo,
+  type PtySessionRecord,
 } from '@exawatt/core/desktop-bridge';
 
 /**
@@ -113,6 +115,39 @@ export function installBridgeDouble<Spec extends BridgeDoubleSpec>(
 /** Removes `window.electron`: the renderer as a web browser sees it. */
 export function removeBridgeDouble(): void {
   Reflect.deleteProperty(window, 'electron');
+}
+
+/**
+ * A bridge member main never answers (BUG-362), as preload ends it. The real
+ * bridge does not leave such a call pending for good: at the channel's
+ * deadline it rejects with a timeout that is an Error carrying a message and
+ * nothing else, which is all `contextBridge` lets through. So that is all
+ * this rejects with; recognise it with `readBridgeTimeout`, as the app does.
+ *
+ *     vi.useFakeTimers();
+ *     installBridgeDouble({
+ *       pty: { closeSession: unansweredBridgeCall('pty:close-session', 1_000) },
+ *     });
+ *     // ... act ...
+ *     await vi.advanceTimersByTimeAsync(1_000);
+ *
+ * The test picks the deadline, since what it holds is what the renderer does
+ * at the deadline, not the number. `null` is a channel that waits on the
+ * person (the folder picker, a system prompt): no deadline, pending for
+ * good, exactly as in the app.
+ */
+export function unansweredBridgeCall(
+  channel: DesktopBridgeRequestChannel,
+  deadlineMs: number | null
+): () => Promise<never> {
+  return () =>
+    new Promise<never>((_resolve, reject) => {
+      if (deadlineMs === null) return;
+      setTimeout(
+        () => reject(new Error(bridgeTimeoutMessage(channel, deadlineMs))),
+        deadlineMs
+      );
+    });
 }
 
 /**
