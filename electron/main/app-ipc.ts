@@ -12,6 +12,7 @@ import {
 } from './appearance';
 import type { AuthDiagnosticRecorder } from './auth-diagnostics';
 import {
+  boundDiagnosticRecorder,
   boundDiagnosticRecorderPerEvent,
   type DiagnosticRecorder,
 } from './diagnostics-log';
@@ -212,6 +213,8 @@ export function appChannels(deps: {
   reports: ReturnType<typeof createDiagnosticsReports>;
   record: DiagnosticRecorder;
   windowFor: (sender: WebContents) => CapturableWindow | null;
+  /** `trustedHandlersInFlight`: null for a name main handles nothing under. */
+  handlersInFlight: (channel: string) => number | null;
 }): TrustedChannels {
   // A loop of any one kind leaves room for either of the other two.
   // The shared ceiling also bounds a page looping across all three (BUG-360).
@@ -220,7 +223,39 @@ export function appChannels(deps: {
     { perMinute: 6, perHour: 12, perDay: 24, countRepeats: true },
     { perMinute: 12, perHour: 24, perDay: 48 }
   );
+  // Its own budget: a store that answers nothing makes every poll report,
+  // and that must not spend the render errors' allowance.
+  const unanswered = boundDiagnosticRecorder(deps.record, {
+    perMinute: 10,
+    perHour: 50,
+    perDay: 200,
+  });
   return {
+    // BUG-362: preload stopped waiting on a channel. The renderer's deadline
+    // is the only place an unanswered call is ever noticed, so this is the
+    // line that names it. `inFlight` says where the hold is: above zero,
+    // main's own handler has not finished; zero, it finished (or threw) and
+    // the answer did not arrive. The channel is logged only when it is one
+    // main handles, so nothing the page made up reaches the log.
+    'app:bridge-unanswered': (_event, payload?: unknown) => {
+      const report =
+        payload && typeof payload === 'object'
+          ? (payload as Record<string, unknown>)
+          : {};
+      const inFlight =
+        typeof report.channel === 'string'
+          ? deps.handlersInFlight(report.channel)
+          : null;
+      unanswered('bridge.unanswered', {
+        channel: inFlight === null ? null : (report.channel as string),
+        deadlineMs:
+          typeof report.deadlineMs === 'number' &&
+          Number.isFinite(report.deadlineMs)
+            ? report.deadlineMs
+            : null,
+        inFlight,
+      });
+    },
     'app:get-build-info': () => deps.buildInfo(),
     // ENG-025 F5. `signedIn` is renderer-supplied because the Supabase session
     // lives there; it is a self-report in a self-reported bundle, not a claim
@@ -473,6 +508,8 @@ export function registerMainChannels(deps: {
   /** The one owner of native dialogs (`native-dialogs.ts`). */
   nativeDialogs: NativeDialogBroker<BrowserWindow>;
   record: DiagnosticRecorder;
+  /** `trustedHandlersInFlight` from the door `handle` registers through. */
+  handlersInFlight: (channel: string) => number | null;
   tables: readonly TrustedChannels[];
   /** Other owners' synchronous reads. */
   syncRegistrations?: ReadonlyArray<
@@ -535,6 +572,7 @@ export function registerMainChannels(deps: {
         }),
         record: deps.record,
         windowFor,
+        handlersInFlight: deps.handlersInFlight,
       }),
       deps.appearance,
       ...deps.tables,

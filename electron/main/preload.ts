@@ -1,5 +1,8 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
+  BridgeChannelClasses,
+  BridgeClassDeadlines,
+  BridgeTimeoutMessage,
   DesktopBridge,
   DesktopBridgeArgs,
   DesktopBridgePush,
@@ -19,11 +22,289 @@ import type {
  * `satisfies` the contract's `DesktopBridge`.
  */
 
-/** One request channel, with the contract's arguments and answer. */
+/**
+ * How long the renderer waits for main, per channel class (BUG-362). The
+ * classes are described in the contract (`desktop-bridge/timeout.ts`); the
+ * numbers sit above main's own bounds for the same work, so the renderer
+ * never gives up before main does:
+ *
+ * - `write` matches what main allows a local save at shutdown (15 s,
+ *   `SHUTDOWN_WAITS` in `shutdown-coordinator.ts`).
+ * - `probe` is main's 20 s child-command timeout (`pty/agent-models.ts`,
+ *   `bus/source-command.ts`) plus resolving the login shell.
+ * - `process` covers one start (main expects one within 30 s:
+ *   `agents-starting`) or one confirmed stop (22 s to settle the provider
+ *   identity, then 10 s for the exit: `pty/session-manager.ts`).
+ * - `long` covers a Gateway connect at its ceilings (120 s tunnel, 120 s
+ *   command: `ssh-tunnel.ts`, `gateway-bootstrap.ts`) and a model change
+ *   (a stop, a catalog probe and a start).
+ * - `operator` waits on the person and has no deadline.
+ */
+export const BRIDGE_CLASS_DEADLINE_MS = {
+  read: 10_000,
+  write: 15_000,
+  probe: 30_000,
+  process: 45_000,
+  long: 300_000,
+  operator: null,
+} as const satisfies BridgeClassDeadlines;
+
+/**
+ * Every request channel's class. The table lives here because preload may
+ * import nothing but `electron`; `satisfies` makes a channel added to the
+ * contract without a row fail `tsc`. Classify by what main's handler waits
+ * on, and when unsure pick the longer class: a deadline that fires while
+ * main is still working reports work as unanswered that then completes.
+ */
+export const BRIDGE_CHANNEL_CLASS = {
+  'agent-sources:list': 'probe',
+  'agent-sources:remembered': 'read',
+  'agent-sources:act': 'write',
+
+  'analytics:drain-main-events': 'read',
+  'analytics:identity': 'read',
+  'analytics:set-opt-out': 'write',
+  'analytics:mark-internal': 'write',
+
+  'app:command-engine': 'read',
+  'app:device-power': 'read',
+  'app:host-power': 'read',
+  'app:get-build-info': 'read',
+  'app:get-diagnostics-report': 'probe',
+  'app:save-diagnostics-report': 'probe',
+  'app:report-render-error': 'write',
+  'app:bridge-unanswered': 'write',
+  'app:accent-color': 'read',
+  'app:appearance': 'read',
+  'app:get-update-status': 'read',
+  'app:check-for-updates': 'long',
+  'app:restart-update': 'operator',
+  'app:set-workspace-checkpoint-owner': 'write',
+  'app:complete-checkpoint': 'write',
+  'app:complete-held-state': 'write',
+  'app:cancel-shutdown': 'write',
+  'app:shutdown-status': 'read',
+  'app:installed-build': 'read',
+  'app:notice-dismissals': 'read',
+  'app:dismiss-notice': 'write',
+  'app:previous-version': 'read',
+  'app:move-to-applications-offer': 'read',
+  'app:move-to-applications': 'long',
+
+  'auth:start-google': 'long',
+  'auth:link-github': 'long',
+  'auth:install-test-session': 'long',
+
+  'bus:send': 'probe',
+  'bus:list': 'read',
+  'bus:thread': 'read',
+
+  'connected-sources:list': 'read',
+  'connected-sources:ssh-aliases': 'read',
+  'connected-sources:add': 'write',
+  'connected-sources:rename': 'write',
+  'connected-sources:connect': 'long',
+  'connected-sources:status': 'read',
+  'connected-sources:agents': 'read',
+  'connected-sources:map-agents': 'write',
+  'connected-sources:disconnect': 'probe',
+  'connected-sources:detach': 'probe',
+  'connected-sources:command-authority': 'read',
+  'connected-sources:request-command-authority': 'long',
+  'connected-sources:approve-command-authority': 'long',
+  'connected-sources:relinquish-command-authority': 'long',
+  'connected-sources:conversation': 'long',
+  'connected-sources:send': 'long',
+
+  'consumption:snapshot': 'read',
+  'consumption:rescan': 'write',
+  'consumption:cancel-scan': 'write',
+  'consumption:use-reset': 'long',
+
+  'dialog:openDirectory': 'operator',
+  'dialog:pathExists': 'read',
+
+  'feedback:set-authenticated': 'write',
+  'feedback:capture-screenshot': 'probe',
+
+  'menu:sync-accelerators': 'write',
+  'menu:sync-availability': 'write',
+
+  'operator-stats:plan': 'probe',
+  'operator-stats:record': 'write',
+
+  'permissions:snapshot': 'probe',
+  'permissions:refresh': 'probe',
+  'permissions:ensure': 'operator',
+  'permissions:open-settings': 'write',
+
+  'projects:resolve': 'probe',
+  'projects:scan-directory': 'probe',
+  'projects:suggestions': 'probe',
+
+  'pty:create': 'process',
+  'pty:pause-sessions': 'process',
+  'pty:change-model': 'long',
+  'pty:list-agent-models': 'probe',
+  'pty:write': 'write',
+  'pty:engage': 'write',
+  'pty:resize': 'write',
+  'pty:report-paint': 'write',
+  'pty:kill': 'write',
+  'pty:close-session': 'process',
+  'pty:archive-session': 'process',
+  'pty:closed-sessions': 'read',
+  'pty:reopen-session': 'write',
+  'pty:rename': 'write',
+  'pty:agent-names': 'read',
+  'pty:ensure-agent-names': 'write',
+  'pty:rename-agent': 'write',
+  'pty:focus': 'write',
+  'pty:mark-unread': 'write',
+  'pty:set-context-auth': 'write',
+  'pty:correct-context': 'write',
+  'pty:restore-context': 'write',
+  'pty:restore-goal-visual': 'probe',
+  'pty:list': 'read',
+  'pty:buffer': 'read',
+  'pty:buffer-snapshot': 'read',
+  'pty:buffer-since': 'read',
+  'pty:retained-history-meta': 'read',
+  'pty:clone-context': 'probe',
+  'pty:retained-transcript': 'read',
+  'pty:clipboard-read': 'read',
+  'pty:copy-text': 'write',
+  'pty:open-external': 'write',
+  'pty:open-path': 'write',
+  'pty:worktree': 'long',
+  'pty:list-resume-candidates': 'probe',
+  'pty:reconcile-resume-identities': 'read',
+  'pty:list-recent-conversations': 'probe',
+  'pty:enrich-recent-conversations': 'long',
+
+  'roadmap:publish-attention': 'write',
+  'roadmap:assign-session': 'write',
+  'roadmap:read': 'read',
+  'roadmap:session-evidence': 'probe',
+  'roadmap:activity': 'probe',
+  'roadmap:write-state': 'write',
+  'roadmap:undo-state': 'write',
+  'roadmap:watch': 'write',
+  'roadmap:unwatch': 'write',
+
+  'settings:set-keep-awake': 'write',
+  'settings:get': 'read',
+  'settings:get-safety-controls': 'read',
+  'settings:update-presentation': 'write',
+  'settings:set-appearance': 'write',
+  'settings:set-attention-notifications': 'write',
+  'settings:set-dock-badge': 'write',
+  'settings:set-usage-alerts': 'write',
+  'settings:set-usage-alert-lead': 'write',
+  'settings:set-hosted-context-labels': 'write',
+  'settings:set-hosted-conversation-summaries': 'write',
+  'settings:set-goal-visuals': 'write',
+  'settings:set-keyboard-shortcuts': 'write',
+  'settings:set-reentry-recap': 'write',
+  'settings:set-claude-plan-windows': 'write',
+  'settings:set-codex-plan-windows': 'write',
+  'settings:set-google-plan-windows': 'write',
+  'settings:set-safety-control': 'write',
+  'settings:set-operator-auto-publish': 'write',
+  'settings:record-operator-profile-state': 'write',
+  'settings:record-agent-source-use': 'write',
+  'settings:set-agent-permission-mode': 'write',
+  'settings:record-launch-configuration-success': 'write',
+  'settings:save-named-launch-configuration': 'write',
+  'settings:rename-launch-configuration': 'write',
+  'settings:delete-launch-configuration': 'write',
+  'settings:set-launch-configuration-pinned': 'write',
+
+  'shortcuts:system-hotkeys': 'probe',
+
+  'workspace:load': 'read',
+  'workspace:save': 'write',
+  'workspace:recovery': 'read',
+  'workspace:storage-recovery': 'read',
+  'workspace:retry-recovery': 'write',
+  'workspace:reveal-recovery': 'write',
+} as const satisfies BridgeChannelClasses;
+
+/** Spelled as `bridgeTimeoutMessage` in the contract spells it; the type
+ *  holds the two together, and `preload.test.ts` reads one with the other. */
+const timeoutMessage = (
+  channel: DesktopBridgeRequestChannel,
+  deadlineMs: number
+): BridgeTimeoutMessage =>
+  `No answer in time (bridge-timeout ${channel} ${deadlineMs})`;
+
+/**
+ * Tells main the renderer stopped waiting, so `logs/main.jsonl` names the
+ * channel. Sent raw, without a deadline of its own, or a main that answers
+ * nothing would be told about each report's timeout in turn; and at most a
+ * few at once, so the same main cannot be handed an unbounded pile.
+ */
+const MAX_UNANSWERED_REPORTS_IN_FLIGHT = 8;
+let unansweredReportsInFlight = 0;
+const reportUnanswered = (
+  channel: DesktopBridgeRequestChannel,
+  deadlineMs: number
+): void => {
+  if (unansweredReportsInFlight >= MAX_UNANSWERED_REPORTS_IN_FLIGHT) return;
+  unansweredReportsInFlight += 1;
+  const settle = () => {
+    unansweredReportsInFlight -= 1;
+  };
+  try {
+    const report: DesktopBridgeArgs<'app:bridge-unanswered'>[0] = {
+      channel,
+      deadlineMs,
+    };
+    ipcRenderer
+      .invoke(
+        'app:bridge-unanswered' satisfies DesktopBridgeRequestChannel,
+        report
+      )
+      .then(settle, settle);
+  } catch {
+    settle();
+  }
+};
+
+/**
+ * One request channel, with the contract's arguments and answer, and its
+ * class's deadline. This is the one door, so the deadline holds for every
+ * renderer caller. Past it the call rejects with the bridge's timeout
+ * (`readBridgeTimeout` recognises it) and main is told; main may still
+ * finish the work, and its late answer is dropped.
+ */
 const invoke = <C extends DesktopBridgeRequestChannel>(
   channel: C,
   ...args: DesktopBridgeArgs<C>
-): Promise<DesktopBridgeResult<C>> => ipcRenderer.invoke(channel, ...args);
+): Promise<DesktopBridgeResult<C>> => {
+  const answer: Promise<DesktopBridgeResult<C>> = ipcRenderer.invoke(
+    channel,
+    ...args
+  );
+  const deadlineMs = BRIDGE_CLASS_DEADLINE_MS[BRIDGE_CHANNEL_CLASS[channel]];
+  if (deadlineMs === null) return answer;
+  return new Promise<DesktopBridgeResult<C>>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reportUnanswered(channel, deadlineMs);
+      reject(new Error(timeoutMessage(channel, deadlineMs)));
+    }, deadlineMs);
+    answer.then(
+      value => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      error => {
+        clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
+};
 
 /** One synchronous read, answered before any document script runs. */
 const sendSync = <C extends DesktopBridgeSyncChannel>(

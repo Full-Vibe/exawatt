@@ -205,7 +205,7 @@ describe('createDiagnosticsReports', () => {
 });
 
 describe('appChannels', () => {
-  function app(window: unknown) {
+  function app(window: unknown, inFlight: Record<string, number> = {}) {
     const recorded: Array<{ event: string; fields?: unknown }> = [];
     const table = appChannels({
       buildInfo: () => ({ sha: 'abc' }),
@@ -215,9 +215,68 @@ describe('appChannels', () => {
       },
       record: (event, fields) => recorded.push({ event, fields }),
       windowFor: () => window as never,
+      handlersInFlight: channel =>
+        Object.prototype.hasOwnProperty.call(inFlight, channel)
+          ? inFlight[channel]
+          : null,
     });
     return { table, recorded };
   }
+
+  it('records the channel the renderer stopped waiting on, and whether main is still in its handler (BUG-362)', async () => {
+    const { table, recorded } = app(null, {
+      'workspace:load': 3,
+      'pty:list': 0,
+    });
+    await call(table, 'app:bridge-unanswered', {
+      channel: 'workspace:load',
+      deadlineMs: 10_000,
+    });
+    await call(table, 'app:bridge-unanswered', {
+      channel: 'pty:list',
+      deadlineMs: 10_000,
+    });
+    expect(recorded).toEqual([
+      {
+        event: 'bridge.unanswered',
+        fields: { channel: 'workspace:load', deadlineMs: 10_000, inFlight: 3 },
+      },
+      {
+        event: 'bridge.unanswered',
+        fields: { channel: 'pty:list', deadlineMs: 10_000, inFlight: 0 },
+      },
+    ]);
+  });
+
+  it('never logs a channel name main does not handle, and still leaves the line', async () => {
+    const { table, recorded } = app(null);
+    await call(table, 'app:bridge-unanswered', {
+      channel: 'text the page made up',
+      deadlineMs: 'soon',
+    });
+    await call(table, 'app:bridge-unanswered', 'not an object');
+    const empty = { channel: null, deadlineMs: null, inFlight: null };
+    expect(recorded).toEqual([
+      { event: 'bridge.unanswered', fields: empty },
+      { event: 'bridge.unanswered', fields: empty },
+    ]);
+  });
+
+  it('bounds the unanswered reports of a main that answers nothing, apart from render errors', async () => {
+    const { table, recorded } = app(null, { 'workspace:load': 1 });
+    for (let i = 0; i < 50; i += 1) {
+      await call(table, 'app:bridge-unanswered', {
+        channel: 'workspace:load',
+        deadlineMs: 10_000,
+      });
+    }
+    await call(table, 'app:report-render-error', { message: 'boom' });
+    const events = recorded.map(r => r.event);
+    expect(
+      events.filter(event => event === 'bridge.unanswered').length
+    ).toBeLessThanOrEqual(10);
+    expect(events).toContain('renderer.error-boundary');
+  });
 
   it('records a caught render error, keeping only string fields', async () => {
     const { table, recorded } = app(null);
@@ -511,6 +570,7 @@ describe('registerMainChannels', () => {
         ipcMain: { on: channel => sync.push(channel) },
       } as never,
       handle: channel => trusted.push(channel),
+      handlersInFlight: () => null,
       assertTrustedSender: () => {},
       build: {
         buildInfo: { sha: 'abc', branch: 'master', delivery: 'dogfood' },
