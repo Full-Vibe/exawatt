@@ -10,6 +10,7 @@ import {
   type Listing,
   type ListingTool,
 } from './process-kill-guard';
+import type { HarnessGuardHook } from '../harness-events/channel';
 
 const HELPER =
   '/Applications/Slack.app/Contents/Frameworks/Slack Helper.app/Contents/MacOS/Slack Helper';
@@ -29,15 +30,23 @@ function guardWith(
 ) {
   const recorded: Array<[string, Record<string, unknown> | undefined]> = [];
   const runner = vi.fn(run);
-  const guard = createSafetyGuard({
+  const clock = { at: 0 };
+  const judge = createSafetyGuard({
     controls: () => controls,
     protectedPids: () => new Set(),
     sessionRootPid: () => null,
     record: (event, fields) => recorded.push([event, fields]),
     run: runner,
     home: '/Users/op',
+    now: () => clock.at,
   });
-  return { guard, recorded, run: runner };
+  /** A hook the harness is still waiting on, unless the test says it closed. */
+  const guard = (
+    sessionId: string,
+    payload: unknown,
+    hook: HarnessGuardHook = { waiting: () => true }
+  ) => judge(sessionId, payload, hook);
+  return { guard, recorded, run: runner, clock };
 }
 
 const bash = (command: string) => ({
@@ -123,6 +132,91 @@ describe('createSafetyGuard', () => {
     ).toBeNull();
     expect(await guard('pty-3', 'not a payload')).toBeNull();
     expect(run).not.toHaveBeenCalled();
+  });
+});
+
+describe('createSafetyGuard — a hook that closed before the answer (BUG-364)', () => {
+  it('never records a denial the harness did not wait for', async () => {
+    const { guard, recorded, clock } = guardWith(
+      { processKillGuard: true },
+      async (tool, args) => {
+        // Main was slow: the hook's own timeout passes while this runs.
+        clock.at = 6_200;
+        if (tool === 'pgrep') return { stdout: '42\n', stderr: '', exitCode: 0 };
+        if (args.join(' ').endsWith('comm=')) {
+          return { stdout: `   42     1 ${HELPER}`, stderr: '', exitCode: 0 };
+        }
+        return { stdout: `   42 ${HELPER}`, stderr: '', exitCode: 0 };
+      }
+    );
+
+    await guard('pty-3', bash('pkill -f Slack'), { waiting: () => false });
+
+    expect(recorded.map(([event]) => event)).not.toContain('safety.denied');
+    expect(recorded).toContainEqual([
+      'safety.undecided',
+      expect.objectContaining({
+        control: 'processKillGuard',
+        session: 'pty-3',
+        outcome: 'unanswered',
+        concluded: 'refused',
+        waitedMs: 6_200,
+      }),
+    ]);
+  });
+
+  it('records the same for a command it would have allowed', async () => {
+    const { guard, recorded } = guardWith({ processKillGuard: true });
+
+    await guard('pty-3', bash('kill 4242'), { waiting: () => false });
+
+    expect(recorded).toEqual([
+      [
+        'safety.undecided',
+        expect.objectContaining({ outcome: 'unanswered', concluded: 'allowed' }),
+      ],
+    ]);
+  });
+
+  it('asks whether the hook is waiting only after the check has finished', async () => {
+    let waiting = true;
+    const { guard, recorded } = guardWith(
+      { processKillGuard: true },
+      async () => {
+        waiting = false;
+        throw new ListingFailure('pgrep did not answer within 1.5s');
+      }
+    );
+
+    await guard('pty-3', bash('pkill -f Slack'), { waiting: () => waiting });
+
+    expect(recorded.map(([event]) => event)).not.toContain('safety.denied');
+    expect(
+      recorded.every(([, fields]) => fields?.outcome === 'unanswered')
+    ).toBe(true);
+  });
+
+  it('leaves a line when the guard itself throws, and still decides nothing', async () => {
+    const recorded: Array<[string, Record<string, unknown> | undefined]> = [];
+    const guard = createSafetyGuard({
+      controls: () => {
+        throw new TypeError('settings exploded');
+      },
+      protectedPids: () => new Set(),
+      sessionRootPid: () => null,
+      record: (event, fields) => recorded.push([event, fields]),
+    });
+
+    await expect(
+      guard('pty-3', bash('pkill -f Slack'), { waiting: () => true })
+    ).rejects.toThrow('settings exploded');
+
+    expect(recorded).toEqual([
+      [
+        'safety.undecided',
+        expect.objectContaining({ outcome: 'allowed', errorName: 'TypeError' }),
+      ],
+    ]);
   });
 });
 

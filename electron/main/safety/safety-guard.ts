@@ -117,6 +117,12 @@ export function enforcedSafetyControls(deps: {
  * Every refusal is recorded as `safety.denied`, and every command it could
  * not judge as `safety.undecided`, which is the audit trail an operator (or a
  * future managed Workspace) reads back.
+ *
+ * `safety.denied` is written only for a refusal the harness was still
+ * waiting for. A hook that closed first means the harness's own timeout
+ * passed and the command ran unjudged, whatever the guard concluded later;
+ * that is `safety.undecided` with outcome `unanswered` and what the guard
+ * would have said, never a denial that did not happen (BUG-364).
  */
 export function createSafetyGuard(deps: {
   /** The operator's controls, or null when they cannot be read. */
@@ -128,10 +134,13 @@ export function createSafetyGuard(deps: {
   record: DiagnosticRecorder;
   run?: ProcessKillGuardDependencies['run'];
   home?: string;
+  now?: () => number;
 }): HarnessGuard {
   const run = deps.run ?? runListing;
   const home = deps.home ?? os.homedir();
-  return async (sessionId, payload) => {
+  const now = deps.now ?? Date.now;
+  const judge: HarnessGuard = async (sessionId, payload, hook) => {
+    const startedAt = now();
     const controls = deps.controls();
     if (controls && !isSafetyControlEnabled(controls, 'processKillGuard')) {
       return null;
@@ -158,13 +167,37 @@ export function createSafetyGuard(deps: {
         ],
       };
     }
+    const concluded = verdict.refusal ? 'refused' : 'allowed';
+    // Asked last, after every await: this is the moment the answer is
+    // written, and only an answer the harness still waits for is applied.
+    const applied = hook.waiting();
     for (const { cause } of verdict.undecided) {
       deps.record('safety.undecided', {
         control: 'processKillGuard',
         session: sessionId,
         cause,
-        outcome: verdict.refusal ? 'refused' : 'allowed',
+        outcome: applied ? concluded : 'unanswered',
       });
+    }
+    const decision = verdict.refusal
+      ? {
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: verdict.refusal,
+          },
+        }
+      : null;
+    if (!applied) {
+      deps.record('safety.undecided', {
+        control: 'processKillGuard',
+        session: sessionId,
+        cause: 'the hook closed before Exawatt answered, so the command ran unchecked',
+        outcome: 'unanswered',
+        concluded,
+        waitedMs: Math.max(0, now() - startedAt),
+      });
+      return decision;
     }
     if (!verdict.refusal) return null;
     deps.record('safety.denied', {
@@ -172,12 +205,22 @@ export function createSafetyGuard(deps: {
       session: sessionId,
       reason: verdict.refusal,
     });
-    return {
-      hookSpecificOutput: {
-        hookEventName: 'PreToolUse',
-        permissionDecision: 'deny',
-        permissionDecisionReason: verdict.refusal,
-      },
-    };
+    return decision;
+  };
+  return async (sessionId, payload, hook) => {
+    try {
+      return await judge(sessionId, payload, hook);
+    } catch (error) {
+      // The channel answers a guard that threw with "no decision", and the
+      // harness proceeds. That is unchanged; it now leaves a line.
+      deps.record('safety.undecided', {
+        control: 'processKillGuard',
+        session: sessionId,
+        cause: 'the guard itself failed',
+        outcome: 'allowed',
+        errorName: error instanceof Error ? error.name : 'unknown',
+      });
+      throw error;
+    }
   };
 }

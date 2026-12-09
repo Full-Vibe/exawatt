@@ -46,8 +46,20 @@ export interface ChannelRegistration {
  */
 export type HarnessGuard = (
   sessionId: string,
-  payload: unknown
+  payload: unknown,
+  hook: HarnessGuardHook
 ) => Promise<Record<string, unknown> | null>;
+
+/**
+ * The hook request a guard is answering. The harness gives a guard hook a
+ * few seconds and then runs the command without an answer, so a decision
+ * reached after that was never applied: the guard asks before it records one
+ * as applied (BUG-364).
+ */
+export interface HarnessGuardHook {
+  /** False once the request closed before any answer was written. */
+  waiting(): boolean;
+}
 
 /** The path a safety-control hook posts to; every other path is an event. */
 export const GUARD_PATH = '/guard';
@@ -277,6 +289,13 @@ export class HarnessEventChannel extends EventEmitter {
       // A decision, not an event: answered once the guard has judged, and
       // never emitted. Anything that goes wrong answers `{}`, which the
       // harness reads as "no decision" and proceeds with.
+      let hookClosed = false;
+      response.once('close', () => {
+        if (!response.writableFinished) hookClosed = true;
+      });
+      const hook: HarnessGuardHook = {
+        waiting: () => !hookClosed && !answered && !response.destroyed,
+      };
       request.on('end', () => {
         const guard = this.guard;
         if (aborted || !guard) return done(200);
@@ -286,7 +305,7 @@ export class HarnessEventChannel extends EventEmitter {
         } catch {
           return done(200);
         }
-        guard(sessionId, payload).then(
+        guard(sessionId, payload, hook).then(
           decision => done(200, decision ?? {}),
           () => done(200)
         );

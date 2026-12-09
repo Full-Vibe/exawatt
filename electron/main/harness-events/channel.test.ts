@@ -1,5 +1,5 @@
 import { networkInterfaces } from 'os';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HarnessEventChannel } from './channel';
 import { claudeHookEvent } from './claude-hooks';
 import type { HarnessEvent } from './delegation-state';
@@ -114,6 +114,49 @@ describe('HarnessEventChannel', () => {
     expect((await guardPost('{}')).body).toEqual({});
     // And a stranger's token decides nothing.
     expect((await guardPost('{}', 'wrong')).status).toBe(404);
+  });
+
+  it('tells the guard when the hook request closed before it answered (BUG-364)', async () => {
+    const target = await started();
+    const registration = target.register('pty-1', claudeHookEvent)!;
+    let release!: () => void;
+    const held = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    const seenWaiting: boolean[] = [];
+    let judged!: () => void;
+    const finished = new Promise<void>(resolve => {
+      judged = resolve;
+    });
+    let observe: (() => boolean) | null = null;
+    target.setGuard(async (_sessionId, _payload, hook) => {
+      seenWaiting.push(hook.waiting());
+      observe = () => hook.waiting();
+      await held;
+      seenWaiting.push(hook.waiting());
+      judged();
+      return { hookSpecificOutput: { permissionDecision: 'deny' } };
+    });
+
+    // The harness's hook gives up: its timeout passes and it hangs up.
+    const hangUp = new AbortController();
+    const post = fetch(`http://127.0.0.1:${registration.port}/guard`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-exawatt-token': registration.token,
+      },
+      body: JSON.stringify({ tool_name: 'Bash' }),
+      signal: hangUp.signal,
+    }).catch(() => null);
+    await vi.waitFor(() => expect(observe).not.toBeNull());
+    hangUp.abort();
+    await post;
+    await vi.waitFor(() => expect(observe!()).toBe(false));
+    release();
+    await finished;
+
+    expect(seenWaiting).toEqual([true, false]);
   });
 
   it('keeps two live Sessions apart', async () => {
