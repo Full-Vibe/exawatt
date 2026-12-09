@@ -20,6 +20,7 @@ import type {
   AgentSourceSnapshot,
 } from '@exawatt/core';
 import type { AgentModelCatalog } from '@exawatt/core/desktop-bridge';
+import { callBridge } from '@/lib/bridge';
 
 export type AgentSourceId = AgentHarness;
 
@@ -604,12 +605,11 @@ export async function loadAgentSourcePreferences(): Promise<AgentSourcePreferenc
 }
 
 /**
- * Ceiling on how long the composer will wait for a source to describe itself.
- * Comfortably above the main process's own probe deadlines, so this only fires
- * when the bridge itself fails to answer — never as a second, tighter race.
+ * One read of a source's model catalog. The bridge's own deadline ends a
+ * call main never answers (`callBridge`, BUG-362), so nothing here races a
+ * timer. Unanswered leaves the catalog unknown, which is null; a failure
+ * main answered with is still thrown, as it always was.
  */
-const MODEL_CATALOG_DEADLINE_MS = 25_000;
-
 async function requestAgentModelCatalog(
   source: AgentSourceId,
   projectDir: string,
@@ -617,19 +617,11 @@ async function requestAgentModelCatalog(
 ): Promise<AgentModelCatalog | null> {
   const listModels = window.electron?.pty?.listAgentModels;
   if (!listModels) return null;
-
-  let timeoutId: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<null>(resolve => {
-    timeoutId = setTimeout(() => resolve(null), MODEL_CATALOG_DEADLINE_MS);
-  });
-  try {
-    return await Promise.race([
-      listModels(source, projectDir, refresh),
-      timeout,
-    ]);
-  } finally {
-    if (timeoutId !== undefined) clearTimeout(timeoutId);
-  }
+  const outcome = await callBridge('pty.listAgentModels', () =>
+    listModels(source, projectDir, refresh)
+  );
+  if (outcome.status === 'failed') throw outcome.error;
+  return outcome.status === 'answered' ? outcome.value : null;
 }
 
 export async function loadAgentModelCatalog(

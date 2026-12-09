@@ -5,6 +5,7 @@ import { SessionModelControl } from './session-model-control';
 import { SessionPermissionMode } from './session-permission-mode';
 import type { SessionTab } from './use-workspace-state';
 import type { SessionModelChange } from '@exawatt/core/desktop-bridge';
+import { callBridge } from '@/lib/bridge';
 
 export function LiveSessionModelControl({
   tab,
@@ -21,7 +22,15 @@ export function LiveSessionModelControl({
     const api = window.electron?.pty;
     if (!api || !harness || harness === 'shell')
       throw new Error('Model catalog unavailable.');
-    return api.listAgentModels(harness, tab.cwd);
+    // The dialog shows one sentence for a catalog it could not load, so
+    // both bad outcomes reject; `callBridge` has already logged which.
+    const outcome = await callBridge('pty.listAgentModels', () =>
+      api.listAgentModels(harness, tab.cwd)
+    );
+    if (outcome.status === 'answered') return outcome.value;
+    throw outcome.status === 'failed'
+      ? outcome.error
+      : new Error('Model catalog unanswered.');
   }, [harness, tab.cwd]);
   const apply = useCallback(
     (choice: SessionModelChange) => change(tab.id, choice),

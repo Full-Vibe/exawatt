@@ -181,6 +181,18 @@
       "dependsOn": ["core", "harness-events", "shell"]
     },
     {
+      "id": "bridge",
+      "summary": "The renderer's owner for calls to Electron main: one call's outcome (answered, failed, unanswered) and the pending hold behind a control.",
+      "environment": "dom",
+      "paths": ["src/lib/bridge/"],
+      "entrypoints": ["src/lib/bridge/index.ts"],
+      "dependsOn": ["core"],
+      "contractTests": [
+        "src/lib/bridge/call-bridge.dom.test.ts",
+        "src/lib/bridge/use-pending-action.dom.test.tsx"
+      ]
+    },
+    {
       "id": "workspace",
       "summary": "The Agent and Team altitudes: workspace state, tabs and the Project ribbon, the launcher, Sessions and their controls.",
       "environment": "dom",
@@ -227,7 +239,7 @@
         "src/components/workspace/workspace-state/workspace-model.ts",
         "src/components/workspace/workspace-theme.ts"
       ],
-      "dependsOn": ["core", "ui-model"]
+      "dependsOn": ["bridge", "core", "ui-model"]
     },
     {
       "id": "fleet",

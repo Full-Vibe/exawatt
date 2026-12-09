@@ -29,7 +29,8 @@ The modules (environment; dependencies):
 | `bus` | `electron/main/bus/` | electron | core, shell, harness-events, bus-transports, pty | 11 / 1 |
 | `roadmap` | `electron/main/roadmap/` | electron | core, pty | 9 / 2 |
 | `consumption` | `electron/main/consumption/` | electron | core, shell, harness-events | 13 / 8 |
-| `workspace` | `src/components/workspace/` | dom | core, ui-model | 114 / 40 |
+| `bridge` | `src/lib/bridge/` (added 2026-12-09, BUG-362) | dom | core | 2 / 1 |
+| `workspace` | `src/components/workspace/` | dom | bridge, core, ui-model | 114 / 40 |
 | `fleet` | `src/components/fleet/` | dom | core, ui-model, workspace | 52 / 15 |
 | `website` | `src/components/site/` | dom | core, ui-model, workspace, fleet | 69 / 36 |
 | `delivery` | `scripts/`, `.githooks/` | node | core | 237 / 3 |

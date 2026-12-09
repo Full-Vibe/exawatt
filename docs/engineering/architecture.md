@@ -98,15 +98,15 @@ never begins is `not-presented`); the renderer asks only through
 focus, and which reports every failure in one notice.
 
 The source tree's module boundaries are declared in `modules.json`
-(ENG-039): 13 modules today (`core`, `ui-model`, the main-process `shell`,
+(ENG-039): 14 modules today (`core`, `ui-model`, the main-process `shell`,
 `pty`, `harness-events`, `bus-transports`, `bus`, `roadmap` and
-`consumption`, the renderer's `workspace`, `fleet` and `website`, and the
-`delivery` system), each with its paths, entrypoints, the modules it may
+`consumption`, the renderer's `bridge`, `workspace`, `fleet` and `website`,
+and the `delivery` system), each with its paths, entrypoints, the modules it may
 import, its environment and its contract tests. The declared dependencies are
 a DAG: `core` at the bottom; `shell` (the login shell and harness homes) under
 every main-process module that starts a harness; `pty` over `harness-events`
-and `bus-transports`; `bus` over `pty`; `fleet` and `website` over
-`workspace`. `pnpm modules:check` holds every import to it, and the landing
+and `bus-transports`; `bus` over `pty`; `workspace` over `bridge`; `fleet`
+and `website` over `workspace`. `pnpm modules:check` holds every import to it, and the landing
 checks a change inside a module with that module's own checks.
 
 The main/renderer boundary is one typed contract, the **desktop bridge
@@ -126,6 +126,21 @@ them; and tests install one double built from it
 contract's argument tuple, before a handler runs. The contract lives in core
 because core is already the Electron-free module both processes import by
 package name; it imports nothing outside core.
+
+Every request has a deadline, by channel class (BUG-362). Preload's `invoke`
+is the one door, so the deadline lives there: `BRIDGE_CHANNEL_CLASS` in
+`electron/main/preload.ts` classes every request channel (`read`, `write`,
+`probe`, `process`, `long`, `operator`), and a channel without a class fails
+`tsc`. The numbers sit above main's own bounds for the same work; `operator`
+channels wait on the person and have none. Past its deadline a call rejects
+with a timeout that travels in the Error's message, the only field
+`contextBridge` keeps (`readBridgeTimeout` in the contract recognises it),
+and preload tells main, which records `bridge.unanswered` with the channel,
+the deadline and how many of that channel's handlers main is still running.
+The renderer calls main through `src/lib/bridge`: `callBridge` returns
+`answered`, `failed` or `unanswered` and reports the last two, and
+`usePendingAction` is the hold behind a disabled control. Unanswered is not
+failed: main may still finish the work.
 
 Electron main also owns read-only host-power observations (`host-power.ts`):
 revisioned AC/battery, screen-lock, and suspend/resume facts on the same typed
