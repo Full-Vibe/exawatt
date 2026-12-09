@@ -84,6 +84,22 @@ describe('RendererErrorReporter', () => {
     expect(reports.map(r => r.message)).toEqual(['same']);
   });
 
+  it('reports the same error again once its minute has passed (BUG-360)', () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-09T12:00:00.000Z'));
+      const reports = installReporter();
+      windowError('same');
+      windowError('same');
+      // A window lasts weeks. The error comes back with nothing in between.
+      vi.advanceTimersByTime(20 * 24 * 60 * 60_000);
+      windowError('same');
+      expect(reports.map(r => r.message)).toEqual(['same', 'same']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('sends at most ten reports a minute from a page stuck in an error loop', () => {
     const reports = installReporter();
     for (let i = 0; i < 30; i += 1) windowError(`loop ${i}`);

@@ -11,8 +11,15 @@ import type { RenderErrorReport } from '@exawatt/core/desktop-bridge';
  * callback that throws, used to vanish, so an "I saw something weird" report
  * had no trail. This reports the window's `error` and `unhandledrejection`
  * events through the same desktop channel. Browser noise that is not a
- * defect is skipped; repeats are dropped; and the page sends at most
- * `MAX_PER_MINUTE`, with main bounding the channel again on its side.
+ * defect is skipped; an immediate repeat is dropped for the rest of its
+ * minute; and the page sends at most `MAX_PER_MINUTE`, with main bounding
+ * the channel again on its side.
+ *
+ * The repeat memory ends with the minute (BUG-360). It used to last as long
+ * as the window, and a window lasts weeks: an error that came back on day
+ * twenty with nothing else in between was never reported again. Main counts
+ * the repeats it is sent instead of rewriting them, so one a minute costs
+ * the log nothing.
  */
 
 const MAX_PER_MINUTE = 10;
@@ -48,13 +55,14 @@ export function RendererErrorReporter() {
       source: string | null
     ) => {
       if (!message || NOISE.some(pattern => pattern.test(message))) return;
-      const key = `${kind}\n${message}`;
-      if (key === lastKey) return;
       const now = Date.now();
       if (now - minuteStartedAt >= 60_000) {
         minuteStartedAt = now;
         sentThisMinute = 0;
+        lastKey = '';
       }
+      const key = `${kind}\n${message}`;
+      if (key === lastKey) return;
       if (sentThisMinute >= MAX_PER_MINUTE) return;
       sentThisMinute += 1;
       lastKey = key;
