@@ -32,19 +32,47 @@ import {
 
 /**
  * Main-process diagnostics: `logs/main.jsonl`, bounded and rotated, alongside
- * `updater.jsonl` / `auth.jsonl` / `summarizer.jsonl`. A recorder that cannot
- * open its file degrades to a no-op — instrumentation must never keep the app
- * from booting.
+ * `updater.jsonl` / `auth.jsonl` / `summarizer.jsonl`. Opening never throws:
+ * instrumentation must never keep the app from booting. A log that cannot be
+ * written keeps its newest lines in memory, tries again, and says so
+ * (`createDiagnosticsLog`, `diagnosticsLogHealth`).
+ *
+ * ## What a worst day writes (BUG-360)
+ *
+ * Rotation bounds the disk whatever the sources do: at most two generations
+ * of `STALL_LOG_MAX_BYTES`, 512 KB. The budgets decide something else: how
+ * much of those 512 KB one looping source can take from the others. Every
+ * budget refills, so the number that matters is a day at the ceiling, with
+ * each line at its largest (strings are cut at 400 characters):
+ *
+ *   main.stall                     120 a day x 1.04 KB = 125 KB
+ *   main.unhandled-rejection       120 a day x 1.0 KB  = 120 KB
+ *   renderer.error-boundary        120 a day x 1.5 KB  = 180 KB
+ *   renderer.error                 120 a day x 1.5 KB  = 180 KB
+ *   renderer.unhandled-rejection   120 a day x 1.5 KB  = 180 KB
+ *   child / renderer / renderer-server deaths
+ *                              3 x 240 a day x 0.2 KB  = 145 KB
+ *   delegation.turn-reclaimed      240 a day x 0.25 KB =  60 KB
+ *
+ * plus at most a few dozen `.suppressed` summary lines per source. One
+ * source alone tops out at about a third of what rotation keeps, so it
+ * cannot push a day of the others out. All of them at the ceiling at once
+ * write about 1 MB, which turns the two generations over twice: the log
+ * then holds the last half day, and every stretch that was dropped is named
+ * in a summary line inside it. The run-long budgets these replace wrote less
+ * on such a day and then nothing for the rest of the run.
+ *
+ * Sources that write straight to this log are one line per rare event and
+ * have no budget. One that can repeat belongs behind
+ * `boundDiagnosticRecorder`.
+ *
+ * For scale, the operator's 256 KB file on 2026-12-09 held seven weeks.
  */
 export function openMainDiagnostics(userDataPath: string): DiagnosticRecorder {
-  try {
-    return createDiagnosticsLog(
-      path.join(userDataPath, 'logs', 'main.jsonl'),
-      STALL_LOG_MAX_BYTES
-    );
-  } catch {
-    return () => {};
-  }
+  return createDiagnosticsLog(
+    path.join(userDataPath, 'logs', 'main.jsonl'),
+    STALL_LOG_MAX_BYTES
+  );
 }
 
 /**

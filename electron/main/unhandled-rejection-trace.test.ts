@@ -1,5 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, describe, expect, it } from 'vitest';
+import { manualSchedule } from './diagnostics-log.test-support';
+import { RECORDER_FAILURE_PAUSE_MS } from './main-thread-stall-trace';
 import {
   UnhandledRejectionTrace,
   installUnhandledRejectionTrace,
@@ -24,11 +26,14 @@ function harness(
   let now = 1_000_000;
   const events: Recorded[] = [];
   const warnings: string[] = [];
+  // The budget's summary timer, fired by hand.
+  const timers = manualSchedule();
   const trace = new UnhandledRejectionTrace({
     record: (event, fields = {}) => {
       events.push({ event, fields });
     },
     now: () => now,
+    schedule: timers.schedule,
     warn: message => {
       warnings.push(message);
     },
@@ -38,11 +43,15 @@ function harness(
     trace,
     events,
     warnings,
+    timers,
     advance(ms: number) {
       now += ms;
     },
   };
 }
+
+const MINUTE = 60_000;
+const DAY = 24 * 60 * MINUTE;
 
 afterEach(() => {
   uninstallUnhandledRejectionTrace();
@@ -71,8 +80,9 @@ describe('UnhandledRejectionTrace', () => {
 
   it('describes a reason that is not an Error without throwing', () => {
     const h = harness();
+    // Each differs from the one before it, so none is counted as a repeat.
     h.trace.handle(undefined);
-    h.trace.handle(null);
+    h.trace.handle(new Error('between'));
     h.trace.handle('a bare string');
     h.trace.handle({ code: 'EFOO' });
     const circular: Record<string, unknown> = {};
@@ -84,11 +94,11 @@ describe('UnhandledRejectionTrace', () => {
     );
     expect(h.events[2]!.fields).toMatchObject({ message: 'a bare string' });
     expect(h.events[3]!.fields).toMatchObject({ message: '{"code":"EFOO"}' });
-    expect(h.trace.isDisabled).toBe(false);
+    expect(h.trace.isPaused).toBe(false);
   });
 
-  it('writes at most the per-minute budget, then one suppressed line per window', () => {
-    const h = harness({ maxRecordsPerMinute: 3 });
+  it('writes at most the per-minute budget, then one suppressed line for the stretch', () => {
+    const h = harness({ budget: { perMinute: 3, perHour: 100, perDay: 100 } });
     for (let index = 0; index < 10; index += 1) {
       h.trace.handle(new Error(`burst ${index}`));
     }
@@ -100,7 +110,7 @@ describe('UnhandledRejectionTrace', () => {
 
     // The window turns over: the suppressed count is written once, and the
     // budget is fresh.
-    h.advance(60_000);
+    h.advance(MINUTE);
     h.trace.handle(new Error('next window'));
     expect(h.events.map(event => event.event)).toEqual([
       'main.unhandled-rejection',
@@ -109,48 +119,93 @@ describe('UnhandledRejectionTrace', () => {
       'main.unhandled-rejection.suppressed',
       'main.unhandled-rejection',
     ]);
-    expect(h.events[3]!.fields).toMatchObject({ count: 7 });
+    expect(h.events[3]!.fields).toMatchObject({
+      suppressed: 7,
+      window: 'minute',
+      limit: 3,
+    });
   });
 
-  it('stops for the run after the per-run budget, announcing it once', () => {
-    const h = harness({ maxRecordsPerMinute: 100, maxRecordsPerRun: 2 });
+  it('refills: a spent day does not silence the next one (BUG-360)', () => {
+    const h = harness({ budget: { perMinute: 100, perHour: 100, perDay: 2 } });
     for (let index = 0; index < 5; index += 1) {
-      h.trace.handle(new Error(`run ${index}`));
+      h.trace.handle(new Error(`day one ${index}`));
     }
-    h.advance(120_000);
-    h.trace.handle(new Error('much later'));
+    h.advance(DAY);
+    h.trace.handle(new Error('day two'));
 
     expect(h.events.map(event => event.event)).toEqual([
       'main.unhandled-rejection',
       'main.unhandled-rejection',
-      'main.unhandled-rejection.exhausted',
+      'main.unhandled-rejection.suppressed',
+      'main.unhandled-rejection',
     ]);
+    expect(h.events[2]!.fields).toMatchObject({ suppressed: 3, window: 'day' });
+    expect(h.events[3]!.fields).toMatchObject({ message: 'day two' });
   });
 
-  it('fails closed when the recorder throws, and never throws itself', () => {
+  it('counts one rejection looping instead of spending the budget on it', () => {
+    // The shipped budget.
+    const h = harness();
+    const looping = new Error('socket closed');
+    for (let index = 0; index < 1_000; index += 1) h.trace.handle(looping);
+    h.trace.handle(new Error('a different failure, the one that matters'));
+
+    expect(h.events.map(event => event.event)).toEqual([
+      'main.unhandled-rejection',
+      'main.unhandled-rejection.suppressed',
+      'main.unhandled-rejection',
+    ]);
+    expect(h.events[1]!.fields).toMatchObject({ repeats: 999, suppressed: 0 });
+  });
+
+  it('records the last rejection of a 25-day run as readily as the first', () => {
+    const h = harness();
+    for (let day = 0; day < 25; day += 1) {
+      for (let n = 0; n < 8; n += 1) {
+        h.trace.handle(new Error(`day ${day} rejection ${n}`));
+        h.advance(DAY / 8);
+      }
+    }
+    h.trace.handle(new Error('the 201st'));
+
+    expect(h.events.map(event => event.event)).toEqual(
+      new Array(201).fill('main.unhandled-rejection')
+    );
+  });
+
+  it('stands back when the recorder throws, never throws itself, then records again', () => {
     let calls = 0;
+    let broken = true;
+    const written: Recorded[] = [];
     const h = harness({
-      record: () => {
+      record: (event, fields = {}) => {
         calls += 1;
-        throw new Error('disk full');
+        if (broken) throw new Error('disk full');
+        written.push({ event, fields });
       },
     });
 
     expect(() => h.trace.handle(new Error('first'))).not.toThrow();
-    expect(h.trace.isDisabled).toBe(true);
+    expect(h.trace.isPaused).toBe(true);
     expect(() => h.trace.handle(new Error('second'))).not.toThrow();
-    // Disabled means disabled: the recorder is not asked again.
+    // Paused means paused: the recorder is not asked again yet.
     expect(calls).toBe(1);
+
+    broken = false;
+    h.advance(RECORDER_FAILURE_PAUSE_MS);
+    h.trace.handle(new Error('third'));
+    expect(written.map(event => event.fields.message)).toEqual(['third']);
   });
 
-  it('fails closed when the console itself throws', () => {
+  it('stands back when the console itself throws', () => {
     const h = harness({
       warn: () => {
         throw new Error('no console');
       },
     });
     expect(() => h.trace.handle(new Error('first'))).not.toThrow();
-    expect(h.trace.isDisabled).toBe(true);
+    expect(h.trace.isPaused).toBe(true);
   });
 });
 

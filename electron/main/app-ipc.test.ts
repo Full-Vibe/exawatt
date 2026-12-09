@@ -283,6 +283,81 @@ describe('appChannels', () => {
     expect(recorded.length).toBeLessThan(50);
   });
 
+  describe('over a long run (BUG-360)', () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-09T12:00:00.000Z'));
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+    const DAY = 24 * 60 * 60_000;
+
+    it('gives each kind of render error its own budget, so a loop of one cannot silence the others', async () => {
+      const { table, recorded } = app(null);
+      // A page throws a different error every few seconds, all day.
+      for (let i = 0; i < 2_000; i += 1) {
+        await call(table, 'app:report-render-error', {
+          kind: 'error',
+          message: `loop ${i}`,
+        });
+        vi.advanceTimersByTime(30_000);
+      }
+      await call(table, 'app:report-render-error', {
+        kind: 'unhandled-rejection',
+        message: 'invoke failed',
+      });
+      await call(table, 'app:report-render-error', { message: 'a boundary' });
+
+      expect(recorded.slice(-2).map(r => r.event)).toEqual([
+        'renderer.unhandled-rejection',
+        'renderer.error-boundary',
+      ]);
+    });
+
+    it('records an error on day 25 as readily as on day one', async () => {
+      const { table, recorded } = app(null);
+      for (let day = 0; day < 25; day += 1) {
+        for (let n = 0; n < 8; n += 1) {
+          await call(table, 'app:report-render-error', {
+            kind: 'error',
+            message: `day ${day} error ${n}`,
+          });
+          vi.advanceTimersByTime(DAY / 8);
+        }
+      }
+      await call(table, 'app:report-render-error', {
+        kind: 'error',
+        message: 'the 201st',
+      });
+
+      expect(recorded.map(r => r.event)).toEqual(
+        new Array(201).fill('renderer.error')
+      );
+    });
+
+    it('counts one error repeating instead of spending the budget on it', async () => {
+      const { table, recorded } = app(null);
+      for (let i = 0; i < 300; i += 1) {
+        await call(table, 'app:report-render-error', {
+          kind: 'error',
+          message: 'the same xterm callback',
+        });
+      }
+      await call(table, 'app:report-render-error', {
+        kind: 'error',
+        message: 'a different failure',
+      });
+
+      expect(recorded.map(r => r.event)).toEqual([
+        'renderer.error',
+        'renderer.error.suppressed',
+        'renderer.error',
+      ]);
+      expect(recorded[1].fields).toMatchObject({ repeats: 299, suppressed: 0 });
+    });
+  });
+
   it('bounds a feedback screenshot to 1600 pixels wide', async () => {
     const resized: unknown[] = [];
     const image = {

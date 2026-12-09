@@ -1,4 +1,9 @@
-import type { DiagnosticRecorder } from './diagnostics-log';
+import {
+  boundDiagnosticRecorder,
+  type DiagnosticBudget,
+  type DiagnosticRecorder,
+} from './diagnostics-log';
+import { RECORDER_FAILURE_PAUSE_MS } from './main-thread-stall-trace';
 
 /**
  * Unhandled-rejection trace for the main process: standing instrumentation,
@@ -21,13 +26,19 @@ import type { DiagnosticRecorder } from './diagnostics-log';
  * - **Bounded on disk.** Writes go through the recorder the caller passes,
  *   which is `createDiagnosticsLog` with its byte cap and single-generation
  *   rotation. Fields are clipped and redacted there before they land.
- * - **Rate limited.** At most `maxRecordsPerMinute` records, and at most
- *   `maxRecordsPerRun` for the life of the process. A loop that rejects
- *   continuously writes one `main.unhandled-rejection.suppressed` line per
- *   minute, then one `main.unhandled-rejection.exhausted` line, then nothing.
- * - **Fails closed.** Any throw from the recorder disables the trace
- *   permanently and silently. A diagnostics path that can itself throw inside
- *   `process.on('unhandledRejection')` is worse than no diagnostics.
+ * - **Rate limited, and never for good.** Records go through
+ *   `boundDiagnosticRecorder` under `UNHANDLED_REJECTION_BUDGET`, which
+ *   refills every minute, hour and day (BUG-360: the budget used to last the
+ *   run, and a run lasts weeks). A loop that rejects with the same reason is
+ *   counted, not rewritten, so it cannot spend the budget a different
+ *   rejection needs. What is held back is summed in one
+ *   `main.unhandled-rejection.suppressed` line per stretch.
+ * - **A failing recorder is left alone, then tried again.** A throw from the
+ *   recorder or the console never leaves `handle`, and the trace records
+ *   nothing for `RECORDER_FAILURE_PAUSE_MS` instead of retrying into the same
+ *   failure. A diagnostics path that can itself throw inside
+ *   `process.on('unhandledRejection')` is worse than no diagnostics; so is
+ *   one that a single bad write switches off for the run.
  * - **Free when nothing is wrong.** Nothing runs until a rejection has already
  *   escaped, so the trace cannot be the reason main is slow.
  * - **Local only.** One JSONL file beside the logs D28 already writes.
@@ -39,19 +50,25 @@ import type { DiagnosticRecorder } from './diagnostics-log';
 
 interface UnhandledRejectionTraceOptions {
   record: DiagnosticRecorder;
-  maxRecordsPerMinute?: number;
-  maxRecordsPerRun?: number;
+  budget?: DiagnosticBudget;
   now?: () => number;
+  /** The budget's summary timer; injected so a test owns it. */
+  schedule?: (run: () => void, ms: number) => () => void;
   /** Injected in tests; the real one prints the warning Node used to. */
   warn?: (message: string) => void;
 }
 
-const DEFAULTS = {
-  maxRecordsPerMinute: 6,
-  maxRecordsPerRun: 200,
+/**
+ * A healthy run has none of these, so the numbers only shape a bad one: the
+ * same burst, hour and day the stall trace allows. Records are at most about
+ * 1 KB (a 400-character message and stack), so a day of distinct rejections
+ * at the ceiling is about 120 KB of the 512 KB rotation keeps.
+ */
+const UNHANDLED_REJECTION_BUDGET: DiagnosticBudget = {
+  perMinute: 6,
+  perHour: 30,
+  perDay: 120,
 };
-
-const WINDOW_MS = 60_000;
 
 /** Enough of a stack to place the rejection; the recorder clips further. */
 const MAX_STACK_LINES = 12;
@@ -88,39 +105,32 @@ function describeReason(reason: unknown): {
 }
 
 export class UnhandledRejectionTrace {
-  private readonly opts: Required<
-    Omit<UnhandledRejectionTraceOptions, 'record' | 'now' | 'warn'>
-  > & {
-    record: DiagnosticRecorder;
-    now: () => number;
-    warn: (message: string) => void;
-  };
+  private readonly record: DiagnosticRecorder;
+  private readonly now: () => number;
+  private readonly warn: (message: string) => void;
 
-  private disabled = false;
-  private runCount = 0;
-  private windowStartedAt = 0;
-  private windowCount = 0;
-  private suppressedInWindow = 0;
-  private exhaustedAnnounced = false;
+  /** The recorder or the console threw: nothing runs before this time. */
+  private pausedUntil = 0;
 
   constructor(options: UnhandledRejectionTraceOptions) {
-    this.opts = {
-      record: options.record,
-      maxRecordsPerMinute:
-        options.maxRecordsPerMinute ?? DEFAULTS.maxRecordsPerMinute,
-      maxRecordsPerRun: options.maxRecordsPerRun ?? DEFAULTS.maxRecordsPerRun,
-      now: options.now ?? Date.now,
-      warn:
-        options.warn ??
-        ((message: string) => {
-          console.warn(message);
-        }),
-    };
+    this.now = options.now ?? Date.now;
+    this.record = boundDiagnosticRecorder(options.record, {
+      ...(options.budget ?? UNHANDLED_REJECTION_BUDGET),
+      countRepeats: true,
+      label: 'main.unhandled-rejection',
+      now: this.now,
+      ...(options.schedule ? { schedule: options.schedule } : {}),
+    });
+    this.warn =
+      options.warn ??
+      ((message: string) => {
+        console.warn(message);
+      });
   }
 
-  /** Whether a throw has silenced this trace for the rest of the process. */
-  get isDisabled(): boolean {
-    return this.disabled;
+  /** Whether a throw has the trace waiting to try again. */
+  get isPaused(): boolean {
+    return this.now() < this.pausedUntil;
   }
 
   /**
@@ -128,56 +138,19 @@ export class UnhandledRejectionTrace {
    * whatever the recorder does.
    */
   handle(reason: unknown): void {
-    if (this.disabled) return;
+    const at = this.now();
+    if (at < this.pausedUntil) return;
     try {
       const described = describeReason(reason);
-      this.opts.warn(
+      this.warn(
         `[main] unhandled promise rejection: ${described.message ?? 'no message'}`
       );
-      this.recordBounded(described);
+      this.record('main.unhandled-rejection', described);
     } catch {
-      // Fail closed: instrumentation that can break the process it watches
-      // is worse than none.
-      this.disabled = true;
+      // Instrumentation that can break the process it watches is worse than
+      // none. Stand back, then try again: never off for the run.
+      this.pausedUntil = at + RECORDER_FAILURE_PAUSE_MS;
     }
-  }
-
-  private recordBounded(described: {
-    name: string | null;
-    message: string | null;
-    stack: string | null;
-  }): void {
-    const now = this.opts.now();
-    if (now - this.windowStartedAt >= WINDOW_MS) {
-      if (this.suppressedInWindow > 0) {
-        this.opts.record('main.unhandled-rejection.suppressed', {
-          count: this.suppressedInWindow,
-          windowMs: WINDOW_MS,
-        });
-      }
-      this.windowStartedAt = now;
-      this.windowCount = 0;
-      this.suppressedInWindow = 0;
-    }
-
-    if (this.runCount >= this.opts.maxRecordsPerRun) {
-      if (!this.exhaustedAnnounced) {
-        this.exhaustedAnnounced = true;
-        this.opts.record('main.unhandled-rejection.exhausted', {
-          maxRecordsPerRun: this.opts.maxRecordsPerRun,
-        });
-      }
-      return;
-    }
-
-    if (this.windowCount >= this.opts.maxRecordsPerMinute) {
-      this.suppressedInWindow += 1;
-      return;
-    }
-
-    this.windowCount += 1;
-    this.runCount += 1;
-    this.opts.record('main.unhandled-rejection', described);
   }
 }
 

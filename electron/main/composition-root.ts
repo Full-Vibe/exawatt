@@ -161,9 +161,13 @@ app.on('browser-window-created', (_event, win) => nativeDialogs.watch(win));
 // Process deaths are bounded so a helper stuck in a crash loop cannot fill
 // the diagnostics log (BUG-223), and bounded per family (`child`, `renderer`,
 // `renderer-server`) so that loop cannot silence the renderer's own record.
+// The budget refills (BUG-360). A recovery that fails writes about five lines
+// (three automatic attempts, the ask, the choice): an hour holds twelve of
+// them, where a family's worst day on record wrote four lines.
 const processDiagnostics = boundDiagnosticRecorderPerFamily(mainDiagnostics, {
   perMinute: 20,
-  perRun: 200,
+  perHour: 60,
+  perDay: 240,
 });
 /** Past confirmation, shutdown owns every process: nothing restarts. */
 const isShuttingDown = () => {

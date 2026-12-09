@@ -4,8 +4,11 @@ import * as os from 'os';
 import * as path from 'path';
 import { transientAllocation } from './cost.test-support';
 import { createDiagnosticsLog } from './diagnostics-log';
+import { manualSchedule } from './diagnostics-log.test-support';
 import {
   MainThreadStallTrace,
+  RECORDER_FAILURE_PAUSE_MS,
+  STALL_BUDGET,
   STALL_LOG_MAX_BYTES,
   beginMainThreadActivity,
   endMainThreadActivity,
@@ -39,11 +42,14 @@ function harness(
 ) {
   let now = 1_000_000;
   const events: Recorded[] = [];
+  // The budget's summary timer, fired by hand.
+  const timers = manualSchedule();
   const trace = new MainThreadStallTrace({
     record: (event, fields = {}) => {
       events.push({ event, fields });
     },
     now: () => now,
+    schedule: timers.schedule,
     sampleMs: 500,
     thresholdMs: 1_000,
     ...overrides,
@@ -56,11 +62,30 @@ function harness(
   return {
     trace,
     events,
+    timers,
     advance(ms: number) {
       now += ms;
     },
+    /** One stall of `ms`, from a loop that was on time before it. */
+    stall(ms = 4_000) {
+      now += 500;
+      trace.sample();
+      now += 500 + ms;
+      trace.sample();
+    },
+    /** Time that passes with the machine asleep, which is not a stall. */
+    sleep(ms: number) {
+      trace.suspend();
+      now += ms;
+      trace.sample();
+      trace.resume();
+    },
   };
 }
+
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
 
 describe('system sleep (BUG-223)', () => {
   // Every clock Node exposes on macOS counts through sleep, so a closed lid
@@ -99,8 +124,8 @@ describe('system sleep (BUG-223)', () => {
     expect(h.events[0].fields.stallMs).toBe(4_000);
   });
 
-  it('does not spend the run budget on sleeps', () => {
-    const h = harness({ maxRecordsPerRun: 2 });
+  it('does not spend the budget on sleeps', () => {
+    const h = harness({ budget: { perMinute: 2, perHour: 2, perDay: 2 } });
     for (let i = 0; i < 10; i += 1) {
       h.trace.suspend();
       h.advance(60_000);
@@ -110,7 +135,6 @@ describe('system sleep (BUG-223)', () => {
     h.advance(500 + 2_000);
     h.trace.sample();
     expect(h.events.map(e => e.event)).toEqual(['main.stall']);
-    expect(h.trace.isDisabled).toBe(false);
   });
 });
 
@@ -212,7 +236,7 @@ describe('what was running', () => {
 
 describe('it can never run away', () => {
   it('rate limits to a fixed number of records per minute', () => {
-    const h = harness({ maxRecordsPerMinute: 3 });
+    const h = harness({ budget: { ...STALL_BUDGET, perMinute: 3 } });
     // Ten stalls inside one minute of simulated time.
     for (let i = 0; i < 10; i += 1) {
       h.advance(500);
@@ -225,12 +249,19 @@ describe('it can never run away', () => {
       e => e.event === 'main.stall.suppressed'
     );
     expect(stalls).toHaveLength(3);
-    // One line says the recorder went quiet, then silence for the window.
-    expect(suppressed).toHaveLength(1);
+    expect(suppressed).toEqual([]);
+
+    // The minute ends: one line says how many stalls it dropped.
+    h.timers.fire();
+    expect(h.events.at(-1)).toMatchObject({
+      event: 'main.stall.suppressed',
+      fields: { suppressed: 7, window: 'minute', limit: 3 },
+    });
+    expect(h.events).toHaveLength(4);
   });
 
   it('reopens the budget on the next minute, so a later stall is not lost', () => {
-    const h = harness({ maxRecordsPerMinute: 1 });
+    const h = harness({ budget: { ...STALL_BUDGET, perMinute: 1 } });
     h.advance(500);
     h.trace.sample();
     h.advance(4_500);
@@ -250,20 +281,54 @@ describe('it can never run away', () => {
     expect(h.events.filter(e => e.event === 'main.stall')).toHaveLength(2);
   });
 
-  it('goes permanently silent after a per-run ceiling', () => {
-    const h = harness({ maxRecordsPerMinute: 1_000, maxRecordsPerRun: 5 });
-    for (let i = 0; i < 50; i += 1) {
-      h.advance(500);
-      h.trace.sample();
-      h.advance(4_500);
-      h.trace.sample();
-    }
+  it('keeps sampling when the day is spent, and records again when it refills', () => {
+    const h = harness({ budget: { perMinute: 100, perHour: 100, perDay: 5 } });
+    for (let i = 0; i < 50; i += 1) h.stall();
     expect(h.events.filter(e => e.event === 'main.stall')).toHaveLength(5);
+
+    // The old run-long ceiling switched the trace off here, for good.
+    h.sleep(DAY);
+    h.stall(2_000);
+
+    const stalls = h.events.filter(e => e.event === 'main.stall');
+    expect(stalls).toHaveLength(6);
+    expect(stalls[5].fields.stallMs).toBe(2_000);
+    // And the 45 it dropped are counted in the log, before that record.
+    const dropped = h.events
+      .filter(e => e.event === 'main.stall.suppressed')
+      .reduce((sum, e) => sum + (e.fields.suppressed as number), 0);
+    expect(dropped).toBe(45);
+  });
+
+  it('records the last stall of a 25-day run as readily as the first (BUG-360)', () => {
+    // The shipped budget. Eight stalls a day for 25 days is 200 records,
+    // which is exactly where the run-long budget went dark.
+    const h = harness();
+    for (let day = 0; day < 25; day += 1) {
+      for (let n = 0; n < 8; n += 1) {
+        h.stall();
+        h.sleep(DAY / 8 - 5_000);
+      }
+    }
+    h.stall(3_000);
+
+    expect(h.events.map(e => e.event)).toEqual(
+      new Array(201).fill('main.stall')
+    );
+    expect(h.events.at(-1)!.fields.stallMs).toBe(3_000);
+  });
+
+  it('allows a bad hour its detail and still bounds a machine that stalls all day', () => {
+    const h = harness();
+    // A stall every five seconds for a whole day.
+    for (let i = 0; i < DAY / 5_000; i += 1) h.stall(4_000);
+
+    const stalls = h.events.filter(e => e.event === 'main.stall');
+    expect(stalls).toHaveLength(STALL_BUDGET.perDay);
+    // The first hour holds its full hourly budget, not a minute's worth.
     expect(
-      h.events.filter(e => e.event === 'main.stall.exhausted')
-    ).toHaveLength(1);
-    // And it stops detecting too, so the cost returns to zero.
-    expect(h.trace.isDisabled).toBe(true);
+      stalls.filter(e => (e.fields.uptimeMs as number) <= HOUR)
+    ).toHaveLength(STALL_BUDGET.perHour);
   });
 
   it('has a hard disk ceiling, proved by writing far past it', () => {
@@ -274,8 +339,11 @@ describe('it can never run away', () => {
       record,
       sampleMs: 1,
       thresholdMs: 1,
-      maxRecordsPerMinute: Number.MAX_SAFE_INTEGER,
-      maxRecordsPerRun: Number.MAX_SAFE_INTEGER,
+      budget: {
+        perMinute: Number.POSITIVE_INFINITY,
+        perHour: Number.POSITIVE_INFINITY,
+        perDay: Number.POSITIVE_INFINITY,
+      },
       now: (() => {
         let t = 0;
         return () => (t += 10_000);
@@ -294,24 +362,31 @@ describe('it can never run away', () => {
     expect(fs.readdirSync(dir).sort()).toEqual(['main.jsonl', 'main.jsonl.1']);
   });
 
-  it('disables itself silently when the recorder throws', () => {
-    const trace = new MainThreadStallTrace({
-      record: () => {
-        throw new Error('disk is gone');
+  it('stands back when the recorder throws, then records again', () => {
+    let broken = true;
+    const written: Recorded[] = [];
+    const h = harness({
+      record: (event, fields = {}) => {
+        if (broken) throw new Error('disk is gone');
+        written.push({ event, fields });
       },
-      sampleMs: 500,
-      thresholdMs: 1_000,
-      now: (() => {
-        let t = 0;
-        return () => (t += 5_000);
-      })(),
     });
-    trace.start();
-    expect(() => trace.sample()).not.toThrow();
-    expect(trace.isDisabled).toBe(true);
-    // And it stays inert rather than retrying into the same failure.
-    expect(() => trace.sample()).not.toThrow();
-    expect(trace.begin('pty:create')).toBe(0);
+    expect(() => h.stall()).not.toThrow();
+    expect(h.trace.isPaused).toBe(true);
+    // It does not retry into the same failure on every stall.
+    expect(() => h.stall()).not.toThrow();
+    expect(written).toEqual([]);
+    // Work is still named while it waits: nothing about the trace is off.
+    expect(h.trace.begin('pty:create')).not.toBe(0);
+
+    broken = false;
+    h.sleep(RECORDER_FAILURE_PAUSE_MS);
+    expect(h.trace.isPaused).toBe(false);
+    h.stall(2_000);
+
+    expect(written.map(e => e.event)).toEqual(['main.stall']);
+    // The record says the two stalls before it were seen and not written.
+    expect(written[0].fields).toMatchObject({ stallMs: 2_000, unrecorded: 2 });
   });
 
   it('is inert, not throwing, when no trace is installed', () => {

@@ -12,7 +12,7 @@ import {
 } from './appearance';
 import type { AuthDiagnosticRecorder } from './auth-diagnostics';
 import {
-  boundDiagnosticRecorder,
+  boundDiagnosticRecorderPerEvent,
   type DiagnosticRecorder,
 } from './diagnostics-log';
 import { readOrCreatePseudonymKey } from './diagnostics-pseudonyms';
@@ -213,9 +213,14 @@ export function appChannels(deps: {
   record: DiagnosticRecorder;
   windowFor: (sender: WebContents) => CapturableWindow | null;
 }): TrustedChannels {
-  const renderErrors = boundDiagnosticRecorder(deps.record, {
+  // Each kind spends its own budget, so a page looping on one cannot
+  // silence the other two, and every window refills (BUG-360). One error
+  // repeating is counted, not rewritten.
+  const renderErrors = boundDiagnosticRecorderPerEvent(deps.record, {
     perMinute: 10,
-    perRun: 200,
+    perHour: 30,
+    perDay: 120,
+    countRepeats: true,
   });
   return {
     'app:get-build-info': () => deps.buildInfo(),

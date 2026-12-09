@@ -5,6 +5,7 @@ import { handleTrusted } from './ipc-security';
 import {
   boundDiagnosticRecorder,
   createDiagnosticsLog,
+  type DiagnosticBudget,
   type DiagnosticFields,
   type DiagnosticRecorder,
 } from './diagnostics-log';
@@ -82,8 +83,9 @@ function sourceStore(): ConnectedSourceStore {
  * and a Connect that failed looks exactly like one that was cancelled, and in
  * the packaged app stdout goes nowhere. The recorder is bounded the way the
  * stall trace is, so a source stuck on its reconnect ladder cannot grow the
- * file without limit, and one that cannot open its file degrades to a no-op:
- * instrumentation must never keep a source from being read.
+ * file without limit, and one that cannot write its file keeps its newest
+ * lines and tries again (`createDiagnosticsLog`): instrumentation must never
+ * keep a source from being read.
  */
 /*
  * Two budgets over one file. What happens on its own (phase transitions,
@@ -92,6 +94,18 @@ function sourceStore(): ConnectedSourceStore {
  * one: when they did, a day of retries spent the whole run's allowance and
  * the operator's own failed Connect then left no line (BUG-154 again).
  */
+/*
+ * Each budget refills (BUG-360): a server that stays away for weeks used to
+ * spend the run's 600 lines and leave the rest of the run unrecorded. The
+ * phase tracker already sums a reconnect ladder into a handful of lines, so
+ * an hour of 120 holds many episodes. A day at both ceilings is 1,200 lines
+ * of about 300 bytes, a fifth of the 2 MB this log's rotation keeps.
+ */
+const SOURCE_LOG_BUDGET: DiagnosticBudget = {
+  perMinute: 30,
+  perHour: 120,
+  perDay: 600,
+};
 let diagnostics: {
   acts: DiagnosticRecorder;
   phases: DiagnosticRecorder;
@@ -101,17 +115,12 @@ function sourceDiagnostics(): {
   phases: DiagnosticRecorder;
 } {
   if (diagnostics) return diagnostics;
-  let file: DiagnosticRecorder;
-  try {
-    file = createDiagnosticsLog(
-      path.join(app.getPath('userData'), 'logs', 'connected-sources.jsonl')
-    );
-  } catch {
-    file = () => {};
-  }
+  const file = createDiagnosticsLog(
+    path.join(app.getPath('userData'), 'logs', 'connected-sources.jsonl')
+  );
   diagnostics = {
-    acts: boundDiagnosticRecorder(file, { perMinute: 30, perRun: 600 }),
-    phases: boundDiagnosticRecorder(file, { perMinute: 30, perRun: 600 }),
+    acts: boundDiagnosticRecorder(file, SOURCE_LOG_BUDGET),
+    phases: boundDiagnosticRecorder(file, SOURCE_LOG_BUDGET),
   };
   return diagnostics;
 }

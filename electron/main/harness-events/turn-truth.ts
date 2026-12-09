@@ -41,7 +41,9 @@ import type { HarnessEvent } from './delegation-state';
  *  reported turn. The next aborted-turn report is a file read, not a hunt. */
 export const TURN_RECLAIMED_EVENT = 'delegation.turn-reclaimed';
 
-const TURN_RECLAIM_LOG_BOUNDS = { perMinute: 30, perRun: 500 };
+/** Refills (BUG-360). The busiest day on record wrote seven of these lines;
+ *  a day at the ceiling is 240 lines of about 240 bytes, 60 KB of main.jsonl. */
+const TURN_RECLAIM_LOG_BOUNDS = { perMinute: 30, perHour: 60, perDay: 240 };
 
 interface TurnTruthWiringOptions {
   attention: AttentionMonitor;

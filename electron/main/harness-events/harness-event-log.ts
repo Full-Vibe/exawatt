@@ -19,8 +19,9 @@
  * per-minute cap per budget (`BUDGETS`). Process lifecycle, turn boundaries
  * and team traffic each spend their own, so ten Sessions fanning out
  * subagents can fill the team budget without costing one turn-start,
- * turn-end or gate, the lines a wedge is diagnosed from. There is no per-run
- * cap: rotation already bounds the disk, and a run cap falls silent on
+ * turn-end or gate, the lines a wedge is diagnosed from. There is no hour or
+ * day cap: rotation already bounds the disk, and this log is a timeline
+ * whose latest lines are the evidence, so a spent hour would fall silent on
  * exactly the long-lived day a wedge appears.
  */
 import path from 'path';
@@ -107,29 +108,26 @@ interface HarnessEvents {
 }
 
 /**
- * Open `logs/harness-events.jsonl` under `userDataPath`. A log that cannot
- * open degrades to a no-op: instrumentation never keeps a Session from
+ * Open `logs/harness-events.jsonl` under `userDataPath`. Opening never
+ * throws, and a log that cannot be written keeps its newest lines and tries
+ * again (`createDiagnosticsLog`): instrumentation never keeps a Session from
  * starting.
  */
 export function openHarnessEventLog(
   userDataPath: string,
   { maxBytes = MAX_BYTES }: { maxBytes?: number } = {}
 ): DiagnosticRecorder {
-  let file: DiagnosticRecorder;
-  try {
-    file = createDiagnosticsLog(
-      path.join(userDataPath, 'logs', 'harness-events.jsonl'),
-      maxBytes
-    );
-  } catch {
-    return () => {};
-  }
+  const file = createDiagnosticsLog(
+    path.join(userDataPath, 'logs', 'harness-events.jsonl'),
+    maxBytes
+  );
   const bounded = new Map(
     Object.entries(BUDGETS).map(([label, perMinute]) => [
       label,
       boundDiagnosticRecorder(file, {
         perMinute,
-        perRun: Number.POSITIVE_INFINITY,
+        perHour: Number.POSITIVE_INFINITY,
+        perDay: Number.POSITIVE_INFINITY,
         label,
       }),
     ])

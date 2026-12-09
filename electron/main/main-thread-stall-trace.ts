@@ -1,4 +1,8 @@
-import type { DiagnosticRecorder } from './diagnostics-log';
+import {
+  boundDiagnosticRecorder,
+  type DiagnosticBudget,
+  type DiagnosticRecorder,
+} from './diagnostics-log';
 
 /**
  * Main-thread stall trace: standing instrumentation, not a diagnostic for any
@@ -47,10 +51,12 @@ import type { DiagnosticRecorder } from './diagnostics-log';
  * - **Bounded on disk.** Writes go through `createDiagnosticsLog`, which
  *   rotates a single generation at a byte cap. The caller passes
  *   `STALL_LOG_MAX_BYTES`, so the ceiling is two files of that size.
- * - **Rate limited.** At most `maxRecordsPerMinute` records, and at most
- *   `maxRecordsPerRun` for the life of the process. A machine that stalls
- *   continuously writes one `main.stall.suppressed` line per minute, then one
- *   `main.stall.exhausted` line, then nothing.
+ * - **Rate limited, and never for good.** Records go through
+ *   `boundDiagnosticRecorder` under `STALL_BUDGET`, which refills every
+ *   minute, hour and day. A machine that stalls continuously writes its
+ *   budget and one `main.stall.suppressed` line per stretch it dropped, with
+ *   the count. The trace keeps sampling: a budget that lasted the whole run
+ *   went dark on the 25th day of one (BUG-360).
  * - **Free when nothing is wrong.** The steady state is one timer callback per
  *   `sampleMs` doing a subtraction, plus a Map write/delete per IPC call. No
  *   allocation per sample, no I/O, no work proportional to fleet size.
@@ -60,15 +66,35 @@ import type { DiagnosticRecorder } from './diagnostics-log';
  * - **Never blocks the main thread.** Nothing is written unless a stall was
  *   already detected — the recorder cannot be the reason the app is slow,
  *   because it only writes after the app was already stopped.
- * - **Fails closed.** Any throw from the recorder or the sampler disables the
- *   trace permanently and silently. Instrumentation that can break the app it
- *   watches is worse than no instrumentation.
+ * - **A failing recorder is left alone, then tried again.** A throw from the
+ *   recorder never leaves `sample`, and the trace records nothing for
+ *   `RECORDER_FAILURE_PAUSE_MS` instead of retrying into the same failure.
+ *   Later records carry how many stalls went unrecorded (`unrecorded`).
+ *   Instrumentation that can break the app it watches is worse than none; so
+ *   is instrumentation that one bad write switches off for the run.
  * - **Local only.** One JSONL file beside the logs OS1.6 already writes. No
  *   network, no upload, no background service.
  */
 
-/** Byte cap for `stall.jsonl`; rotation keeps one prior generation. */
+/** Byte cap for `main.jsonl`; rotation keeps one prior generation. */
 export const STALL_LOG_MAX_BYTES = 262_144;
+
+/**
+ * From the operator's own log (2026-10-22 to 2026-12-09): stalls arrive in
+ * clusters, at most 9 inside one hour and 10 on the worst day, on about one
+ * day in five, and a record is 485 bytes on average and 1,040 at most. The
+ * hour allows three such clusters and the day twelve. A machine that stalls
+ * all day writes at most 120 records, about 125 KB at the largest size: a
+ * quarter of what rotation keeps, so it cannot push the rest of the log out.
+ */
+export const STALL_BUDGET: DiagnosticBudget = {
+  perMinute: 6,
+  perHour: 30,
+  perDay: 120,
+};
+
+/** How long the trace records nothing after its recorder threw. */
+export const RECORDER_FAILURE_PAUSE_MS = 10 * 60_000;
 
 export interface StallTraceOptions {
   record: DiagnosticRecorder;
@@ -76,13 +102,14 @@ export interface StallTraceOptions {
   sampleMs?: number;
   /** Lateness that counts as a stall. */
   thresholdMs?: number;
-  maxRecordsPerMinute?: number;
-  maxRecordsPerRun?: number;
+  budget?: DiagnosticBudget;
   /** Completed-activity ring size. */
   historySize?: number;
   /** Activities reported per record, before the log's own array cap. */
   maxReportedActivities?: number;
   now?: () => number;
+  /** The budget's summary timer; injected so a test owns it. */
+  schedule?: (run: () => void, ms: number) => () => void;
 }
 
 interface OpenActivity {
@@ -99,19 +126,22 @@ interface ClosedActivity {
 const DEFAULTS = {
   sampleMs: 500,
   thresholdMs: 1_000,
-  maxRecordsPerMinute: 6,
-  maxRecordsPerRun: 200,
   historySize: 64,
   maxReportedActivities: 12,
 };
 
 export class MainThreadStallTrace {
-  private readonly opts: Required<Omit<StallTraceOptions, 'record' | 'now'>> & {
+  private readonly opts: Required<
+    Omit<StallTraceOptions, 'record' | 'now' | 'budget' | 'schedule'>
+  > & {
     record: DiagnosticRecorder;
     now: () => number;
   };
 
-  private disabled = false;
+  /** The recorder threw: nothing is recorded before this time. */
+  private pausedUntil = 0;
+  /** Stalls this run that the recorder refused; every later record says. */
+  private unrecorded = 0;
   private timer: ReturnType<typeof setInterval> | null = null;
   private lastTickAt = 0;
   private startedAt = 0;
@@ -123,22 +153,21 @@ export class MainThreadStallTrace {
   private readonly history: Array<ClosedActivity | null>;
   private historyAt = 0;
 
-  private windowStartedAt = 0;
-  private windowCount = 0;
-  private runCount = 0;
-  private suppressionNoted = false;
   /** Between the system's `suspend` and `resume`, including dark wakes. */
   private asleep = false;
 
   constructor(options: StallTraceOptions) {
+    const now = options.now ?? Date.now;
     this.opts = {
-      record: options.record,
-      now: options.now ?? Date.now,
+      record: boundDiagnosticRecorder(options.record, {
+        ...(options.budget ?? STALL_BUDGET),
+        label: 'main.stall',
+        now,
+        ...(options.schedule ? { schedule: options.schedule } : {}),
+      }),
+      now,
       sampleMs: options.sampleMs ?? DEFAULTS.sampleMs,
       thresholdMs: options.thresholdMs ?? DEFAULTS.thresholdMs,
-      maxRecordsPerMinute:
-        options.maxRecordsPerMinute ?? DEFAULTS.maxRecordsPerMinute,
-      maxRecordsPerRun: options.maxRecordsPerRun ?? DEFAULTS.maxRecordsPerRun,
       historySize: options.historySize ?? DEFAULTS.historySize,
       maxReportedActivities:
         options.maxReportedActivities ?? DEFAULTS.maxReportedActivities,
@@ -148,23 +177,19 @@ export class MainThreadStallTrace {
     ).fill(null);
   }
 
-  get isDisabled(): boolean {
-    return this.disabled;
+  /** Whether a recorder that threw has the trace waiting to try again. */
+  get isPaused(): boolean {
+    return this.opts.now() < this.pausedUntil;
   }
 
   start(): void {
-    if (this.disabled || this.timer) return;
+    if (this.timer) return;
     const now = this.opts.now();
     this.startedAt = now;
     this.lastTickAt = now;
-    this.windowStartedAt = now;
-    try {
-      this.timer = setInterval(() => this.sample(), this.opts.sampleMs);
-      // The trace must never be the reason the process stays alive.
-      (this.timer as { unref?: () => void }).unref?.();
-    } catch {
-      this.failClosed();
-    }
+    this.timer = setInterval(() => this.sample(), this.opts.sampleMs);
+    // The trace must never be the reason the process stays alive.
+    (this.timer as { unref?: () => void }).unref?.();
   }
 
   stop(): void {
@@ -181,22 +206,18 @@ export class MainThreadStallTrace {
   /** The system woke: measure from now, not from before the sleep. */
   resume(): void {
     this.asleep = false;
-    if (!this.disabled) this.lastTickAt = this.opts.now();
+    this.lastTickAt = this.opts.now();
   }
 
-  /**
-   * Open an activity. Returns a token to pass to `end`, or 0 when the trace is
-   * off — callers must treat 0 as "nothing to close" rather than branching.
-   */
+  /** Open an activity. Returns a token to pass to `end`. */
   begin(label: string): number {
-    if (this.disabled) return 0;
     const token = this.nextToken++;
     this.open.set(token, { label, startedAt: this.opts.now() });
     return token;
   }
 
   end(token: number): void {
-    if (token === 0 || this.disabled) return;
+    if (token === 0) return;
     const entry = this.open.get(token);
     if (!entry) return;
     this.open.delete(token);
@@ -210,51 +231,25 @@ export class MainThreadStallTrace {
 
   /** Run one heartbeat. Exposed so tests drive time instead of waiting on it. */
   sample(): void {
-    if (this.disabled) return;
     const now = this.opts.now();
     const expected = this.lastTickAt + this.opts.sampleMs;
     const stallMs = now - expected;
     const windowStart = this.lastTickAt;
     this.lastTickAt = now;
     if (stallMs < this.opts.thresholdMs || this.asleep) return;
+    if (now < this.pausedUntil) {
+      this.unrecorded += 1;
+      return;
+    }
     try {
       this.recordStall(stallMs, windowStart, now);
     } catch {
-      this.failClosed();
+      this.unrecorded += 1;
+      this.pausedUntil = now + RECORDER_FAILURE_PAUSE_MS;
     }
   }
 
   private recordStall(stallMs: number, windowStart: number, now: number): void {
-    if (this.runCount >= this.opts.maxRecordsPerRun) {
-      if (!this.suppressionNoted) {
-        this.suppressionNoted = true;
-        this.opts.record('main.stall.exhausted', {
-          limit: this.opts.maxRecordsPerRun,
-        });
-        // Permanently silent from here: a machine that stalls forever must not
-        // write forever. Detection stops too, so the cost returns to zero.
-        this.failClosed();
-      }
-      return;
-    }
-    if (now - this.windowStartedAt >= 60_000) {
-      this.windowStartedAt = now;
-      this.windowCount = 0;
-      this.suppressionNoted = false;
-    }
-    if (this.windowCount >= this.opts.maxRecordsPerMinute) {
-      if (!this.suppressionNoted) {
-        this.suppressionNoted = true;
-        this.opts.record('main.stall.suppressed', {
-          perMinute: this.opts.maxRecordsPerMinute,
-          stallMs: Math.round(stallMs),
-        });
-      }
-      return;
-    }
-    this.windowCount += 1;
-    this.runCount += 1;
-
     const cap = this.opts.maxReportedActivities;
     const inFlight = Array.from(this.open.values())
       .sort((a, b) => a.startedAt - b.startedAt)
@@ -282,13 +277,8 @@ export class MainThreadStallTrace {
       during: during.slice(0, cap),
       openCount: this.open.size,
       rssMb: readRssMb(),
+      ...(this.unrecorded > 0 ? { unrecorded: this.unrecorded } : {}),
     });
-  }
-
-  private failClosed(): void {
-    this.disabled = true;
-    this.open.clear();
-    this.stop();
   }
 }
 

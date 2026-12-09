@@ -2,11 +2,12 @@ import { EventEmitter } from 'events';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   __resetMainAnalyticsForTests,
   drainMainAnalyticsEvents,
 } from './analytics-bridge';
+import { diagnosticsLogHealth } from './diagnostics-log';
 import { openMainDiagnostics, watchProcessDeaths } from './main-diagnostics';
 
 let userData: string;
@@ -33,13 +34,22 @@ describe('openMainDiagnostics', () => {
     });
   });
 
-  it('degrades to a recorder that drops entries when the log cannot open', () => {
+  it('opens when the log cannot be written, and keeps the record where a report can read it', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const blocked = path.join(userData, 'a-file');
     fs.writeFileSync(blocked, '');
 
     const record = openMainDiagnostics(blocked);
+    expect(() => record('quit.failed', { stage: 'confirm' })).not.toThrow();
 
-    expect(() => record('anything')).not.toThrow();
+    const health = diagnosticsLogHealth(
+      path.join(blocked, 'logs', 'main.jsonl')
+    );
+    expect(health?.failingSince).not.toBeNull();
+    expect(health?.unwritten.map(line => JSON.parse(line))).toEqual([
+      expect.objectContaining({ event: 'quit.failed', stage: 'confirm' }),
+    ]);
+    warn.mockRestore();
   });
 });
 

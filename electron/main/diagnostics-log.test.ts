@@ -1,129 +1,317 @@
-import { describe, expect, it } from 'vitest';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   boundDiagnosticRecorder,
+  boundDiagnosticRecorderPerEvent,
   boundDiagnosticRecorderPerFamily,
-  type DiagnosticFields,
+  createDiagnosticsLog,
+  diagnosticsLogHealth,
+  noopDiagnosticRecorder,
 } from './diagnostics-log';
+import { recordingDiagnostics } from './diagnostics-log.test-support';
 
-function sink() {
-  const lines: Array<{ event: string; fields: DiagnosticFields }> = [];
-  return {
-    lines,
-    record: (event: string, fields: DiagnosticFields = {}) => {
-      lines.push({ event, fields });
-    },
-    events: () => lines.map(line => line.event),
-  };
-}
+const SECOND = 1_000;
+const MINUTE = 60 * SECOND;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
 
-/** A timer the test fires by hand: nothing waits on the host's clock. */
-function manualSchedule() {
-  const pending: Array<{ flush: () => void; ms: number }> = [];
-  return {
-    pending,
-    schedule: (flush: () => void, ms: number) => {
-      const entry = { flush, ms };
-      pending.push(entry);
-      return () => {
-        pending.splice(pending.indexOf(entry), 1);
-      };
-    },
-    fire: () => pending.splice(0).forEach(entry => entry.flush()),
-  };
-}
+/** Every window below runs on Vitest's clock: nothing waits on the host's. */
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date('2026-12-09T12:00:00.000Z'));
+});
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+const summaries = (out: ReturnType<typeof recordingDiagnostics>) =>
+  out.lines.filter(line => line.event.endsWith('.suppressed'));
 
 describe('boundDiagnosticRecorder', () => {
-  it('caps records per minute and says how many it dropped when that minute ends', () => {
-    let clock = 0;
-    const out = sink();
-    const timer = manualSchedule();
+  it('bounds a burst and says once what the minute dropped', () => {
+    const out = recordingDiagnostics();
     const record = boundDiagnosticRecorder(out.record, {
       perMinute: 2,
-      perRun: 10,
-      now: () => clock,
-      schedule: timer.schedule,
-    });
-    clock = 60_000;
-    record('x');
-    record('x');
-    clock += 1_000;
-    record('x');
-    record('x');
-    record('x');
-    expect(out.events()).toEqual(['x', 'x']);
-    expect(timer.pending.map(entry => entry.ms)).toEqual([59_000]);
-
-    timer.fire();
-
-    expect(out.lines[2]).toEqual({
-      event: 'x.suppressed',
-      fields: { suppressed: 3, perMinute: 2 },
-    });
-  });
-
-  it('writes the count when the next minute begins, if that comes first', () => {
-    let clock = 60_000;
-    const out = sink();
-    const timer = manualSchedule();
-    const record = boundDiagnosticRecorder(out.record, {
-      perMinute: 1,
-      perRun: 10,
-      now: () => clock,
-      schedule: timer.schedule,
+      perHour: 100,
+      perDay: 100,
     });
     record('x', { n: 1 });
     record('x', { n: 2 });
-    clock += 60_000;
+    vi.advanceTimersByTime(SECOND);
+    record('x', { n: 3 });
+    record('x', { n: 4 });
+    record('y', { n: 5 });
+    expect(out.events()).toEqual(['x', 'x']);
+
+    vi.advanceTimersByTime(MINUTE);
+
+    expect(out.lines.slice(2)).toEqual([
+      {
+        event: 'x.suppressed',
+        fields: {
+          suppressed: 3,
+          overMs: 59 * SECOND,
+          window: 'minute',
+          limit: 2,
+          events: { x: 2, y: 1 },
+        },
+      },
+    ]);
+    // Nothing more is written about that stretch, however long we wait.
+    vi.advanceTimersByTime(DAY);
+    expect(out.lines).toHaveLength(3);
+  });
+
+  it('writes the summary before the record that ends the stretch, and only once', () => {
+    const out = recordingDiagnostics();
+    // A clock the test moves without running timers: the summary's timer has
+    // not fired when the next record arrives, as on a machine that slept.
+    let clock = 0;
+    const record = boundDiagnosticRecorder(out.record, {
+      perMinute: 1,
+      perHour: 100,
+      perDay: 100,
+      label: 'source',
+      now: () => clock,
+    });
+    record('x', { n: 1 });
+    record('x', { n: 2 });
+    clock += MINUTE;
     record('x', { n: 3 });
 
     expect(out.lines).toEqual([
       { event: 'x', fields: { n: 1 } },
-      { event: 'x.suppressed', fields: { suppressed: 1, perMinute: 1 } },
+      {
+        event: 'source.suppressed',
+        fields: {
+          suppressed: 1,
+          overMs: MINUTE,
+          window: 'minute',
+          limit: 1,
+          events: { x: 1 },
+        },
+      },
       { event: 'x', fields: { n: 3 } },
     ]);
-    // The minute's own timer was cancelled: the count is written once.
-    expect(timer.pending).toEqual([]);
+    vi.advanceTimersByTime(DAY);
+    expect(out.lines).toHaveLength(3);
   });
 
-  it('stops for the run with one exhaustion line', () => {
-    let clock = 60_000;
-    const out = sink();
+  it('refills every window: the minute, the hour and the day', () => {
+    const out = recordingDiagnostics();
+    const record = boundDiagnosticRecorder(out.record, {
+      perMinute: 2,
+      perHour: 3,
+      perDay: 4,
+    });
+    const written = () => out.lines.filter(line => line.event === 'x').length;
+
+    record('x');
+    record('x');
+    record('x');
+    expect(written()).toBe(2);
+
+    vi.advanceTimersByTime(MINUTE);
+    record('x');
+    record('x');
+    expect(written()).toBe(3);
+
+    vi.advanceTimersByTime(HOUR);
+    record('x');
+    record('x');
+    expect(written()).toBe(4);
+
+    vi.advanceTimersByTime(DAY);
+    record('x');
+    expect(written()).toBe(5);
+  });
+
+  it('tells a spent hour after one minute, then the rest when the hour refills', () => {
+    const out = recordingDiagnostics();
     const record = boundDiagnosticRecorder(out.record, {
       perMinute: 10,
-      perRun: 2,
-      now: () => clock,
-      schedule: manualSchedule().schedule,
+      perHour: 2,
+      perDay: 100,
     });
     record('x');
     record('x');
     record('x');
-    clock += 60_000;
     record('x');
 
-    expect(out.lines).toEqual([
-      { event: 'x', fields: {} },
-      { event: 'x', fields: {} },
-      { event: 'x.exhausted', fields: { perRun: 2 } },
+    // An app force-quit here must not leave a log that reads as if the
+    // storm had stopped: the count so far is on disk within a minute.
+    vi.advanceTimersByTime(MINUTE);
+    expect(summaries(out)).toEqual([
+      {
+        event: 'x.suppressed',
+        fields: {
+          suppressed: 2,
+          overMs: MINUTE,
+          window: 'hour',
+          limit: 2,
+          reopensInMs: 59 * MINUTE,
+          events: { x: 2 },
+        },
+      },
     ]);
+
+    for (let minute = 0; minute < 30; minute += 1) {
+      vi.advanceTimersByTime(MINUTE);
+      record('x');
+    }
+    expect(summaries(out)).toHaveLength(1);
+
+    vi.advanceTimersByTime(HOUR);
+    expect(summaries(out)).toHaveLength(2);
+    expect(summaries(out)[1].fields).toMatchObject({
+      suppressed: 30,
+      window: 'hour',
+      limit: 2,
+    });
+    expect(summaries(out)[1].fields).not.toHaveProperty('reopensInMs');
+  });
+
+  it('accounts for every record of a day-long flood: written or counted, never lost', () => {
+    const out = recordingDiagnostics();
+    const record = boundDiagnosticRecorder(out.record, {
+      perMinute: 6,
+      perHour: 30,
+      perDay: 120,
+    });
+    let sent = 0;
+    for (let tick = 0; tick < DAY / (5 * SECOND); tick += 1) {
+      record('x', { tick });
+      sent += 1;
+      vi.advanceTimersByTime(5 * SECOND);
+    }
+    vi.advanceTimersByTime(DAY);
+
+    const written = out.lines.filter(line => line.event === 'x').length;
+    const counted = summaries(out).reduce(
+      (sum, line) => sum + (line.fields.suppressed as number),
+      0
+    );
+    expect(written).toBe(120);
+    expect(written + counted).toBe(sent);
+    // The summaries are themselves bounded: a handful per spent hour.
+    expect(summaries(out).length).toBeLessThan(40);
+  });
+
+  it('never goes dark: 25 days at 8 records a day are all written', () => {
+    const out = recordingDiagnostics();
+    const record = boundDiagnosticRecorder(out.record, {
+      perMinute: 6,
+      perHour: 30,
+      perDay: 120,
+    });
+    for (let day = 0; day < 25; day += 1) {
+      for (let n = 0; n < 8; n += 1) {
+        record('main.stall', { day, n });
+        vi.advanceTimersByTime(DAY / 8);
+      }
+    }
+    // The run-long budget this replaces was 200: the 201st was dropped.
+    record('main.stall', { day: 25, n: 0 });
+
+    expect(out.events()).toEqual(new Array(201).fill('main.stall'));
+  });
+
+  it('counts a repeating record instead of spending the budget on it', () => {
+    const out = recordingDiagnostics();
+    const record = boundDiagnosticRecorder(out.record, {
+      perMinute: 2,
+      perHour: 3,
+      perDay: 100,
+      countRepeats: true,
+    });
+    for (let n = 0; n < 500; n += 1) record('x', { message: 'same' });
+    // The budget is intact for a different failure.
+    record('x', { message: 'different' });
+
+    expect(out.lines).toEqual([
+      { event: 'x', fields: { message: 'same' } },
+      {
+        event: 'x.suppressed',
+        fields: { suppressed: 0, repeats: 499, overMs: 0, events: { x: 499 } },
+      },
+      { event: 'x', fields: { message: 'different' } },
+    ]);
+  });
+
+  it('writes a repeating record in full again each hour, so a rotated log holds a copy', () => {
+    const out = recordingDiagnostics();
+    const record = boundDiagnosticRecorder(out.record, {
+      perMinute: 6,
+      perHour: 30,
+      perDay: 120,
+      countRepeats: true,
+    });
+    for (let minute = 0; minute < 3 * 60; minute += 1) {
+      record('x', { message: 'same' });
+      vi.advanceTimersByTime(MINUTE);
+    }
+
+    expect(out.lines.filter(line => line.event === 'x')).toHaveLength(3);
+    const counted = summaries(out).reduce(
+      (sum, line) => sum + (line.fields.repeats as number),
+      0
+    );
+    expect(counted).toBe(3 * 60 - 3);
+    // One early count and one at the hour, for each hour.
+    expect(summaries(out)).toHaveLength(6);
+  });
+
+  it('treats records it cannot compare as distinct', () => {
+    const out = recordingDiagnostics();
+    const record = boundDiagnosticRecorder(out.record, {
+      perMinute: 6,
+      perHour: 30,
+      perDay: 120,
+      countRepeats: true,
+    });
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    record('x', circular);
+    record('x', circular);
+
+    expect(out.events()).toEqual(['x', 'x']);
+  });
+
+  it('names at most eight events in one summary and counts the rest', () => {
+    const out = recordingDiagnostics();
+    const record = boundDiagnosticRecorder(out.record, {
+      perMinute: 1,
+      perHour: 100,
+      perDay: 100,
+      label: 'family',
+    });
+    record('family.first');
+    for (let n = 0; n < 12; n += 1) record(`family.kind-${n}`);
+    vi.advanceTimersByTime(MINUTE);
+
+    const events = summaries(out)[0].fields.events as Record<string, number>;
+    expect(Object.keys(events)).toHaveLength(9);
+    expect(events.other).toBe(4);
   });
 });
 
-describe('boundDiagnosticRecorderPerFamily', () => {
+describe('budgets that do not starve each other', () => {
   it('gives each event family its own budget, so one crash loop cannot silence another', () => {
-    const out = sink();
-    const timer = manualSchedule();
+    const out = recordingDiagnostics();
     const record = boundDiagnosticRecorderPerFamily(out.record, {
       perMinute: 2,
-      perRun: 100,
-      now: () => 60_000,
-      schedule: timer.schedule,
+      perHour: 100,
+      perDay: 100,
     });
     for (let i = 0; i < 50; i += 1) record('child.gone', { i });
     record('renderer.gone', { action: 'reload' });
     record('renderer.recovery-choice', { choice: 'reload' });
     record('renderer-server.exited', { action: 'restart' });
 
-    timer.fire();
+    vi.advanceTimersByTime(MINUTE);
 
     expect(out.events()).toEqual([
       'child.gone',
@@ -133,9 +321,229 @@ describe('boundDiagnosticRecorderPerFamily', () => {
       'renderer-server.exited',
       'child.suppressed',
     ]);
-    expect(out.lines[out.lines.length - 1].fields).toEqual({
+    expect(out.lines[out.lines.length - 1].fields).toMatchObject({
       suppressed: 48,
-      perMinute: 2,
+      window: 'minute',
+      limit: 2,
     });
+  });
+
+  it('gives each event name its own budget through one door', () => {
+    const out = recordingDiagnostics();
+    const record = boundDiagnosticRecorderPerEvent(out.record, {
+      perMinute: 100,
+      perHour: 100,
+      perDay: 3,
+    });
+    // One kind spends its whole day.
+    for (let i = 0; i < 50; i += 1) record('renderer.error', { i });
+    record('renderer.unhandled-rejection', { i: 0 });
+    record('renderer.error-boundary', { i: 0 });
+
+    expect(out.events().filter(event => event === 'renderer.error')).toEqual(
+      new Array(3).fill('renderer.error')
+    );
+    expect(out.events().slice(-2)).toEqual([
+      'renderer.unhandled-rejection',
+      'renderer.error-boundary',
+    ]);
+  });
+});
+
+describe('noopDiagnosticRecorder', () => {
+  it('takes a record and does nothing', () => {
+    expect(noopDiagnosticRecorder('anything', { a: 1 })).toBeUndefined();
+  });
+});
+
+describe('createDiagnosticsLog', () => {
+  let directory: string;
+  beforeEach(() => {
+    directory = fs.mkdtempSync(path.join(os.tmpdir(), 'diagnostics-log-'));
+  });
+  afterEach(() => {
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+
+  const read = (file: string) =>
+    fs
+      .readFileSync(file, 'utf8')
+      .trim()
+      .split('\n')
+      .map(line => JSON.parse(line) as Record<string, unknown>);
+
+  it('appends one redacted line per record', () => {
+    const logPath = path.join(directory, 'logs', 'main.jsonl');
+    const record = createDiagnosticsLog(logPath);
+    record('thing.failed', {
+      reason: 'word '.repeat(200),
+      where: os.homedir(),
+    });
+
+    const [line] = read(logPath);
+    expect(line).toMatchObject({
+      timestamp: '2026-12-09T12:00:00.000Z',
+      event: 'thing.failed',
+      where: '~',
+    });
+    expect((line.reason as string).length).toBe(400);
+    expect(diagnosticsLogHealth(logPath)).toEqual({
+      logPath,
+      failingSince: null,
+      error: null,
+      unwritten: [],
+      lost: 0,
+    });
+  });
+
+  it('keeps at most two generations of its byte cap, whatever is written', () => {
+    const logPath = path.join(directory, 'main.jsonl');
+    const maxBytes = 4_096;
+    const record = createDiagnosticsLog(logPath, maxBytes);
+    for (let n = 0; n < 2_000; n += 1) record('x', { n, pad: 'p'.repeat(100) });
+
+    expect(fs.readdirSync(directory).sort()).toEqual([
+      'main.jsonl',
+      'main.jsonl.1',
+    ]);
+    for (const name of fs.readdirSync(directory)) {
+      expect(fs.statSync(path.join(directory, name)).size).toBeLessThanOrEqual(
+        maxBytes
+      );
+    }
+    // The newest record is always the last line of the live file.
+    expect(read(logPath).at(-1)).toMatchObject({ n: 1_999 });
+  });
+
+  it('keeps what it cannot write, says so, and writes it when the file opens', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    // A file where the log's directory should be: the log cannot open.
+    const blocker = path.join(directory, 'logs');
+    fs.writeFileSync(blocker, '');
+    const logPath = path.join(blocker, 'main.jsonl');
+
+    const record = createDiagnosticsLog(logPath);
+    record('first.failure', { n: 1 });
+    vi.advanceTimersByTime(10 * SECOND);
+    record('second.failure', { n: 2 });
+
+    const health = diagnosticsLogHealth(logPath)!;
+    expect(health.failingSince).toBe('2026-12-09T12:00:00.000Z');
+    expect(typeof health.error).toBe('string');
+    expect(health.unwritten.map(line => JSON.parse(line).event)).toEqual([
+      'first.failure',
+      'second.failure',
+    ]);
+    // One console line for the whole failure, not one per record.
+    expect(warn).toHaveBeenCalledTimes(1);
+
+    // The obstacle goes away. Nothing new is recorded: the retry writes the
+    // held lines by itself.
+    fs.rmSync(blocker);
+    vi.advanceTimersByTime(MINUTE);
+
+    const lines = read(logPath);
+    expect(lines.map(line => line.event)).toEqual([
+      'diagnostics.log-recovered',
+      'first.failure',
+      'second.failure',
+    ]);
+    expect(lines[0]).toMatchObject({ held: 2, lost: 0, error: health.error });
+    expect(lines[0].unwritableForMs).toBeGreaterThanOrEqual(30 * SECOND);
+    // Held lines keep the time they were recorded, not the time they landed.
+    expect(lines[1].timestamp).toBe('2026-12-09T12:00:00.000Z');
+    expect(lines[2].timestamp).toBe('2026-12-09T12:00:10.000Z');
+    expect(diagnosticsLogHealth(logPath)).toMatchObject({
+      failingSince: null,
+      error: null,
+      unwritten: [],
+    });
+  });
+
+  it('bounds the lines it holds in memory and counts the ones it let go', () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const blocker = path.join(directory, 'logs');
+    fs.writeFileSync(blocker, '');
+    const logPath = path.join(blocker, 'main.jsonl');
+    const record = createDiagnosticsLog(logPath);
+
+    for (let n = 0; n < 150; n += 1) record('x', { n });
+
+    const health = diagnosticsLogHealth(logPath)!;
+    expect(health.unwritten).toHaveLength(100);
+    expect(health.lost).toBe(50);
+    expect(JSON.parse(health.unwritten[0])).toMatchObject({ n: 50 });
+
+    fs.rmSync(blocker);
+    vi.advanceTimersByTime(MINUTE);
+    const lines = read(logPath);
+    expect(lines[0]).toMatchObject({
+      event: 'diagnostics.log-recovered',
+      held: 100,
+      lost: 50,
+    });
+    expect(lines).toHaveLength(101);
+  });
+
+  it('does not retry the disk for every record while the log is shut', () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const blocker = path.join(directory, 'logs');
+    fs.writeFileSync(blocker, '');
+    const logPath = path.join(blocker, 'main.jsonl');
+    const record = createDiagnosticsLog(logPath);
+    record('x', { n: 0 });
+
+    // The obstacle is gone, but the next attempt is not due yet.
+    fs.rmSync(blocker);
+    record('x', { n: 1 });
+    expect(fs.existsSync(logPath)).toBe(false);
+
+    vi.advanceTimersByTime(MINUTE);
+    expect(read(logPath).map(line => line.n ?? line.event)).toEqual([
+      'diagnostics.log-recovered',
+      0,
+      1,
+    ]);
+  });
+
+  it('makes its directory again when it is removed under a running app', () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const logs = path.join(directory, 'logs');
+    const logPath = path.join(logs, 'main.jsonl');
+    const record = createDiagnosticsLog(logPath);
+    record('before');
+    fs.rmSync(logs, { recursive: true });
+
+    record('while-gone');
+    expect(diagnosticsLogHealth(logPath)?.failingSince).not.toBeNull();
+    vi.advanceTimersByTime(MINUTE);
+    record('after');
+
+    expect(read(logPath).map(line => line.event)).toEqual([
+      'diagnostics.log-recovered',
+      'while-gone',
+      'after',
+    ]);
+  });
+
+  it('never throws, whatever it is handed', () => {
+    const record = createDiagnosticsLog(path.join(directory, 'main.jsonl'));
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    expect(() => record('x', circular)).not.toThrow();
+    expect(() => record('x', { big: BigInt(1) })).not.toThrow();
+    expect(() =>
+      record('x', {
+        get trap(): never {
+          throw new Error('a getter that throws');
+        },
+      })
+    ).not.toThrow();
+  });
+
+  it('answers null for a log this process did not open', () => {
+    expect(
+      diagnosticsLogHealth(path.join(directory, 'other.jsonl'))
+    ).toBeNull();
   });
 });
