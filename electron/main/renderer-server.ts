@@ -35,6 +35,12 @@ import { commandOutput } from './unattended-command';
  * as `renderer-server.stopped`, and `endedOnRequest` tells the process-death
  * watcher not to record or count Chromium's account of it.
  *
+ * A server can also stop answering without dying, which no exit reports
+ * (BUG-365). `health` asks it, and `replace` ends a server that does not
+ * answer and starts another on its port; `renderer-health.ts` decides when.
+ * One start runs at a time: a start, a restart and a replacement asked for
+ * together are one operation.
+ *
  * Every process boundary is an argument (`fork`, the archive extractor, port
  * allocation, the readiness probe, the clock), so the lifecycle is exercised
  * with a double of the utility process rather than a packaged app.
@@ -78,6 +84,27 @@ const STOP_DEADLINE_MS = 5_000;
  *  long is stuck, and the start fails instead of waiting on it for good. */
 const EXTRACT_TIMEOUT_MS = 120_000;
 
+/** How many times `health` asks before it says the server does not answer.
+ *  Each ask waits a second at most, with a second between them. */
+const HEALTH_PROBES = 5;
+const HEALTH_PROBE_GAP_MS = 1_000;
+
+/**
+ * What the server is doing now. `not-answering` is a live process that did
+ * not answer: it is not `down`, which has an exit and its own supervisor.
+ */
+export type RendererServerHealth =
+  | 'serving'
+  | 'not-answering'
+  | 'down'
+  | 'starting'
+  /** Nothing has served in this run: development, or before the first start. */
+  | 'not-started';
+
+/** The server was forked and did not come up: it exited, or never answered.
+ *  Distinct from a start that was refused before any process ran. */
+class RendererStartFailure extends Error {}
+
 interface RendererServerClock {
   now(): number;
   sleep(ms: number): Promise<void>;
@@ -110,7 +137,6 @@ export interface RendererServerDependencies {
   clock?: RendererServerClock;
   writeStdout?: (data: unknown) => void;
   writeStderr?: (data: unknown) => void;
-  warn?: (message: string, error: unknown) => void;
   /** The serving process ended without `stop()` asking it to (BUG-223). */
   onUnexpectedExit?: (details: { code: number }) => void;
 }
@@ -122,6 +148,11 @@ interface RendererServer {
   stop(): Promise<void>;
   /** Starts the server again on the port it was serving, same origin. */
   restart(): Promise<string>;
+  /** Ends the serving process, if one lives, and starts another on its port.
+   *  For a server that is alive and does not answer. */
+  replace(): Promise<string>;
+  /** Asks the server whether it is serving. Bounded: a few one-second asks. */
+  health(): Promise<RendererServerHealth>;
   /** True when a server has served before and none is serving now. */
   isDown(): boolean;
   /**
@@ -258,7 +289,6 @@ export function createRendererServer(
     deps.writeStdout ?? (data => process.stdout.write(data as Buffer));
   const writeStderr =
     deps.writeStderr ?? (data => process.stderr.write(data as Buffer));
-  const warn = deps.warn ?? ((message, error) => console.warn(message, error));
   const packagedRenderer = path.join(
     deps.resourcesPath ?? process.resourcesPath,
     'renderer'
@@ -283,6 +313,18 @@ export function createRendererServer(
    * a restart is allowed again.
    */
   let stopping = false;
+  /**
+   * Counts stops. A start reads it when it begins and again before it forks:
+   * a stop in between found no process to end and returned at once, so the
+   * start must not fork one behind it (BUG-365).
+   */
+  let stops = 0;
+  /** The start, restart or replacement in flight; they are one operation. */
+  let starting: Promise<string> | null = null;
+  const oneStart = (run: () => Promise<string>): Promise<string> =>
+    (starting ??= run().finally(() => {
+      starting = null;
+    }));
 
   const cacheRoot = () =>
     path.join(deps.userDataPath(), 'renderer-cache', deps.cacheNamespace);
@@ -302,15 +344,18 @@ export function createRendererServer(
     while (clock.now() < deadline) {
       const ready = await probe(url);
       if (child.exitCode !== null) {
-        throw new Error(`Packaged renderer exited with ${child.exitCode}`);
+        throw new RendererStartFailure(
+          `Packaged renderer exited with ${child.exitCode}`
+        );
       }
       if (ready) return;
       await clock.sleep(40);
     }
-    throw new Error('Timed out starting the packaged renderer');
+    throw new RendererStartFailure('Timed out starting the packaged renderer');
   }
 
   async function startPackagedRenderer(): Promise<string> {
+    const stopsAtStart = stops;
     const port = await deps.ports.allocate();
     const archive = path.join(packagedRenderer, 'renderer.zip');
     const archiveHash = (
@@ -322,9 +367,7 @@ export function createRendererServer(
     activeRendererCacheKey = archiveHash;
     const versionRoot = path.join(cacheRoot(), archiveHash);
     const standaloneRoot = path.join(versionRoot, 'dist-renderer');
-    try {
-      await fs.promises.access(path.join(standaloneRoot, 'server.js'));
-    } catch {
+    const unpack = async () => {
       const staging = `${versionRoot}.staging-${pid}`;
       await fs.promises.rm(staging, { recursive: true, force: true });
       await fs.promises.mkdir(staging, { recursive: true });
@@ -334,20 +377,47 @@ export function createRendererServer(
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
         await fs.promises.rm(staging, { recursive: true, force: true });
       });
+    };
+    let unpackedNow = false;
+    try {
+      await fs.promises.access(path.join(standaloneRoot, 'server.js'));
+    } catch {
+      await unpack();
+      unpackedNow = true;
     }
-    const origin = await serve(standaloneRoot, port);
+    let origin: string;
+    try {
+      origin = await serve(standaloneRoot, port, stopsAtStart);
+    } catch (error) {
+      // A cache an earlier launch unpacked can be damaged while `server.js`
+      // still exists, and its server then fails every launch (BUG-365). The
+      // archive is the truth: unpack it again, once. A copy unpacked just
+      // now that fails is not the cache's doing.
+      if (unpackedNow || !(error instanceof RendererStartFailure)) throw error;
+      deps.record('renderer-server.cache-rebuilt', { message: error.message });
+      await fs.promises.rm(versionRoot, { recursive: true, force: true });
+      await unpack();
+      origin = await serve(standaloneRoot, port, stopsAtStart);
+    }
     await deps.ports.serving(port);
     return origin;
   }
 
   /** Forks the server on `port` and resolves once it answers. */
-  async function serve(standaloneRoot: string, port: number): Promise<string> {
+  async function serve(
+    standaloneRoot: string,
+    port: number,
+    stopsAtStart: number
+  ): Promise<string> {
     const origin = `http://127.0.0.1:${port}`;
     // Nothing of ours serves yet, so an answer now is another program's.
     if (await probe(`${origin}/workspace`)) {
       throw new Error(
         `Packaged renderer port ${port} is answered by another program`
       );
+    }
+    if (stops !== stopsAtStart) {
+      throw new Error('The packaged renderer was stopped while starting');
     }
     const server = deps.fork(path.join(standaloneRoot, 'server.js'), [], {
       cwd: standaloneRoot,
@@ -384,7 +454,9 @@ export function createRendererServer(
       // The exit may have landed after the last readiness check: a server
       // that is already gone was never handed over.
       if (child.exitCode !== null) {
-        throw new Error(`Packaged renderer exited with ${child.exitCode}`);
+        throw new RendererStartFailure(
+          `Packaged renderer exited with ${child.exitCode}`
+        );
       }
     } catch (error) {
       await discard(child, error);
@@ -418,9 +490,45 @@ export function createRendererServer(
   }
 
   async function restartRendererServer(): Promise<string> {
-    if (!served) throw new Error('The packaged renderer has not served yet');
+    const last = served;
+    if (!last) throw new Error('The packaged renderer has not served yet');
     if (stopping) throw new Error('The packaged renderer is stopping');
-    return await serve(served.standaloneRoot, served.port);
+    return await serve(last.standaloneRoot, last.port, stops);
+  }
+
+  async function replaceRendererServer(): Promise<string> {
+    const last = served;
+    if (!last) throw new Error('The packaged renderer has not served yet');
+    if (stopping) throw new Error('The packaged renderer is stopping');
+    const stopsAtStart = stops;
+    const child = rendererServer;
+    if (child && child.exitCode === null) {
+      // Asked for, so it is recorded as a stop and never read as a crash.
+      await stopServerProcess(
+        child,
+        'Packaged renderer did not stop for its replacement'
+      );
+      if (rendererServer === child) rendererServer = null;
+    }
+    return await serve(last.standaloneRoot, last.port, stopsAtStart);
+  }
+
+  async function rendererServerHealth(): Promise<RendererServerHealth> {
+    if (starting) return 'starting';
+    const origin = rendererOrigin;
+    if (!served || !origin) return 'not-started';
+    const child = rendererServer;
+    const gone = () => rendererServer !== child || child.exitCode !== null;
+    if (!child || gone()) return 'down';
+    for (let asked = 0; asked < HEALTH_PROBES; asked += 1) {
+      if (asked > 0) await clock.sleep(HEALTH_PROBE_GAP_MS);
+      const answered = await probe(`${origin}/workspace`);
+      if (starting) return 'starting';
+      // As at start: an answer is the child's only while the child lives.
+      if (gone()) return 'down';
+      if (answered) return 'serving';
+    }
+    return 'not-answering';
   }
 
   function pruneLeftovers(): void {
@@ -445,9 +553,12 @@ export function createRendererServer(
           )
         )
         .catch(error => {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-            warn('[startup] could not prune renderer cache', error);
-          }
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code === 'ENOENT') return;
+          deps.record('renderer-server.prune-failed', {
+            code: code ?? null,
+            message: error instanceof Error ? error.message : String(error),
+          });
         });
     }, delay).unref?.();
   }
@@ -467,6 +578,7 @@ export function createRendererServer(
 
   async function stopRendererServer(): Promise<void> {
     const server = rendererServer;
+    stops += 1;
     if (!server) return;
     stopping = true;
     try {
@@ -489,9 +601,11 @@ export function createRendererServer(
   }
 
   return {
-    start: startPackagedRenderer,
+    start: () => oneStart(startPackagedRenderer),
     stop: stopRendererServer,
-    restart: restartRendererServer,
+    restart: () => oneStart(restartRendererServer),
+    replace: () => oneStart(replaceRendererServer),
+    health: rendererServerHealth,
     isDown: isRendererServerDown,
     endedOnRequest: gone =>
       gone.name === RENDERER_SERVER_SERVICE &&

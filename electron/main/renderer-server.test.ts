@@ -568,6 +568,181 @@ describe('createRendererServer', () => {
  * and the app's process-death watcher wired as the composition root wires
  * them, with Chromium's `child-process-gone` played by the double.
  */
+describe('a renderer server that fails without dying (BUG-365)', () => {
+  function warmCache(): void {
+    fs.mkdirSync(path.join(versionRoot(), 'dist-renderer'), {
+      recursive: true,
+    });
+    fs.writeFileSync(
+      path.join(versionRoot(), 'dist-renderer', 'server.js'),
+      ''
+    );
+  }
+
+  /** A server whose answers the test switches on and off; its port is only
+   *  ever answered by a live child, as the real one's is. A `gate` holds the
+   *  next probe open until the test releases it. */
+  function answering() {
+    const state = { answers: true, gate: null as Promise<void> | null };
+    const records: Array<[string, Record<string, unknown> | undefined]> = [];
+    const exits: unknown[] = [];
+    const world: ReturnType<typeof harness> = harness({
+      record: (event, fields) => void records.push([event, fields]),
+      onUnexpectedExit: details => exits.push(details),
+      probe: async () => {
+        if (state.gate) await state.gate;
+        const child = world.spawned.at(-1)?.child;
+        return Boolean(child?.alive) && state.answers;
+      },
+    });
+    return { ...world, state, records, exits };
+  }
+
+  // A cache with `server.js` present and the rest damaged failed every
+  // launch: the start never unpacked the archive again.
+  it('unpacks the archive again when a cached version will not start', async () => {
+    warmCache();
+    const records: string[] = [];
+    let forks = 0;
+    const { server, extracted } = harness({
+      record: event => void records.push(event),
+      fork: () => {
+        forks += 1;
+        const child = new FakeServer();
+        // The damaged copy's server dies as it starts; the fresh one runs.
+        if (forks === 1) queueMicrotask(() => child.exit(1));
+        return child;
+      },
+      probe: async () => forks === 2,
+    });
+
+    await expect(server.start()).resolves.toBe('http://127.0.0.1:34567');
+
+    expect(extracted).toHaveLength(1);
+    expect(forks).toBe(2);
+    expect(records).toContain('renderer-server.cache-rebuilt');
+  });
+
+  it('does not unpack twice when a copy unpacked just now will not start', async () => {
+    let forks = 0;
+    const { server, extracted } = harness({
+      fork: () => {
+        forks += 1;
+        const child = new FakeServer();
+        queueMicrotask(() => child.exit(1));
+        return child;
+      },
+      probe: async () => false,
+    });
+
+    await expect(server.start()).rejects.toThrow(
+      'Packaged renderer exited with 1'
+    );
+    expect(extracted).toHaveLength(1);
+    expect(forks).toBe(1);
+  });
+
+  it('says a live server that answers is serving', async () => {
+    const { server } = answering();
+    await expect(server.health()).resolves.toBe('not-started');
+    await server.start();
+    await expect(server.health()).resolves.toBe('serving');
+  });
+
+  it('says a live server that stopped answering is not answering, not down', async () => {
+    const { server, state, spawned } = answering();
+    await server.start();
+
+    state.answers = false;
+
+    await expect(server.health()).resolves.toBe('not-answering');
+    expect(spawned[0].child.alive).toBe(true);
+    expect(server.isDown()).toBe(false);
+  });
+
+  it('says a server that died is down', async () => {
+    const { server, spawned } = answering();
+    await server.start();
+    spawned[0].child.exit(SIGKILLED);
+    await expect(server.health()).resolves.toBe('down');
+  });
+
+  it('replaces a server that does not answer, on its port, as a stop and not a crash', async () => {
+    const { server, state, spawned, records, exits } = answering();
+    const origin = await server.start();
+    state.answers = false;
+
+    const replacing = server.replace();
+    await expect(server.health()).resolves.toBe('starting');
+    await vi.waitFor(() => expect(spawned).toHaveLength(2));
+    state.answers = true;
+
+    await expect(replacing).resolves.toBe(origin);
+    expect(spawned[0].child.alive).toBe(false);
+    expect(spawned[1].options.env.PORT).toBe('34567');
+    expect(exits).toEqual([]);
+    expect(records.map(([event]) => event)).toContain(
+      'renderer-server.stopped'
+    );
+    await expect(server.health()).resolves.toBe('serving');
+  });
+
+  it('runs a restart and a replacement asked for together as one start', async () => {
+    const { server, spawned } = answering();
+    await server.start();
+    spawned[0].child.exit(SIGKILLED);
+
+    const [restarted, replaced] = await Promise.all([
+      server.restart(),
+      server.replace(),
+    ]);
+
+    expect(restarted).toBe(replaced);
+    expect(spawned).toHaveLength(2);
+  });
+
+  // A stop that arrived during a restart's first probe found no process to
+  // end and returned; the restart then forked a server behind it.
+  it('does not fork a server behind a stop that arrived while it was starting', async () => {
+    const { server, state, spawned } = answering();
+    await server.start();
+    spawned[0].child.exit(SIGKILLED);
+
+    let open = () => {};
+    state.gate = new Promise<void>(resolve => {
+      open = resolve;
+    });
+    const restarting = server.restart();
+    await server.stop();
+    state.gate = null;
+    open();
+
+    await expect(restarting).rejects.toThrow('stopped while starting');
+    expect(spawned).toHaveLength(1);
+
+    // An abandoned shutdown may start it again.
+    await expect(server.restart()).resolves.toBe('http://127.0.0.1:34567');
+    expect(spawned).toHaveLength(2);
+  });
+
+  it('records a cache it could not prune', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    const { server, records } = answering();
+    await server.start();
+    const cache = path.join(userData, 'renderer-cache', 'community');
+    fs.rmSync(cache, { recursive: true, force: true });
+    fs.writeFileSync(cache, 'not a directory');
+
+    server.pruneLeftovers();
+
+    await vi.waitFor(() =>
+      expect(records.map(([event]) => event)).toContain(
+        'renderer-server.prune-failed'
+      )
+    );
+  });
+});
+
 describe('the renderer server’s deaths on the record', () => {
   beforeEach(() => __resetMainAnalyticsForTests());
 
