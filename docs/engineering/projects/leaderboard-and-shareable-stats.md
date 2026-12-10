@@ -657,7 +657,11 @@ new derivation republishes everything retained since consent, oldest first.
 Detection: main records every sync outcome (`operator-stats:record`) in the
 settings store and every failure in `logs/main.jsonl`
 (`operator-stats.sync-failed`, with the field-level reason); quarantined rows
-log as `operator-stats.row-excluded`. The route logs every refusal's reason
+log as `operator-stats.row-excluded`. Since 2026-12-09 (BUG-356) a sync that
+never finishes is recorded as `timeout` with the step it stopped in, a failed
+session or identity lookup as `account` (never as signed out or unlinked),
+the recorded detail shares the problem decoder's 500-character bound, and a
+record main cannot read logs `operator-stats.record-invalid`. The route logs every refusal's reason
 and answers a database refusal as a final `400`. The panel distinguishes
 "publishing stopped" from "will retry", shows how old the public profile is
 whenever it is not current, and hydrates the last failure on launch. The

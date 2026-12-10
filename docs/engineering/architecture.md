@@ -295,6 +295,16 @@ capability absence before creating an account client, reading auth, scheduling
 or scanning, and fetching; community renders an explicit unavailable state
 instead of misreporting the absent service as signed out or failed.
 
+Every hosted call goes through one door, `callService` in
+`packages/core/src/distribution/service-clients.ts`. It owns the client
+deadline (30 s unless the caller passes another) and releases it on every
+exit. A call ends in exactly one classified outcome
+(`classifyCompatibleServiceFailure`): a deadline before headers, a caller's
+abort, a transport failure, a response lost while its body was read, a
+protocol error, or a service problem with its status and `retryable`. A lost
+response is an unknown outcome and retryable; only an answer that arrived and
+does not conform is a protocol error (BUG-356).
+
 Official release and company dogfood are stricter consumers of the same
 boundary: they refuse an absent or unbranded JSON contract before building,
 resolve product/bundle paths through `scripts/lib/packaged-app.mjs`, and assert
@@ -641,7 +651,16 @@ read channels use `useLatestRequest`; submission freezes payload, original
 context, evidence and idempotency key independently. A complete receipt clears
 only the matching draft; accepted text with a missing requested image remains
 partial. Explicit retry reuses the attempt, and a 30-second foreground deadline
-leaves a timed-out result unconfirmed rather than claiming rollback. Retry
+leaves a timed-out result unconfirmed rather than claiming rollback. Because
+the renderer posts to the hosted route itself, every send that does not simply
+succeed is handed to main over `feedback:record-delivery` and written to
+`logs/main.jsonl` (`feedback.send-failed`, `feedback.send-partial`,
+`feedback.sent-after-retry`, `feedback.sent-without-image`) with its stage,
+failure class, status, duration and attempt id, and never the report's
+content. One classification (`src/lib/feedback/delivery.ts`) feeds that
+record, the composer's wording and the analytics count. The screenshot and
+app-details reads each have a deadline (`src/lib/feedback/evidence.ts`; main
+bounds `capturePage()` itself), so opening the composer cannot hang. Retry
 permission honors the service's explicit flag independently of failure certainty;
 a later refused retry cannot prove an earlier lost-response write absent. Saved
 or unconfirmed attempts reopen in their retained workflow, and an unknown result
@@ -730,7 +749,10 @@ The consent boundary, last successful sync, cached hosted visibility, the
 publication cursor (last covered local date and the Run derivation the hosted
 history reflects), and the last failed sync live beside that preference in
 Electron's settings store, written by main through `operator-stats:record`,
-which also logs every failure to `logs/main.jsonl`. They are not in renderer
+which also logs every failure to `logs/main.jsonl`. A sync always ends: its
+hosted calls carry the client deadline and the executor has its own, recording
+the step it stopped in. Signed out and unlinked are answers from the account
+service; a lookup that failed is a failed sync with a recorded reason. They are not in renderer
 `localStorage`: packaged Electron serves each launch from a different localhost
 port, so origin-scoped storage is not durable application state. An owner-only
 authenticated metadata read recovers the original hosted `joined_at` boundary

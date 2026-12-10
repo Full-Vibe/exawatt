@@ -97,9 +97,10 @@ would amplify misleading success and duplicate reports.
   callers retain their domain lifetime and actions. Feedback receipts remain
   near the composer initially. Placement ownership does not imply a shared
   persistence policy or a new notification engine.
-- Each foreground feedback service call has a 30-second AbortSignal deadline. Timeout
+- Each foreground feedback service call has a 30-second client deadline. Timeout
   preserves an unknown outcome and the frozen key for explicit retry; it does
-  not prove rollback. No automatic retry is introduced.
+  not prove rollback. No automatic retry is introduced. The deadline is owned
+  by the shared hosted-call door since 2026-12-09 (amendment below).
 
 ## F7 presentation and delivery amendment (2026-10-04)
 
@@ -189,3 +190,40 @@ new build. Prior real `9d6b0d46` POST 201, matching row and private-image proof
 remain valid. The `7254223b` installed submission is explicitly unverified. The
 [central F7 delivery evidence](../projects/feedback-reinflation.md#2026-10-04--f7-delivery-verified)
 owns exact artifact/read-back facts; immutable attempts and certainty are unchanged.
+
+## Lost responses and the delivery record (2026-12-09, BUG-356)
+
+The operator filed a bug report from the composer, read "Couldn't confirm your
+feedback was sent", and nothing anywhere recorded why. Three things changed;
+the attempt model, the frozen key, the certainty rules and "no automatic
+retry, no durable outbox" above are unchanged.
+
+- **A response lost while its body is read is an unknown outcome.** The
+  deadline or a dropped connection could fire after the status line arrived
+  and before the body did, and that was reported as a protocol error: not
+  retryable, for a request the service may already have saved. Reading the
+  body is now separate from decoding it. Only an answer that arrived whole and
+  does not conform is a protocol error. A lost body is
+  `CompatibleServiceUnansweredError` (stage `reading`), retryable with the
+  same key, exactly like a timeout before headers.
+- **Every hosted call has the deadline, in one place.** `callService` in
+  `packages/core/src/distribution/service-clients.ts` owns a default 30 s
+  deadline and `classifyCompatibleServiceFailure` is the one classification:
+  timeout, aborted, transport, response-lost, protocol, problem. The feedback
+  deadline stays 30 s; the server side must answer sooner than that for its
+  refusals to be read as refusals.
+- **A send that does not simply end `sent` leaves a record.** The renderer
+  hands main a `FeedbackDeliveryRecord` over `feedback:record-delivery`, and
+  main writes `feedback.send-failed`, `feedback.send-partial`,
+  `feedback.sent-after-retry` or `feedback.sent-without-image` to
+  `logs/main.jsonl`: stage, failure class, HTTP status, problem code,
+  duration, attempt id, which send of the attempt it was, the client deadline
+  and `navigator.onLine`. The record type has no field for the message, the
+  image, the token or the endpoint, and main emits only declared fields. A
+  first-try success is not recorded. The record never decides a send's
+  outcome.
+
+What the composer says follows the same classification. The title of an
+unconfirmed send is unchanged, because whether the report was saved is still
+unknown; the description adds the one fact that changes what the user does
+next (offline, no answer, unreachable, service problem, sign-in expired).
