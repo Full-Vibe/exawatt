@@ -56,7 +56,10 @@ import { patchSessionTab, placeTab } from './workspace-state/project-list';
 import { RecentProjects } from './workspace-state/recent-projects';
 import { SessionOperations } from './workspace-state/session-operations';
 import { useWorkspaceProjects } from './workspace-state/use-workspace-projects';
-import { useWorkspaceHydration } from './workspace-state/use-workspace-hydration';
+import {
+  useWorkspaceHydration,
+  type WorkspaceHydration,
+} from './workspace-state/use-workspace-hydration';
 import { useWorkspacePersistence } from './workspace-state/use-workspace-persistence';
 import { useSessionLaunch } from './workspace-state/use-session-launch';
 import { useRecentlyClosed } from './workspace-state/use-recently-closed';
@@ -137,7 +140,12 @@ export function useWorkspaceState(options: WorkspaceStateOptions = {}) {
    *  drive one"); null = no split */
   const [pinnedTabId, setPinnedTabId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [ready, setReady] = useState(false);
+  /** Where the load stands (BUG-361). `ready` is the one state in which the
+   *  layout below is the saved one and may be written back. */
+  const [hydration, setHydration] = useState<WorkspaceHydration>({
+    status: 'loading',
+  });
+  const ready = hydration.status === 'ready';
   /**
    * Every store below is keyed by a Session identity and is declared through
    * ONE owner (BUG-037, the renderer half of main's BUG-025). The owner also
@@ -382,7 +390,7 @@ export function useWorkspaceState(options: WorkspaceStateOptions = {}) {
   });
 
   // ---- mount: adopt live sessions, restore ended layout without spawning ----
-  const { workspaceLoadFailure, retryWorkspaceLoad } = useWorkspaceHydration({
+  const { retryWorkspaceLoad } = useWorkspaceHydration({
     stateRef,
     observedIdentitiesRef,
     startsInFlightRef,
@@ -392,7 +400,7 @@ export function useWorkspaceState(options: WorkspaceStateOptions = {}) {
     setActiveDir,
     setLastUsedDir,
     setPinnedTabId,
-    setReady,
+    setHydration,
     setSummaries,
     setGoalVisuals,
     setAttention,
@@ -616,7 +624,11 @@ export function useWorkspaceState(options: WorkspaceStateOptions = {}) {
     setError,
     dismissReentryRecap,
     ready,
-    workspaceLoadFailure,
+    hydration,
+    workspaceLoadFailure:
+      hydration.status === 'failed' || hydration.status === 'unanswered'
+        ? hydration.failure
+        : null,
     retryWorkspaceLoad,
     launch,
     cloneSession,

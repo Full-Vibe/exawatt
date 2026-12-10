@@ -136,6 +136,16 @@ export function unresolvedGoalVisual(visual: GoalVisualRef): GoalVisual {
 }
 
 /**
+ * A saved reference main has been asked to resolve and has not answered yet
+ * (BUG-361). It keeps the saved identity and state, so a save taken before
+ * the answer still carries the reference, and it has no pixels, so every
+ * surface draws its fallback until main's answer or push replaces it.
+ */
+export function unrestoredGoalVisual(visual: GoalVisualRef): GoalVisual {
+  return { ...visual, dataUrl: null };
+}
+
+/**
  * Events that arrived between the `pty:list` snapshot resolving and the seed
  * merge. Main will not re-broadcast them, so a stale snapshot must not
  * overwrite what they said.

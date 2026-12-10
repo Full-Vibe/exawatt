@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useEffectEvent } from 'react';
+import { useEffect, useEffectEvent, useRef } from 'react';
 import { isAgentSourceId } from './agent-sources';
 import {
   claimPendingAgentComposer,
@@ -81,18 +81,44 @@ export function useAgentComposerRequests({
       summonProjectOpener();
     }
   });
+  // A request that arrives while the layout is still loading waits for it
+  // (BUG-361): "no active Project" is not a fact yet, and answering it would
+  // open the Project chooser over a workspace that has Projects. The newest
+  // such request is answered once, when the load lands.
+  const heldWhileLoading = useRef<{ request: AgentComposerRequest } | null>(
+    null
+  );
+  const onLoaded = useEffectEvent(() => {
+    const held = heldWhileLoading.current;
+    heldWhileLoading.current = null;
+    if (!held) {
+      onPendingAtMount();
+      return;
+    }
+    claimPendingAgentComposer();
+    onRequest(held.request);
+  });
   useEffect(() => {
     if (!enabled || !ready) return;
-    onPendingAtMount();
+    onLoaded();
   }, [enabled, ready]);
 
+  const onLiveRequest = useEffectEvent((request: AgentComposerRequest) => {
+    if (!ready) {
+      heldWhileLoading.current = { request };
+      return;
+    }
+    // The event IS the pending request; claim it so a later mount of the
+    // workspace does not answer it a second time.
+    claimPendingAgentComposer();
+    onRequest(request);
+  });
   useEffect(() => {
     if (!enabled) return;
     const listener = (event: Event) => {
-      // The event IS the pending request; claim it so a later mount of the
-      // workspace does not answer it a second time.
-      claimPendingAgentComposer();
-      onRequest((event as CustomEvent<AgentComposerRequest>).detail ?? null);
+      onLiveRequest(
+        (event as CustomEvent<AgentComposerRequest>).detail ?? null
+      );
     };
     window.addEventListener(FOCUS_AGENT_COMPOSER_EVENT, listener);
     return () =>

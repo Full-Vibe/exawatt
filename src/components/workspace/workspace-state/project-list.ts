@@ -234,6 +234,45 @@ export function adoptObservedIdentity(
 }
 
 /**
+ * Main recovered a stopped Session's provider conversation after the layout
+ * was restored without it (BUG-361). It fills a missing identity and never
+ * replaces one: an identity main announced since then is the newer fact.
+ */
+export function adoptRecoveredIdentity(
+  projects: Project[],
+  {
+    durableSessionId,
+    harnessSessionId,
+  }: { durableSessionId: string; harnessSessionId: string }
+): Project[] {
+  if (
+    !projects.some(g =>
+      g.tabs.some(
+        t =>
+          isSessionTab(t) &&
+          t.durableSessionId === durableSessionId &&
+          !t.harnessSessionId
+      )
+    )
+  )
+    return projects;
+  return projects.map(g => ({
+    ...g,
+    tabs: g.tabs.map(t =>
+      isSessionTab(t) &&
+      t.durableSessionId === durableSessionId &&
+      !t.harnessSessionId
+        ? {
+            ...t,
+            harnessSessionId,
+            resumeState: t.sessionId ? t.resumeState : 'ended-resumable',
+          }
+        : t
+    ),
+  }));
+}
+
+/**
  * The composer reports its work-in-progress to the draft tab that owns it
  * (D28). Only a draft carries composer work, and only a Session tab can be a
  * draft: a coworker is opened, never composed. A no-op edit returns the same

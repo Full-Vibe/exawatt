@@ -18,6 +18,7 @@ import { observeSettings } from '@/lib/settings/settings-read';
  */
 import { sessionTabSource } from './harnesses';
 import { WorkspaceStorageRecovery } from './workspace-storage-recovery';
+import { WorkspaceLoading, workspaceStageSurface } from './workspace-stage';
 import { sessionDelegationBusy } from './session-status';
 import { LiveSessionModelControl } from './live-session-model-control';
 import {
@@ -430,6 +431,7 @@ export function WorkspaceClient() {
   const {
     projects,
     ready,
+    hydration,
     workspaceLoadFailure,
     retryWorkspaceLoad,
     activeProject,
@@ -2115,6 +2117,9 @@ export function WorkspaceClient() {
         .filter(part => part.trim().length > 0)
         .join(' · ')
     : null;
+  // The first-run Start screen is an answer about a LOADED workspace: it
+  // shows only once hydration is ready and no Project is open (BUG-361).
+  const stageSurface = workspaceStageSurface(hydration, !!activeProject);
   /** There is a live pane behind the composer/record to send focus to. */
   const focusableTerminal =
     !!activeSessionTab && activeSessionTab.lifecycle !== 'draft';
@@ -2456,7 +2461,9 @@ export function WorkspaceClient() {
                 overviewOpen ? 'scale-[0.975] opacity-35' : ''
               }`}
             >
-              {!activeProject ? (
+              {stageSurface === 'loading' ? (
+                <WorkspaceLoading />
+              ) : stageSurface === 'start' ? (
                 <StartScreen
                   connectSupported={
                     inElectron && !!window.electron?.connectedSources

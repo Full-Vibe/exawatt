@@ -136,4 +136,31 @@ describe('useAgentComposerRequests', () => {
     expect(createDraftTab).toHaveBeenLastCalledWith('/p');
     expect(summonProjectOpener).toHaveBeenCalledTimes(1);
   });
+
+  // BUG-361: ⌘N pressed while the layout is still loading. "No active
+  // Project" is not known yet, so the chooser must not open over a workspace
+  // that turns out to have Projects; the request is answered once it loads.
+  it('holds a request that arrives while the layout is loading', () => {
+    const { view, props, summonProjectOpener, createDraftTab } = mount({
+      enabled: true,
+      ready: false,
+      projects: [],
+      activeProject: null,
+    });
+    act(() => requestAgentComposer());
+    expect(summonProjectOpener).not.toHaveBeenCalled();
+    expect(createDraftTab).not.toHaveBeenCalled();
+
+    const open = project('/p');
+    view.rerender(
+      props({ ready: true, projects: [open], activeProject: open })
+    );
+    expect(summonProjectOpener).not.toHaveBeenCalled();
+    expect(createDraftTab).toHaveBeenCalledTimes(1);
+
+    view.rerender(
+      props({ ready: true, projects: [open], activeProject: open })
+    );
+    expect(createDraftTab).toHaveBeenCalledTimes(1);
+  });
 });
