@@ -23,6 +23,7 @@ const {
   dialogChannels,
   registerAppearanceIpc,
   registerMainChannels,
+  SCREENSHOT_CAPTURE_DEADLINE_MS,
 } = await import('./app-ipc');
 const { COMMUNITY_DISTRIBUTION } = await import('@exawatt/core');
 
@@ -513,6 +514,74 @@ describe('appChannels', () => {
     await expect(call(table, 'feedback:capture-screenshot')).rejects.toThrow(
       'Window unavailable'
     );
+  });
+
+  // BUG-356 (8.3): the composer opens only once the capture answers, so a
+  // capture with no answer has to become one.
+  it('gives up on a capture that does not answer, and says so in the log', async () => {
+    vi.useFakeTimers();
+    try {
+      const { table, recorded } = app({
+        isDestroyed: () => false,
+        capturePage: () => new Promise(() => undefined),
+      });
+      const outcome = call(table, 'feedback:capture-screenshot').catch(
+        (cause: unknown) => cause
+      );
+      await vi.advanceTimersByTimeAsync(SCREENSHOT_CAPTURE_DEADLINE_MS);
+      expect(await outcome).toBeInstanceOf(Error);
+      expect(recorded).toEqual([
+        {
+          event: 'feedback.capture-timed-out',
+          fields: { deadlineMs: SCREENSHOT_CAPTURE_DEADLINE_MS },
+        },
+      ]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('records a capture the window refused, and holds no timer after an answer', async () => {
+    vi.useFakeTimers();
+    try {
+      const { table, recorded } = app({
+        isDestroyed: () => false,
+        capturePage: async () => {
+          throw new Error('compositor gone');
+        },
+      });
+      await expect(
+        call(table, 'feedback:capture-screenshot')
+      ).rejects.toThrow('compositor gone');
+      expect(recorded.map(entry => entry.event)).toEqual([
+        'feedback.capture-failed',
+      ]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('writes a reported feedback send to the log under its outcome', async () => {
+    const { table, recorded } = app(null);
+    await call(table, 'feedback:record-delivery', {
+      outcome: 'failed',
+      attemptId: '223e4567-e89b-42d3-a456-426614174000',
+      kind: 'bug',
+      stage: 'sending',
+      failure: 'timeout',
+      retryable: true,
+    });
+    expect(recorded).toHaveLength(1);
+    expect(recorded[0]).toMatchObject({
+      event: 'feedback.send-failed',
+      fields: {
+        attemptId: '223e4567-e89b-42d3-a456-426614174000',
+        stage: 'sending',
+        failure: 'timeout',
+      },
+    });
   });
 
   it('coerces the renderer-reported sign-in state to a boolean', async () => {

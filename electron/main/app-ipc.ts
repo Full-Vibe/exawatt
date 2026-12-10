@@ -21,6 +21,7 @@ import {
   buildDiagnosticsReport,
   type DiagnosticsReportInput,
 } from './diagnostics-report';
+import { recordFeedbackDelivery } from './feedback-ipc';
 import type { NativeDialogBroker } from './native-dialogs';
 import {
   distributionIpcCapabilities,
@@ -224,6 +225,13 @@ const RENDER_ERROR_EVENTS = {
   'unhandled-rejection': 'renderer.unhandled-rejection',
 } as const;
 
+/**
+ * How long a window capture may take. A capture is normally well under a
+ * second; one that has not answered by now is not coming, and the composer
+ * that waits on it must open without it (BUG-356).
+ */
+export const SCREENSHOT_CAPTURE_DEADLINE_MS = 3_000;
+
 export function appChannels(deps: {
   buildInfo: () => ExawattBuildInfo;
   reports: ReturnType<typeof createDiagnosticsReports>;
@@ -347,7 +355,27 @@ export function appChannels(deps: {
     'feedback:capture-screenshot': async event => {
       const win = deps.windowFor(event.sender);
       if (!win || win.isDestroyed()) throw new Error('Window unavailable');
-      const image = await win.capturePage();
+      // `capturePage` has no cancellation and, on a window the compositor has
+      // stopped painting, no answer either. The bound releases the caller;
+      // the abandoned capture holds nothing.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const capture = win.capturePage();
+      capture.catch((cause: unknown) =>
+        deps.record('feedback.capture-failed', {
+          error: cause instanceof Error ? cause.message : String(cause),
+        })
+      );
+      const image = await Promise.race([
+        capture,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            deps.record('feedback.capture-timed-out', {
+              deadlineMs: SCREENSHOT_CAPTURE_DEADLINE_MS,
+            });
+            reject(new Error('Screenshot capture timed out'));
+          }, SCREENSHOT_CAPTURE_DEADLINE_MS);
+        }),
+      ]).finally(() => clearTimeout(timer));
       const size = image.getSize();
       const bounded =
         size.width > 1600
@@ -362,6 +390,8 @@ export function appChannels(deps: {
           : image;
       return `data:image/jpeg;base64,${bounded.toJPEG(78).toString('base64')}`;
     },
+    'feedback:record-delivery': (_event, raw: unknown) =>
+      recordFeedbackDelivery(raw, deps.record),
   };
 }
 

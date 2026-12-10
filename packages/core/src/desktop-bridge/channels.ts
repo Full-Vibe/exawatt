@@ -21,6 +21,7 @@ import type {
   PlanResetOutcome,
 } from '../consumption/live-snapshot';
 import type { PlanAccountSourceId } from '../consumption/types';
+import type { FeedbackDeliveryRecord } from '../feedback/delivery-record';
 import type { AgentLaunchConfigurationInput } from '../launch-configurations';
 import type { OperatorStatsPublicationPlan } from '../operator-stats/publication';
 import type { OperatorStatsSyncEvent } from '../operator-stats/sync-state';
@@ -304,6 +305,8 @@ interface RequestTable {
   'feedback:set-authenticated': Call<[authenticated: boolean], void>;
   /** A bounded JPEG data URL. */
   'feedback:capture-screenshot': Call<[], string>;
+  /** One send that did not simply end `sent`, for the diagnostics log. */
+  'feedback:record-delivery': Call<[record: FeedbackDeliveryRecord], void>;
 
   'menu:sync-accelerators': Call<[map: Record<string, string>], void>;
   'menu:sync-availability': Call<[map: Record<string, boolean>], void>;

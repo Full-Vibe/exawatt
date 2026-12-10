@@ -767,6 +767,7 @@ const bridge = {
     setAuthenticated: authenticated =>
       invoke('feedback:set-authenticated', authenticated),
     captureScreenshot: () => invoke('feedback:capture-screenshot'),
+    recordDelivery: record => invoke('feedback:record-delivery', record),
     ...(process.env.EXAWATT_TEST === '1' ? { testMode: true } : {}),
   },
   shortcuts: {

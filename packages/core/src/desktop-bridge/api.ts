@@ -407,6 +407,8 @@ interface DesktopFeedbackApi {
   setAuthenticated: BridgeInvoke<'feedback:set-authenticated'>;
   /** Explicit user action only; a bounded JPEG data URL. */
   captureScreenshot: BridgeInvoke<'feedback:capture-screenshot'>;
+  /** Writes how a send ended to the diagnostics log; never what was sent. */
+  recordDelivery: BridgeInvoke<'feedback:record-delivery'>;
   /** Dev-evaluator capability marker; present only in a test launch. */
   testMode?: true;
 }

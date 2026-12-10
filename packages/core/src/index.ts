@@ -78,6 +78,7 @@ export * from './consumption/index';
 // Decision 0039: the one anchor every age-bounded persisted collection uses.
 export * from './retention-anchor';
 export * from './operator-stats/index';
+export * from './feedback/delivery-record';
 export * from './demo/index';
 export * from './launch-configurations';
 export * from './model-availability';
