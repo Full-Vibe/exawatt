@@ -12,12 +12,7 @@ import {
   type ReactNode,
 } from 'react';
 import type { AuthChangeEvent, Session } from '@supabase/supabase-js';
-import {
-  isCompatibleServiceProblemError,
-  isCompatibleServiceProtocolError,
-  ProductFeedbackRequestSizeError,
-  submitProductFeedback,
-} from '@exawatt/core/distribution';
+import { submitProductFeedback } from '@exawatt/core/distribution';
 import { commandVerbMenuCommandId } from '@exawatt/core';
 import { createOptionalClient } from '@/lib/supabase/client';
 import { resolvedDistribution } from '@/lib/distribution/resolved';
@@ -33,9 +28,23 @@ import {
 } from '@/lib/feedback/build-metadata';
 import {
   createFeedbackStore,
+  feedbackDelivery,
   type FeedbackAttempt,
   type FeedbackDraftPatch,
 } from '@/lib/feedback/attempt-store';
+import {
+  classifyFeedbackFailure,
+  feedbackDeliveryRecord,
+  FeedbackNotConfiguredError,
+  FeedbackSignedOutError,
+  reportFeedbackDelivery,
+  type FeedbackFailure,
+} from '@/lib/feedback/delivery';
+import {
+  FEEDBACK_CAPTURE_DEADLINE_MS,
+  FEEDBACK_DETAILS_DEADLINE_MS,
+  readEvidence,
+} from '@/lib/feedback/evidence';
 import {
   readFeedbackImage,
   validateFeedbackImageFiles,
@@ -54,11 +63,7 @@ import {
   resolveQuickDiagnostics,
   withDiagnostics,
 } from './quick-capture-payload';
-import {
-  analyticsSurface,
-  captureAnalyticsEvent,
-  hostedFailureForStatus,
-} from '@/lib/analytics';
+import { analyticsSurface, captureAnalyticsEvent } from '@/lib/analytics';
 import {
   FEEDBACK_SUBMITTED_EVENT,
   OPEN_QUICK_FEEDBACK_EVENT,
@@ -101,20 +106,27 @@ function currentContext() {
     durableSessionId: attribution?.durableSessionId ?? null,
   };
 }
-function recordFailure(cause: unknown) {
-  const problem = isCompatibleServiceProblemError(cause) ? cause : null;
+/** Counts a failed send under its own class: a timeout, a dropped
+ *  connection and a sign-in error are three different numbers (BUG-356). */
+function countFailure(failure: FeedbackFailure) {
+  if (!failure.analytics) return;
   captureAnalyticsEvent({
     name: 'hosted_call_failed',
     surface: analyticsSurface(),
     service: 'product_feedback',
-    failure: problem
-      ? hostedFailureForStatus(problem.status)
-      : isCompatibleServiceProtocolError(cause)
-        ? 'invalid_response'
-        : 'network',
-    statusCode: problem?.status ?? null,
+    failure: failure.analytics,
+    statusCode: failure.failure === 'problem' ? failure.status : null,
   });
-  return problem;
+}
+
+/** What the composer says for a send that proved nothing was saved. */
+function refusalMessage(failure: FeedbackFailure): string {
+  if (failure.failure === 'too-large')
+    return 'This feedback is too large to send. Choose a smaller image.';
+  if (failure.failure === 'signed-out') return 'Sign in to send this report.';
+  if (failure.cause === 'signed-out')
+    return 'Your sign-in expired. Sign in again, then send this report again.';
+  return 'Your feedback wasn’t accepted. Review it before trying again.';
 }
 
 interface HeldFeedbackDraft {
@@ -179,16 +191,23 @@ export function ProductFeedbackProvider({ children }: { children: ReactNode }) {
     openingRef.current = null;
   }, [captureReads, imageReads]);
 
-  useEffect(() => {
-    setCaptureAvailable(!!window.electron?.feedback?.captureScreenshot);
+  // Build facts stamp a report when they are known. A read that failed or
+  // has not answered is asked again the next time the composer opens, so one
+  // bad read at launch does not strip them from every report in a long run.
+  const readBuildInfo = useCallback(() => {
+    if (buildRef.current) return;
     void window.electron?.app
       ?.getBuildInfo?.()
       .then(value => {
         buildRef.current = value;
       })
       .catch(() => undefined);
+  }, []);
+  useEffect(() => {
+    setCaptureAvailable(!!window.electron?.feedback?.captureScreenshot);
+    readBuildInfo();
     return () => store.reset();
-  }, [store]);
+  }, [store, readBuildInfo]);
   // BUG-260: an unsent report survives Restart to Update. Text and kind
   // only: a screenshot or diagnostics belong to the moment they captured.
   // It waits for its own account's session, because signing in resets the
@@ -340,6 +359,7 @@ export function ProductFeedbackProvider({ children }: { children: ReactNode }) {
       )
         return;
       rememberInvoker();
+      readBuildInfo();
       const state = store.getSnapshot();
       const active = state.attempts.find(
         attempt => attempt.id === activeAttemptId
@@ -374,27 +394,28 @@ export function ProductFeedbackProvider({ children }: { children: ReactNode }) {
       const ticket = captureReads.begin();
       openingRef.current = current.id;
       setPreparing(value => ({ ...value, capture: true, diagnostics: true }));
-      const diagnostics = Promise.resolve(
-        window.electron?.app?.getDiagnosticsReport?.(true)
-      ).catch(() => null);
+      // Each read has its own deadline, so neither can hold the composer
+      // (BUG-356). Where there is no desktop bridge there is nothing to read,
+      // which is not a failure to say anything about.
+      const readDetails = window.electron?.app?.getDiagnosticsReport;
+      const diagnostics = readDetails
+        ? readEvidence(() => readDetails(true), FEEDBACK_DETAILS_DEADLINE_MS)
+        : null;
+      const capture = window.electron?.feedback?.captureScreenshot;
       void (async () => {
-        let shot: string | null = null;
-        try {
-          shot =
-            (await window.electron?.feedback?.captureScreenshot?.()) ?? null;
-        } catch {
-          /* Optional evidence */
-        }
+        const shot = capture
+          ? await readEvidence(capture, FEEDBACK_CAPTURE_DEADLINE_MS)
+          : null;
         if (
           !ticket.current ||
           !tokenRef.current ||
           store.getSnapshot().drafts.composer.id !== current.id
         )
           return;
-        if (shot)
+        if (shot?.status === 'answered' && shot.value)
           store.updateDraft('composer', {
             image: {
-              dataUrl: shot,
+              dataUrl: shot.value,
               name: 'Window screenshot',
               source: 'capture',
             },
@@ -403,6 +424,14 @@ export function ProductFeedbackProvider({ children }: { children: ReactNode }) {
         openingRef.current = null;
         setOpen(true);
         setPreparing(value => ({ ...value, capture: false }));
+        // Only a bug report attaches the screenshot and the details by
+        // default, so only there is their absence something to act on.
+        const shotMissing =
+          !!shot && shot.status !== 'answered' && kind === 'bug';
+        if (shotMissing)
+          setError(
+            'No screenshot was captured. Add one with Screenshot or Attach image.'
+          );
         const report = await diagnostics;
         if (ticket.current)
           setPreparing(value => ({ ...value, diagnostics: false }));
@@ -412,13 +441,27 @@ export function ProductFeedbackProvider({ children }: { children: ReactNode }) {
           store.getSnapshot().drafts.composer.id !== current.id
         )
           return;
+        const details = report?.status === 'answered' ? report.value : null;
         store.updateDraft('composer', {
-          diagnostics: report ?? null,
-          attachDiagnostics: kind === 'bug' && !!report,
+          diagnostics: details ?? null,
+          attachDiagnostics: kind === 'bug' && !!details,
         });
+        if (report && report.status !== 'answered' && kind === 'bug')
+          setError(
+            shotMissing
+              ? 'No screenshot or app details were collected. Add a screenshot with Screenshot or Attach image.'
+              : 'App details couldn’t be collected. This report sends without them.'
+          );
       })();
     },
-    [feedbackAvailable, captureReads, rememberInvoker, store, activeAttemptId]
+    [
+      feedbackAvailable,
+      captureReads,
+      rememberInvoker,
+      readBuildInfo,
+      store,
+      activeAttemptId,
+    ]
   );
   const openQuickCapture = useCallback(
     (kind: QuickFeedbackKind = 'general') =>
@@ -448,54 +491,94 @@ export function ProductFeedbackProvider({ children }: { children: ReactNode }) {
   const upload = useCallback(
     async (request: ProductFeedbackRequest) => {
       const token = tokenRef.current;
-      if (!token) throw new Error('Sign in to send. Draft kept.');
+      if (!token) throw new FeedbackSignedOutError();
       const result = await runConfiguredService(feedbackEndpoint, endpoint =>
         submitProductFeedback(endpoint, token, {
           schemaVersion: PRODUCT_FEEDBACK_SCHEMA_VERSION,
           ...request,
         } satisfies ProductFeedbackServiceRequestV1)
       );
-      if (!result.configured) throw new Error('Feedback is unavailable.');
+      if (!result.configured) throw new FeedbackNotConfiguredError();
       return result.value;
     },
     [feedbackEndpoint]
   );
   const executeAttempt = useCallback(
     async (attempt: FeedbackAttempt) => {
+      // Every send that does not simply end `sent` leaves a record in main's
+      // log: the renderer posts to the hosted route itself, so nothing else
+      // would know (BUG-356).
+      const startedAt = Date.now();
+      const { request, sends } = attempt;
       try {
-        const receipt = await upload(attempt.request);
+        const receipt = await upload(request);
         if (store.complete(attempt.id, receipt))
           window.dispatchEvent(new CustomEvent(FEEDBACK_SUBMITTED_EVENT));
+        const partial = feedbackDelivery(request, receipt) === 'partial';
+        if (partial || sends > 1)
+          reportFeedbackDelivery(
+            feedbackDeliveryRecord({
+              outcome: partial ? 'partial' : 'sent-after-retry',
+              request,
+              sends,
+              durationMs: Date.now() - startedAt,
+              duplicate: receipt.duplicate,
+            })
+          );
       } catch (cause) {
-        const tooLarge = cause instanceof ProductFeedbackRequestSizeError;
-        const problem = tooLarge ? null : recordFailure(cause);
-        const retryable =
-          !tooLarge &&
-          (problem?.retryable ?? !isCompatibleServiceProtocolError(cause));
-        const failureOutcome =
+        const failure = classifyFeedbackFailure(cause, navigator.onLine);
+        countFailure(failure);
+        // A refused retry cannot prove an earlier lost response saved nothing.
+        const certainty =
           attempt.failureOutcome === 'unconfirmed' && !attempt.receipt
             ? 'unconfirmed'
-            : tooLarge ||
-                (problem && problem.status < 500 && problem.status !== 408)
-              ? 'not_accepted'
-              : 'unconfirmed';
+            : failure.certainty;
+        reportFeedbackDelivery(
+          feedbackDeliveryRecord({
+            outcome: 'failed',
+            request,
+            sends,
+            durationMs: Date.now() - startedAt,
+            failure,
+            certainty,
+          })
+        );
         store.fail(
           attempt.id,
-          tooLarge
-            ? 'This feedback is too large to send. Choose a smaller image.'
+          failure.failure === 'too-large'
+            ? refusalMessage(failure)
             : attempt.receipt
-              ? retryable
+              ? failure.retryable
                 ? 'Your feedback is saved. The image hasn’t been confirmed.'
                 : 'Your feedback is saved. Finish without the image.'
-              : failureOutcome === 'not_accepted'
-                ? 'Your feedback wasn’t accepted. Review it before trying again.'
+              : certainty === 'not_accepted'
+                ? refusalMessage(failure)
                 : 'Your feedback is kept here. We couldn’t confirm it was saved.',
-          retryable,
-          failureOutcome
+          failure.retryable,
+          certainty,
+          failure.cause
         );
       }
     },
     [store, upload]
+  );
+  const finishWithoutImage = useCallback(
+    (id: string) => {
+      if (!store.finishWithoutImage(id)) return;
+      const attempt = store
+        .getSnapshot()
+        .attempts.find(value => value.id === id);
+      if (attempt)
+        reportFeedbackDelivery(
+          feedbackDeliveryRecord({
+            outcome: 'sent-without-image',
+            request: attempt.request,
+            sends: attempt.sends,
+            durationMs: null,
+          })
+        );
+    },
+    [store]
   );
   const send = useCallback(() => {
     if (!open || preparing.capture || preparing.image || !tokenRef.current)
@@ -510,15 +593,24 @@ export function ProductFeedbackProvider({ children }: { children: ReactNode }) {
       current.attachDiagnostics,
       current.diagnostics
     );
+    const fitted = withDiagnostics(
+      current.context ?? currentContext(),
+      diagnostics
+    );
+    // He chose to include app details. A report that cannot carry them is
+    // not sent as though it did (BUG-356).
+    if (fitted.details === 'omitted') {
+      setError(
+        'App details are too large to send. Turn off Include app details.'
+      );
+      return;
+    }
     const request = applyBuildMetadata(
       {
         kind: current.kind,
         message: current.message.trim(),
         surface: current.surface ?? 'quick-capture',
-        context: withDiagnostics(
-          current.context ?? currentContext(),
-          diagnostics
-        ),
+        context: fitted.context,
         attachment:
           current.attachImage && current.image
             ? { dataUrl: current.image.dataUrl, name: current.image.name }
@@ -545,7 +637,9 @@ export function ProductFeedbackProvider({ children }: { children: ReactNode }) {
   }, [open, preparing, store, executeAttempt, invalidateReads]);
   const retry = useCallback(
     (id: string) => {
-      if (!tokenRef.current) return;
+      // No account check here: a retry with nobody signed in fails as
+      // `signed-out`, which tells the user to sign in and is recorded, where
+      // returning early left the button doing nothing (BUG-356).
       const attempt = store.retry(id);
       if (attempt) void executeAttempt(attempt);
     },
@@ -610,18 +704,24 @@ export function ProductFeedbackProvider({ children }: { children: ReactNode }) {
       requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
     );
     try {
-      const dataUrl = await capture();
-      if (
+      // The composer is closed while this runs, so a capture that never
+      // answers must still bring it back.
+      const shot = await readEvidence(capture, FEEDBACK_CAPTURE_DEADLINE_MS);
+      if (shot.status !== 'answered') {
+        if (ticket.current) setError('Capture failed. Choose an image.');
+      } else if (
         ticket.current &&
         tokenRef.current &&
         store.getSnapshot().drafts.composer.id === draftId
       )
         patch({
-          image: { dataUrl, name: 'Window screenshot', source: 'capture' },
+          image: {
+            dataUrl: shot.value,
+            name: 'Window screenshot',
+            source: 'capture',
+          },
           attachImage: true,
         });
-    } catch {
-      if (ticket.current) setError('Capture failed. Choose an image.');
     } finally {
       if (ticket.current && tokenRef.current) {
         temporaryCaptureRef.current = false;
@@ -650,31 +750,43 @@ export function ProductFeedbackProvider({ children }: { children: ReactNode }) {
         return false;
       if (!tokenRef.current || accountRef.current !== submittingAccount)
         return false;
-      try {
-        await upload({
-          ...applyBuildMetadata(
-            {
-              kind: 'context_label',
-              sentiment: rating.sentiment,
-              message: correction,
-              surface: 'workspace-tab-strip',
-              context: {
-                schemaVersion: 1,
-                durableSessionId: rating.durableSessionId,
-                shownLabel: rating.label,
-                betterLabel: correction,
-                projectName: rating.projectName ?? null,
-              },
-              platform: window.electron?.platform ?? navigator.platform,
+      const request = {
+        ...applyBuildMetadata(
+          {
+            kind: 'context_label' as const,
+            sentiment: rating.sentiment,
+            message: correction,
+            surface: 'workspace-tab-strip',
+            context: {
+              schemaVersion: 1,
+              durableSessionId: rating.durableSessionId,
+              shownLabel: rating.label,
+              betterLabel: correction,
+              projectName: rating.projectName ?? null,
             },
-            buildRef.current
-          ),
-          idempotencyKey: crypto.randomUUID(),
-        });
+            platform: window.electron?.platform ?? navigator.platform,
+          },
+          buildRef.current
+        ),
+        idempotencyKey: crypto.randomUUID(),
+      };
+      const startedAt = Date.now();
+      try {
+        await upload(request);
         window.dispatchEvent(new CustomEvent(FEEDBACK_SUBMITTED_EVENT));
         return true;
       } catch (cause) {
-        recordFailure(cause);
+        const failure = classifyFeedbackFailure(cause, navigator.onLine);
+        countFailure(failure);
+        reportFeedbackDelivery(
+          feedbackDeliveryRecord({
+            outcome: 'failed',
+            request,
+            sends: 1,
+            durationMs: Date.now() - startedAt,
+            failure,
+          })
+        );
         return false;
       }
     },
@@ -754,7 +866,7 @@ export function ProductFeedbackProvider({ children }: { children: ReactNode }) {
             attempt={activeAttempt}
             onRetry={retry}
             onEdit={editAttempt}
-            onFinishWithoutImage={id => store.finishWithoutImage(id)}
+            onFinishWithoutImage={finishWithoutImage}
             kind={draft.kind}
             onKindChange={kind => patch({ kind })}
             message={draft.message}

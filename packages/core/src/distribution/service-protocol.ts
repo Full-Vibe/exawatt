@@ -64,10 +64,16 @@ export class CompatibleServiceUnansweredError extends Error {
     readonly status: number | null,
     options?: ErrorOptions
   ) {
-    const cause = options?.cause;
+    // Read by shape, not `instanceof Error`: an abort reason is a
+    // DOMException, which need not share this realm's Error.
+    const cause: unknown = options?.cause;
+    const said =
+      cause && typeof cause === 'object' && 'message' in cause
+        ? cause.message
+        : null;
     super(
       `Compatible service did not answer: ${reason} while ${stage}${
-        cause instanceof Error && cause.message ? ` (${cause.message})` : ''
+        typeof said === 'string' && said ? ` (${said})` : ''
       }`,
       options
     );

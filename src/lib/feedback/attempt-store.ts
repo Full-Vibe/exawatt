@@ -9,6 +9,22 @@ type FeedbackEntry = 'composer';
 type ComposerFeedbackKind = Exclude<FeedbackKind, 'context_label'>;
 type FeedbackFailureOutcome = 'unconfirmed' | 'not_accepted';
 
+/**
+ * Why a send failed, in the terms the user can act on. The diagnostics log
+ * carries the exact class; this is only what changes what he does next.
+ */
+export type FeedbackFailureCause =
+  /** The device reports no connection. */
+  | 'offline'
+  /** The request left, or may have, and the service did not answer in time. */
+  | 'no-answer'
+  /** The connection to the service failed. */
+  | 'unreachable'
+  /** The service answered that it could not take the report right now. */
+  | 'service'
+  /** No signed-in account to send as. */
+  | 'signed-out';
+
 export interface FeedbackImage {
   dataUrl: string;
   name: string;
@@ -41,7 +57,12 @@ export interface FeedbackAttempt {
   readonly retryable: boolean;
   /** Retry permission is separate from whether an earlier write may exist. */
   readonly failureOutcome: FeedbackFailureOutcome | null;
+  /** The last failure's cause, when one is known; null once it is resolved. */
+  readonly failureCause: FeedbackFailureCause | null;
   readonly acceptedWithoutImage: boolean;
+  /** How many times this attempt has been sent. A retry is a later send of
+   *  the same frozen request under the same key. */
+  readonly sends: number;
 }
 
 interface FeedbackStoreSnapshot {
@@ -66,7 +87,8 @@ export interface FeedbackStore {
     id: string,
     error: string,
     retryable?: boolean,
-    outcome?: FeedbackFailureOutcome
+    outcome?: FeedbackFailureOutcome,
+    cause?: FeedbackFailureCause | null
   ): boolean;
   editAttempt(id: string): boolean;
   finishWithoutImage(id: string): boolean;
@@ -201,6 +223,8 @@ export function createFeedbackStore(): FeedbackStore {
           ...previous,
           status: 'sending',
           error: null,
+          failureCause: null,
+          sends: previous.sends + 1,
         };
         replaceAttempt(retry);
         return retry;
@@ -217,7 +241,9 @@ export function createFeedbackStore(): FeedbackStore {
         error: null,
         retryable: true,
         failureOutcome: null,
+        failureCause: null,
         acceptedWithoutImage: false,
+        sends: 1,
       };
       publish({ ...snapshot, attempts: [...snapshot.attempts, attempt] });
       return attempt;
@@ -235,6 +261,8 @@ export function createFeedbackStore(): FeedbackStore {
         ...current,
         status: 'sending',
         error: null,
+        failureCause: null,
+        sends: current.sends + 1,
       };
       replaceAttempt(attempt);
       return attempt;
@@ -250,6 +278,7 @@ export function createFeedbackStore(): FeedbackStore {
         receipt: immutableCopy(receipt),
         error: null,
         failureOutcome: null,
+        failureCause: null,
       };
       publish({
         drafts:
@@ -266,7 +295,8 @@ export function createFeedbackStore(): FeedbackStore {
       id: string,
       error: string,
       retryable = true,
-      outcome: FeedbackFailureOutcome = 'unconfirmed'
+      outcome: FeedbackFailureOutcome = 'unconfirmed',
+      cause: FeedbackFailureCause | null = null
     ): boolean {
       const current = snapshot.attempts.find(attempt => attempt.id === id);
       if (!current || current.status !== 'sending') return false;
@@ -281,6 +311,7 @@ export function createFeedbackStore(): FeedbackStore {
           current.failureOutcome === 'unconfirmed' && !current.receipt
             ? 'unconfirmed'
             : outcome,
+        failureCause: cause,
       });
       return true;
     },
@@ -318,6 +349,7 @@ export function createFeedbackStore(): FeedbackStore {
         acceptedWithoutImage: true,
         retryable: false,
         failureOutcome: null,
+        failureCause: null,
       };
       publish({
         drafts: ownsDraft(current)

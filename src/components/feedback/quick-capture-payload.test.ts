@@ -55,29 +55,61 @@ describe('resolveQuickDiagnostics', () => {
 });
 
 describe('withDiagnostics', () => {
+  const bytes = (value: unknown) =>
+    new TextEncoder().encode(JSON.stringify(value)).byteLength;
+
   it('returns the base context untouched when there is nothing to attach', () => {
-    expect(withDiagnostics(BASE, null)).toEqual(BASE);
+    expect(withDiagnostics(BASE, null)).toEqual({
+      context: BASE,
+      details: 'none',
+    });
   });
 
   it('attaches a report that fits the intake cap', () => {
     const out = withDiagnostics(BASE, REPORT);
-    expect(out.diagnostics).toBe(REPORT);
+    expect(out.details).toBe('included');
+    expect(out.context.diagnostics).toBe(REPORT);
   });
 
-  it('drops the report rather than pushing the context past the cap', () => {
-    const oversized = {
+  // BUG-356 (8.3): the user chose to include app details. An over-size report
+  // used to vanish from the submission with nothing said.
+  it('trims older log lines to fit, keeps the newest, and says so in the report', () => {
+    const line = (index: number) => ({ index, pad: 'p'.repeat(2_000) });
+    const oversized: DiagnosticsReport = {
       ...REPORT,
       logs: [
+        { name: 'updater.jsonl', present: true, lines: [{ only: 'line' }] },
         {
-          name: 'updater.jsonl',
+          name: 'main.jsonl',
           present: true,
-          lines: [{ pad: 'p'.repeat(MAX_FEEDBACK_CONTEXT_BYTES) }],
+          lines: Array.from({ length: 40 }, (_unused, index) => line(index)),
         },
       ],
     };
     const out = withDiagnostics(BASE, oversized);
-    expect(out.diagnostics).toBeUndefined();
-    expect(out).toEqual(BASE);
+    const sent = out.context.diagnostics as DiagnosticsReport;
+    const noisy = sent.logs[1];
+
+    expect(out.details).toBe('trimmed');
+    expect(bytes(out.context)).toBeLessThanOrEqual(MAX_FEEDBACK_CONTEXT_BYTES);
+    expect(noisy.lines.length).toBeGreaterThan(0);
+    expect(noisy.lines.length).toBeLessThan(40);
+    expect(noisy.lines.at(-1)).toEqual(line(39));
+    expect(noisy.truncated).toBe(true);
+    expect(sent.logs[0].lines).toEqual([{ only: 'line' }]);
+    expect(sent.notes?.length).toBe(1);
+    // The collected report the composer still shows is not rewritten.
+    expect(oversized.logs[1].lines).toHaveLength(40);
+    expect(oversized.notes).toBeUndefined();
+  });
+
+  it('reports details that cannot fit at any size as omitted, never as included', () => {
+    const crowded = { ...BASE, url: 'u'.repeat(MAX_FEEDBACK_CONTEXT_BYTES) };
+    const out = withDiagnostics(crowded, {
+      ...REPORT,
+      logs: [{ name: 'auth.jsonl', present: true, lines: [{ a: 1 }] }],
+    });
+    expect(out).toEqual({ context: crowded, details: 'omitted' });
   });
 
   it('keeps the surviving context under the cap in every case', () => {
@@ -91,9 +123,8 @@ describe('withDiagnostics', () => {
         },
       ],
     };
-    const bytes = new TextEncoder().encode(
-      JSON.stringify(withDiagnostics(BASE, oversized))
-    ).byteLength;
-    expect(bytes).toBeLessThanOrEqual(MAX_FEEDBACK_CONTEXT_BYTES);
+    const out = withDiagnostics(BASE, oversized);
+    expect(out.details).toBe('trimmed');
+    expect(bytes(out.context)).toBeLessThanOrEqual(MAX_FEEDBACK_CONTEXT_BYTES);
   });
 });

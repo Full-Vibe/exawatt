@@ -3,7 +3,10 @@
 import { Check, AlertCircle, LoaderCircle } from 'lucide-react';
 import motion from './feedback-motion.module.css';
 import { Button } from '@/components/ui/button';
-import type { FeedbackAttempt } from '@/lib/feedback/attempt-store';
+import type {
+  FeedbackAttempt,
+  FeedbackFailureCause,
+} from '@/lib/feedback/attempt-store';
 import type { DiagnosticsReport } from '@exawatt/core/desktop-bridge';
 import {
   QuickCaptureBar,
@@ -15,6 +18,35 @@ interface FeedbackComposerViewProps extends QuickCaptureBarProps {
   onRetry: (id: string) => void;
   onEdit: (attempt: FeedbackAttempt) => void;
   onFinishWithoutImage: (id: string) => void;
+}
+
+// What an unconfirmed send says beyond "couldn't confirm": the one fact that
+// changes what the user does next (BUG-356). Whether the report was saved
+// stays unknown in every case, so the title never changes with the cause
+// (decision 0045); only the reason and the way forward do.
+const UNCONFIRMED_CAUSE: Record<FeedbackFailureCause, string> = {
+  offline: 'You’re offline.',
+  'no-answer': 'The feedback service didn’t answer.',
+  unreachable: 'Couldn’t reach the feedback service.',
+  service: 'The feedback service had a problem.',
+  'signed-out': 'Your sign-in expired.',
+};
+const UNCONFIRMED_NEXT: Partial<Record<FeedbackFailureCause, string>> = {
+  offline: 'Try again when you’re connected.',
+  'signed-out': 'Sign in again, then try again.',
+};
+
+function unconfirmedDescription(attempt: FeedbackAttempt): string {
+  const cause = attempt.failureCause;
+  return [
+    cause ? UNCONFIRMED_CAUSE[cause] : null,
+    'Your text is kept here.',
+    attempt.retryable
+      ? ((cause && UNCONFIRMED_NEXT[cause]) ?? 'Try again.')
+      : null,
+  ]
+    .filter(Boolean)
+    .join(' ');
 }
 
 /** The real report, progress and outcome share one DialogContent subtree.
@@ -52,9 +84,7 @@ export function FeedbackComposerView({
         : attempt.status === 'error'
           ? attempt.failureOutcome === 'not_accepted'
             ? attempt.error
-            : attempt.retryable
-              ? 'Your text is kept here. Try again.'
-              : 'Your text is kept here.'
+            : unconfirmedDescription(attempt)
           : null;
   const Icon =
     attempt?.status === 'sending'
@@ -105,6 +135,11 @@ export function FeedbackComposerView({
           <section
             data-feedback-attempt={attempt.id}
             data-feedback-state={attempt.status}
+            data-feedback-cause={
+              attempt.status === 'error'
+                ? (attempt.failureCause ?? undefined)
+                : undefined
+            }
           >
             <div className="flex min-h-14 items-center gap-3 px-4 py-2">
               <div

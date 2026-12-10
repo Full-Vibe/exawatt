@@ -33,6 +33,31 @@ describe('feedback draft and attempt ownership', () => {
     expect(store.retry(attempt.id)).toBeNull();
   });
 
+  // BUG-356: the delivery record says which send of an attempt it was, and
+  // the composer names what the user can act on.
+  it('counts each send of one attempt and keeps the cause only while it is failed', () => {
+    const store = createFeedbackStore();
+    const attempt = store.start('composer', request)!;
+    expect(attempt).toMatchObject({ sends: 1, failureCause: null });
+
+    store.fail(attempt.id, 'No answer.', true, 'unconfirmed', 'no-answer');
+    const failed = store.getSnapshot().attempts[0];
+    expect(failed).toMatchObject({ sends: 1, failureCause: 'no-answer' });
+
+    const retry = store.retry(attempt.id)!;
+    expect(retry.id).toBe(attempt.id);
+    expect(retry).toMatchObject({ sends: 2, failureCause: null });
+
+    store.fail(attempt.id, 'Offline.', true, 'unconfirmed', 'offline');
+    store.retry(attempt.id);
+    store.complete(attempt.id, receipt);
+    expect(store.getSnapshot().attempts[0]).toMatchObject({
+      status: 'sent',
+      sends: 3,
+      failureCause: null,
+    });
+  });
+
   it('cannot clear newer input or restore older evidence over it', () => {
     const store = createFeedbackStore();
     const first = store.start('composer', request)!;

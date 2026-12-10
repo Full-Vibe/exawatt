@@ -19,6 +19,10 @@ import {
 } from '@/test-support/desktop-bridge-double';
 import type { DiagnosticsReport } from '@exawatt/core/desktop-bridge';
 import * as feedbackImageIO from '@/lib/feedback/image';
+import {
+  FEEDBACK_CAPTURE_DEADLINE_MS,
+  FEEDBACK_DETAILS_DEADLINE_MS,
+} from '@/lib/feedback/evidence';
 import { setQuickFeedbackAttribution } from './quick-feedback-events';
 import {
   captureHeldState,
@@ -1409,5 +1413,515 @@ describe('ProductFeedbackProvider distribution boundary', () => {
         shownLabel: 'Inspect distribution boundary',
       },
     });
+  });
+});
+
+// BUG-356: a bug report filed from the composer ended "Couldn’t confirm your
+// feedback was sent" and nothing recorded why. The renderer posts to the
+// hosted route itself, so the only place a failed send can leave a trace is
+// the record it hands main. These fakes behave like `fetch`: a deadline is
+// the signal's own TimeoutError, a dropped connection is a TypeError, and a
+// body that never finishes fails when its signal aborts.
+describe('feedback delivery is recorded and bounded', () => {
+  const FEEDBACK_DEADLINE_MS = 30_000;
+  const MESSAGE = 'A distinctive report body 7f3a';
+
+  /** Sends the request and never answers; fails only when its signal does. */
+  function unansweredFetch() {
+    return vi.fn<typeof fetch>(
+      (_input, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal;
+          if (!signal) return;
+          if (signal.aborted) return reject(signal.reason);
+          signal.addEventListener('abort', () => reject(signal.reason), {
+            once: true,
+          });
+        })
+    );
+  }
+
+  /** Headers arrive; the body never completes. */
+  function stalledBody(init: RequestInit | undefined, fail?: Error) {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        if (fail) return controller.error(fail);
+        const signal = init?.signal;
+        signal?.addEventListener(
+          'abort',
+          () => controller.error(signal.reason),
+          { once: true }
+        );
+      },
+    });
+    return new Response(body, {
+      status: 201,
+      headers: {
+        'Content-Type': 'application/json',
+        'Exawatt-Service-Version': '1',
+      },
+    });
+  }
+
+  function installRecorder(
+    extra: { captureScreenshot?: () => Promise<string> } = {}
+  ) {
+    const recordDelivery = vi.fn(async () => undefined);
+    installBridgeDouble({
+      feedback: { setAuthenticated: vi.fn(), recordDelivery, ...extra },
+    });
+    return recordDelivery;
+  }
+
+  async function sendFeedback(message = MESSAGE) {
+    fireEvent.change(composerField(), { target: { value: message } });
+    fireEvent.keyDown(composerField(), { key: 'Enter' });
+  }
+
+  async function failedState() {
+    await waitFor(() =>
+      expect(receiptRegion()).toHaveAttribute('data-feedback-state', 'error')
+    );
+    return receiptRegion();
+  }
+
+  function sentBody(fetchSpy: ReturnType<typeof vi.fn<typeof fetch>>, call = 0) {
+    return JSON.parse(String(fetchSpy.mock.calls[call][1]?.body));
+  }
+
+  it('records a send the service never answered when the 30 s deadline passes', async () => {
+    const recordDelivery = installRecorder();
+    const fetchSpy = unansweredFetch();
+    vi.stubGlobal('fetch', fetchSpy);
+    await renderSignedIn();
+    await act(async () => feedback!.openFeedback());
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    await sendFeedback();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(FEEDBACK_DEADLINE_MS - 1);
+    });
+    expect(receiptRegion()).toHaveAttribute('data-feedback-state', 'sending');
+    expect(recordDelivery).not.toHaveBeenCalled();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+
+    expect(receiptRegion()).toHaveAttribute('data-feedback-state', 'error');
+    expect(receiptRegion()).toHaveAttribute('data-feedback-cause', 'no-answer');
+    expect(recordDelivery).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        outcome: 'failed',
+        failure: 'timeout',
+        reason: 'timeout',
+        stage: 'sending',
+        status: null,
+        retryable: true,
+        certainty: 'unconfirmed',
+        deadlineMs: FEEDBACK_DEADLINE_MS,
+        durationMs: FEEDBACK_DEADLINE_MS,
+        attemptId: sentBody(fetchSpy).idempotencyKey,
+        send: 1,
+        retry: false,
+        online: true,
+        errorName: 'TimeoutError',
+      })
+    );
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    { online: true, cause: 'unreachable' },
+    { online: false, cause: 'offline' },
+  ])(
+    'records a dropped connection and tells the user which side it was (online: $online)',
+    async ({ online, cause }) => {
+      vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(online);
+      const recordDelivery = installRecorder();
+      vi.stubGlobal(
+        'fetch',
+        vi.fn<typeof fetch>().mockRejectedValue(new TypeError('Failed to fetch'))
+      );
+      await renderSignedIn();
+      await act(async () => feedback!.openFeedback());
+      await sendFeedback();
+
+      expect(await failedState()).toHaveAttribute('data-feedback-cause', cause);
+      expect(recordDelivery).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          outcome: 'failed',
+          failure: 'transport',
+          stage: 'sending',
+          status: null,
+          retryable: true,
+          certainty: 'unconfirmed',
+          online,
+          errorName: 'TypeError',
+          errorMessage: 'Failed to fetch',
+        })
+      );
+      expect(
+        within(receiptRegion()).getByRole('button', {
+          name: /^(?:Retry|Try again)$/,
+        })
+      ).toBeInTheDocument();
+    }
+  );
+
+  it('records a 503 problem with its status and code, and leaves the service prose out', async () => {
+    const recordDelivery = installRecorder();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>().mockResolvedValueOnce(feedbackProblem(503, true))
+    );
+    await renderSignedIn();
+    await act(async () => feedback!.openFeedback());
+    await sendFeedback();
+
+    expect(await failedState()).toHaveAttribute('data-feedback-cause', 'service');
+    expect(recordDelivery).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        outcome: 'failed',
+        failure: 'problem',
+        status: 503,
+        code: 'operation_refused',
+        retryable: true,
+        certainty: 'unconfirmed',
+        errorMessage: null,
+      })
+    );
+  });
+
+  it('a body cut off by the deadline is a lost response that can be retried, not a protocol error', async () => {
+    const recordDelivery = installRecorder();
+    const fetchSpy = vi
+      .fn<typeof fetch>()
+      .mockImplementationOnce(async (_input, init) => stalledBody(init))
+      .mockResolvedValueOnce(feedbackResponse());
+    vi.stubGlobal('fetch', fetchSpy);
+    await renderSignedIn();
+    await act(async () => feedback!.openFeedback());
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    await sendFeedback();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(FEEDBACK_DEADLINE_MS);
+    });
+    vi.useRealTimers();
+
+    expect(await failedState()).toHaveAttribute('data-feedback-cause', 'no-answer');
+    expect(recordDelivery).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        outcome: 'failed',
+        failure: 'response-lost',
+        reason: 'timeout',
+        stage: 'reading',
+        status: 201,
+        retryable: true,
+        certainty: 'unconfirmed',
+      })
+    );
+
+    // The retry is the same frozen attempt, and its success is recorded too.
+    fireEvent.click(
+      within(receiptRegion()).getByRole('button', {
+        name: /^(?:Retry|Try again)$/,
+      })
+    );
+    await waitFor(() =>
+      expect(receiptRegion()).toHaveAttribute('data-feedback-state', 'sent')
+    );
+    expect(fetchSpy.mock.calls[1][1]?.body).toBe(fetchSpy.mock.calls[0][1]?.body);
+    expect(recordDelivery).toHaveBeenCalledTimes(2);
+    expect(recordDelivery).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        outcome: 'sent-after-retry',
+        attemptId: sentBody(fetchSpy).idempotencyKey,
+        send: 2,
+        retry: true,
+        failure: null,
+      })
+    );
+  });
+
+  it('a connection dropped while the body is read is recorded as a lost response', async () => {
+    const recordDelivery = installRecorder();
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn<typeof fetch>()
+        .mockImplementationOnce(async (_input, init) =>
+          stalledBody(init, new TypeError('terminated'))
+        )
+    );
+    await renderSignedIn();
+    await act(async () => feedback!.openFeedback());
+    await sendFeedback();
+
+    expect(await failedState()).toHaveAttribute('data-feedback-cause', 'unreachable');
+    expect(recordDelivery).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        failure: 'response-lost',
+        reason: 'transport',
+        stage: 'reading',
+        status: 201,
+        retryable: true,
+      })
+    );
+  });
+
+  it('an expired sign-in is named as the cause and recorded as refused', async () => {
+    const recordDelivery = installRecorder();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>().mockResolvedValueOnce(feedbackProblem(401, false))
+    );
+    await renderSignedIn();
+    await act(async () => feedback!.openFeedback());
+    await sendFeedback();
+
+    expect(await failedState()).toHaveAttribute('data-feedback-cause', 'signed-out');
+    expect(recordDelivery).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        failure: 'problem',
+        status: 401,
+        retryable: false,
+        certainty: 'not_accepted',
+      })
+    );
+  });
+
+  it('records a report saved without its image, and finishing without it', async () => {
+    const recordDelivery = installRecorder({
+      captureScreenshot: vi.fn(async () => SHOT),
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>().mockResolvedValueOnce(feedbackResponse(false))
+    );
+    await renderSignedIn();
+    await act(async () => feedback!.openQuickCapture('bug'));
+    await sendFeedback();
+    await waitFor(() =>
+      expect(receiptRegion()).toHaveAttribute('data-feedback-state', 'partial')
+    );
+    expect(recordDelivery).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        outcome: 'partial',
+        hasImage: true,
+        send: 1,
+        failure: null,
+      })
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Finish without image' }));
+    await waitFor(() =>
+      expect(receiptRegion()).toHaveAttribute('data-feedback-state', 'sent')
+    );
+    expect(recordDelivery).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        outcome: 'sent-without-image',
+        durationMs: null,
+      })
+    );
+  });
+
+  it('a send that simply succeeds leaves no record', async () => {
+    const recordDelivery = installRecorder();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>().mockResolvedValueOnce(feedbackResponse())
+    );
+    await renderSignedIn();
+    await act(async () => feedback!.openFeedback());
+    await sendFeedback();
+    await waitFor(() =>
+      expect(receiptRegion()).toHaveAttribute('data-feedback-state', 'sent')
+    );
+    expect(recordDelivery).not.toHaveBeenCalled();
+  });
+
+  it('never puts the message, the image, the token or the endpoint in a record', async () => {
+    const recordDelivery = installRecorder({
+      captureScreenshot: vi.fn(async () => SHOT),
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>().mockRejectedValue(new TypeError('Failed to fetch'))
+    );
+    await renderSignedIn();
+    await act(async () => feedback!.openQuickCapture('bug'));
+    await sendFeedback();
+    await failedState();
+
+    const written = JSON.stringify(recordDelivery.mock.calls);
+    expect(recordDelivery).toHaveBeenCalledOnce();
+    for (const secret of [
+      MESSAGE,
+      SHOT,
+      SESSION.access_token,
+      FEEDBACK_URL,
+      new URL(FEEDBACK_URL).host,
+    ])
+      expect(written).not.toContain(secret);
+  });
+
+  it('a failed send still ends when main cannot take its record', async () => {
+    const recordDelivery = installRecorder();
+    recordDelivery.mockRejectedValue(new Error('main is not answering'));
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>().mockRejectedValue(new TypeError('Failed to fetch'))
+    );
+    await renderSignedIn();
+    await act(async () => feedback!.openFeedback());
+    await sendFeedback();
+
+    expect(await failedState()).toHaveAttribute('data-feedback-cause', 'unreachable');
+  });
+
+  it('records a context rating that could not be sent', async () => {
+    const recordDelivery = installRecorder();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>().mockRejectedValue(new TypeError('Failed to fetch'))
+    );
+    await renderSignedIn();
+
+    let submitted!: Promise<boolean>;
+    act(() => {
+      submitted = feedback!.submitContextRating({
+        durableSessionId: 'session-1',
+        label: 'A shown label',
+        sentiment: 1,
+      });
+    });
+    await act(async () => {
+      await expect(submitted).resolves.toBe(false);
+    });
+
+    expect(recordDelivery).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        outcome: 'failed',
+        kind: 'context_label',
+        failure: 'transport',
+      })
+    );
+  });
+
+  // 8.3: ⌘⇧F awaited the screenshot before opening anything, so a capture
+  // that never answered left the shortcut doing nothing at all.
+  it('opens the composer without a screenshot when the capture never answers, and says so', async () => {
+    const capture = vi.fn(() => new Promise<string>(() => undefined));
+    installBridgeDouble({
+      feedback: { setAuthenticated: vi.fn(), captureScreenshot: capture },
+    });
+    await renderSignedIn();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    act(() => feedback!.openQuickCapture('bug'));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(FEEDBACK_CAPTURE_DEADLINE_MS - 1);
+    });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(composerField()).toBeEnabled();
+    expect(
+      screen.queryByRole('img', { name: 'Feedback attachment preview' })
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole('alert')).not.toBeEmptyDOMElement();
+  });
+
+  it('stops waiting for app details that never arrive, and says the report goes without them', async () => {
+    installBridgeDouble({
+      feedback: {
+        setAuthenticated: vi.fn(),
+        captureScreenshot: vi.fn(async () => SHOT),
+      },
+      app: {
+        getDiagnosticsReport: vi.fn(
+          () => new Promise<DiagnosticsReport>(() => undefined)
+        ),
+      },
+    });
+    const fetchSpy = vi.fn<typeof fetch>(async () => feedbackResponse(true));
+    vi.stubGlobal('fetch', fetchSpy);
+    await renderSignedIn();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    await act(async () => feedback!.openQuickCapture('bug'));
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(FEEDBACK_DETAILS_DEADLINE_MS);
+    });
+
+    expect(screen.getByRole('alert')).not.toBeEmptyDOMElement();
+    vi.useRealTimers();
+    await sendFeedback();
+    await waitFor(() => expect(fetchSpy).toHaveBeenCalledOnce());
+    expect(sentBody(fetchSpy).context.diagnostics).toBeUndefined();
+  });
+
+  it('an explicit screenshot that never answers brings the composer back', async () => {
+    const capture = vi
+      .fn<() => Promise<string>>()
+      .mockResolvedValueOnce(SHOT)
+      .mockImplementationOnce(() => new Promise<string>(() => undefined));
+    installBridgeDouble({
+      feedback: { setAuthenticated: vi.fn(), captureScreenshot: capture },
+    });
+    await renderSignedIn();
+    await act(async () => feedback!.openQuickCapture('bug'));
+    fireEvent.change(composerField(), { target: { value: 'Kept while capturing' } });
+    // The composer steps aside over two animation frames before capturing.
+    vi.useFakeTimers({
+      toFake: [
+        'setTimeout',
+        'clearTimeout',
+        'requestAnimationFrame',
+        'cancelAnimationFrame',
+      ],
+    });
+    await act(async () => {
+      fireEvent.keyDown(composerField(), { key: 's', metaKey: true });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(capture).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(FEEDBACK_CAPTURE_DEADLINE_MS);
+    });
+    vi.useRealTimers();
+
+    await waitFor(() => expect(composerField()).toHaveValue('Kept while capturing'));
+    expect(capture).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole('alert')).not.toBeEmptyDOMElement();
+  });
+
+  it('does not send a report whose chosen app details cannot fit', async () => {
+    window.history.replaceState(null, '', `/?q=${'x'.repeat(33_000)}`);
+    installBridgeDouble({
+      feedback: {
+        setAuthenticated: vi.fn(),
+        captureScreenshot: vi.fn(async () => SHOT),
+      },
+      app: { getDiagnosticsReport: vi.fn(async () => REPORT) },
+    });
+    const fetchSpy = vi.fn<typeof fetch>(async () => feedbackResponse(true));
+    vi.stubGlobal('fetch', fetchSpy);
+    await renderSignedIn();
+    await act(async () => feedback!.openQuickCapture('bug'));
+    await sendFeedback();
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert')).not.toBeEmptyDOMElement();
+    expect(composerField()).toHaveValue(MESSAGE);
   });
 });
