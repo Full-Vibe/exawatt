@@ -67,6 +67,7 @@ import { createMenuController } from './menu-controller';
 import {
   createRendererRecovery,
   createRendererServerSupervisor,
+  promptAnswer,
   rendererHangPrompt,
   rendererRecoveryPrompt,
   sharedRecoveryPrompt,
@@ -154,10 +155,18 @@ const nativeDialogs = createNativeDialogBroker<BrowserWindow>({
     parent
       ? dialog.showOpenDialog(parent, options)
       : dialog.showOpenDialog(options),
-  showMessageBox: (parent, options) =>
-    parent
-      ? dialog.showMessageBox(parent, options)
-      : dialog.showMessageBox(options),
+  showMessageBox: (parent, options) => {
+    if (parent) return dialog.showMessageBox(parent, options);
+    // An app-modal box stops main until someone answers it, and an
+    // automated run has no one: refuse it here, so the caller hears that
+    // the question could not be asked instead of the run hanging on it.
+    if (isTest) {
+      return Promise.reject(
+        new Error('An automated run cannot answer an app-modal dialog.')
+      );
+    }
+    return dialog.showMessageBox(options);
+  },
   record: mainDiagnostics,
 });
 // From creation, so a sheet Chromium shows itself (a file input, a JS
@@ -217,14 +226,17 @@ const workspace = createWorkspaceTarget({
   rendererOrigin: () => rendererServer.origin,
 });
 const checkpoints = createCheckpointBroker({ randomUUID });
-/** Reload Window or Quit, once automatic recovery is spent. */
+/**
+ * Reload Window or Quit, once automatic recovery is spent. Main raises this
+ * on its own, possibly with nobody there, so it is only ever a sheet on the
+ * window: recovery hears when it could not be shown and tries again later.
+ */
 const askToRecover = sharedRecoveryPrompt(async () => {
   const prompt = rendererRecoveryPrompt(identity.productName);
-  const { response } = await nativeDialogs.messageBox(
-    mainWindow.live(),
-    prompt.options
+  return promptAnswer(
+    await nativeDialogs.messageBoxOnWindow(mainWindow.live(), prompt.options),
+    prompt.choice
   );
-  return prompt.choice(response);
 });
 const rendererRecovery = createRendererRecovery({
   record: processDiagnostics,
@@ -232,13 +244,15 @@ const rendererRecovery = createRendererRecovery({
   ask: askToRecover,
   askWhileUnresponsive: async (win, signal) => {
     // A hidden automation window has no one to ask; the run says the answer.
-    if (isTest) return testHangChoice(env);
+    if (isTest) return { status: 'answered', choice: testHangChoice(env) };
     const prompt = rendererHangPrompt(identity.productName);
-    const { response } = await nativeDialogs.messageBox(win as BrowserWindow, {
-      ...prompt.options,
-      signal,
-    });
-    return prompt.choice(response);
+    return promptAnswer(
+      await nativeDialogs.messageBoxOnWindow(win as BrowserWindow, {
+        ...prompt.options,
+        signal,
+      }),
+      prompt.choice
+    );
   },
   quit: () => app.quit(),
 });

@@ -632,7 +632,16 @@ describe('registerMainChannels', () => {
       appearance: { 'app:appearance': () => ({}) },
       nativeDialogs: {
         openDirectory: async () => ({ status: 'cancelled' }),
-        messageBox: async () => ({ response: 0, checkboxChecked: false }),
+        messageBox: async () => ({
+          status: 'answered',
+          response: 0,
+          checkboxChecked: false,
+        }),
+        messageBoxOnWindow: async () => ({
+          status: 'not-shown',
+          reason: 'no-window',
+        }),
+        watch: () => {},
       },
       record: () => {},
       tables,

@@ -4,12 +4,25 @@ import {
   createRecoveryBudget,
   createRendererRecovery,
   createRendererServerSupervisor,
+  promptAnswer,
   recordChildProcessGone,
   sharedRecoveryPrompt,
   type HangChoice,
+  type PromptAnswer,
   type RecoverableWindow,
   type RecoveryChoice,
 } from './process-recovery';
+
+/** The operator pressed a button. */
+const chose = <Choice>(choice: Choice): PromptAnswer<Choice> => ({
+  status: 'answered',
+  choice,
+});
+/** The question could not be put on screen. */
+const notShown: PromptAnswer<never> = {
+  status: 'unanswered',
+  reason: 'not-presented',
+};
 
 interface Recorded {
   event: string;
@@ -66,13 +79,14 @@ function rendererHarness() {
   let quitting = false;
   const log = recorder();
   const asked: number[] = [];
-  const answers: Array<(choice: RecoveryChoice) => void> = [];
+  const answers: Array<(answer: PromptAnswer<RecoveryChoice>) => void> = [];
   const hangQuestions: Array<{
     signal: AbortSignal;
-    answer: (choice: HangChoice) => void;
+    answer: (answer: PromptAnswer<HangChoice>) => void;
   }> = [];
   let quits = 0;
   const deferred: Array<() => void> = [];
+  const later: Array<{ run: () => void; ms: number }> = [];
   const recovery = createRendererRecovery({
     record: log.record,
     isQuitting: () => quitting,
@@ -87,7 +101,9 @@ function rendererHarness() {
     },
     now: () => now,
     defer: run => deferred.push(run),
+    later: (run, ms) => later.push({ run, ms }),
   });
+  const turn = () => new Promise(resolve => setImmediate(resolve));
   return {
     // Chromium reports a renderer gone once its web contents reads crashed.
     recovery: {
@@ -103,13 +119,31 @@ function rendererHarness() {
     events: log.events,
     asked,
     answer: async (choice: RecoveryChoice) => {
-      answers.shift()?.(choice);
-      await new Promise(resolve => setImmediate(resolve));
+      answers.shift()?.(chose(choice));
+      await turn();
+    },
+    /** The recovery question could not be shown. */
+    unanswered: async () => {
+      answers.shift()?.(notShown);
+      await turn();
     },
     hangQuestions,
     answerHang: async (choice: HangChoice) => {
-      hangQuestions.shift()?.answer(choice);
-      await new Promise(resolve => setImmediate(resolve));
+      hangQuestions.shift()?.answer(chose(choice));
+      await turn();
+    },
+    /** The hang question could not be shown. */
+    hangUnanswered: async () => {
+      hangQuestions.shift()?.answer(notShown);
+      await turn();
+    },
+    /** What recovery scheduled for later, and running it once time passed. */
+    later,
+    runLater: async () => {
+      const due = later.splice(0);
+      for (const { ms } of due) now += ms;
+      due.forEach(({ run }) => run());
+      await turn();
     },
     quits: () => quits,
     flush: () => deferred.splice(0).forEach(run => run()),
@@ -273,15 +307,17 @@ describe('createRendererRecovery', () => {
     expect(h.asked).toEqual([]);
   });
 
-  it('records a prompt that could not be shown instead of dropping it', async () => {
+  it('records a prompt that threw instead of dropping it', async () => {
     const log = recorder();
     const recovery = createRendererRecovery({
       record: log.record,
       isQuitting: () => false,
       ask: () => Promise.reject(new Error('no window to parent the dialog')),
+      askWhileUnresponsive: () => new Promise(() => {}),
       quit: () => {},
       now: () => 0,
       defer: run => run(),
+      later: () => {},
     });
     const win = new FakeWindow();
     win.crashed = true;
@@ -290,9 +326,70 @@ describe('createRendererRecovery', () => {
     }
     await new Promise(resolve => setImmediate(resolve));
 
-    expect(log.events[log.events.length - 1]).toEqual({
+    expect(log.events[log.events.length - 1]).toMatchObject({
       event: 'renderer.recovery-prompt-failed',
       fields: { message: 'no window to parent the dialog' },
+    });
+  });
+
+  // BUG-355: a prompt that was never shown used to read as "Reload Window",
+  // which reset the budget and reloaded: three attempts, a prompt nobody
+  // saw, three more, for as long as the renderer kept dying.
+  describe('when the question could not be shown', () => {
+    async function spent() {
+      const h = rendererHarness();
+      const win = new FakeWindow();
+      for (let i = 0; i <= RECOVERY_BUDGET.attempts; i += 1) {
+        h.recovery.rendererGone(win, killed);
+        h.flush();
+      }
+      await h.unanswered();
+      return { h, win };
+    }
+
+    it('reloads nothing, resets nothing, and logs no choice', async () => {
+      const { h, win } = await spent();
+
+      expect(win.reloads).toBe(RECOVERY_BUDGET.attempts);
+      expect(h.quits()).toBe(0);
+      expect(h.events.map(e => e.event)).not.toContain(
+        'renderer.recovery-choice'
+      );
+      expect(h.events[h.events.length - 1]).toMatchObject({
+        event: 'renderer.recovery-prompt-failed',
+        fields: { message: 'not-presented' },
+      });
+
+      // The budget is still spent: another death asks again, it does not
+      // reload.
+      h.recovery.rendererGone(win, killed);
+      h.flush();
+      expect(win.reloads).toBe(RECOVERY_BUDGET.attempts);
+      expect(h.asked).toHaveLength(2);
+    });
+
+    it('tries again once the budget has had its window, so the window is not left down', async () => {
+      const { h, win } = await spent();
+      expect(h.later.map(entry => entry.ms)).toEqual([
+        RECOVERY_BUDGET.windowMs,
+      ]);
+
+      await h.runLater();
+
+      expect(win.reloads).toBe(RECOVERY_BUDGET.attempts + 1);
+      expect(h.events[h.events.length - 1]).toEqual({
+        event: 'renderer.reloaded',
+        fields: { after: 'unanswered-prompt' },
+      });
+    });
+
+    it('leaves a window the operator already reloaded alone', async () => {
+      const { h, win } = await spent();
+      win.webContents.reload();
+
+      await h.runLater();
+
+      expect(win.reloads).toBe(RECOVERY_BUDGET.attempts + 1);
     });
   });
 
@@ -336,7 +433,7 @@ describe('createRendererRecovery', () => {
 describe('sharedRecoveryPrompt', () => {
   it('asks once while a prompt is open and gives every caller the same answer', async () => {
     let shown = 0;
-    let answer: (choice: RecoveryChoice) => void = () => {};
+    let answer: (answer: PromptAnswer<RecoveryChoice>) => void = () => {};
     const ask = sharedRecoveryPrompt(() => {
       shown += 1;
       return new Promise(resolve => {
@@ -346,9 +443,12 @@ describe('sharedRecoveryPrompt', () => {
 
     const first = ask();
     const second = ask();
-    answer('reload');
+    answer(chose('reload'));
 
-    expect(await Promise.all([first, second])).toEqual(['reload', 'reload']);
+    expect(await Promise.all([first, second])).toEqual([
+      chose('reload'),
+      chose('reload'),
+    ]);
     expect(shown).toBe(1);
     void ask();
     expect(shown).toBe(2);
@@ -430,6 +530,62 @@ describe('a hung renderer (BUG-129)', () => {
     h.recovery.rendererUnresponsive(new FakeWindow());
     expect(h.hangQuestions).toEqual([]);
   });
+
+  // BUG-355: a question nobody saw used to be logged as the operator
+  // choosing Wait, and no second question came for that hang.
+  it('logs no choice for a question that could not be shown, and asks again while the hang lasts', async () => {
+    const h = rendererHarness();
+    const win = new FakeWindow();
+    h.recovery.rendererUnresponsive(win);
+
+    await h.hangUnanswered();
+
+    expect(win.crashes).toBe(0);
+    expect(h.events.map(e => e.event)).toEqual([
+      'renderer.unresponsive',
+      'renderer.unresponsive-prompt-failed',
+    ]);
+    await h.runLater();
+    expect(h.hangQuestions).toHaveLength(1);
+
+    await h.answerHang('reload');
+    expect(win.crashes).toBe(1);
+  });
+
+  it('does not ask again about a hang that ended', async () => {
+    const h = rendererHarness();
+    const win = new FakeWindow();
+    h.recovery.rendererUnresponsive(win);
+    await h.hangUnanswered();
+    h.recovery.rendererResponsive();
+
+    await h.runLater();
+
+    expect(h.hangQuestions).toEqual([]);
+  });
+});
+
+describe('promptAnswer', () => {
+  const choice = (response: number) => (response === 1 ? 'quit' : 'reload');
+
+  it('reads only a pressed button as a choice', () => {
+    expect(
+      promptAnswer(
+        { status: 'answered', response: 1, checkboxChecked: false },
+        choice
+      )
+    ).toEqual(chose('quit'));
+    expect(
+      promptAnswer({ status: 'not-shown', reason: 'not-presented' }, choice)
+    ).toEqual({ status: 'unanswered', reason: 'not-presented' });
+    expect(promptAnswer({ status: 'failed', detail: 'boom' }, choice)).toEqual({
+      status: 'unanswered',
+      reason: 'boom',
+    });
+    expect(promptAnswer({ status: 'withdrawn' }, choice)).toEqual({
+      status: 'withdrawn',
+    });
+  });
 });
 
 describe('recordChildProcessGone', () => {
@@ -474,7 +630,8 @@ describe('createRendererServerSupervisor', () => {
     let reloads = 0;
     let quits = 0;
     let now = 0;
-    const answers: Array<(choice: RecoveryChoice) => void> = [];
+    const answers: Array<(answer: PromptAnswer<RecoveryChoice>) => void> = [];
+    const later: Array<{ run: () => void; ms: number }> = [];
     const supervisor = createRendererServerSupervisor({
       record: log.record,
       isQuitting: () => quitting,
@@ -488,6 +645,7 @@ describe('createRendererServerSupervisor', () => {
         quits += 1;
       },
       now: () => now,
+      later: (run, ms) => later.push({ run, ms }),
     });
     return {
       supervisor,
@@ -496,7 +654,17 @@ describe('createRendererServerSupervisor', () => {
       quits: () => quits,
       asked: () => answers.length,
       answer: async (choice: RecoveryChoice) => {
-        answers.shift()?.(choice);
+        answers.shift()?.(chose(choice));
+        await settle();
+      },
+      unanswered: async () => {
+        answers.shift()?.(notShown);
+        await settle();
+      },
+      runLater: async () => {
+        const due = later.splice(0);
+        for (const { ms } of due) now += ms;
+        due.forEach(({ run }) => run());
         await settle();
       },
       quitting: (value = true) => {
@@ -601,6 +769,34 @@ describe('createRendererServerSupervisor', () => {
     await h.answer('quit');
 
     expect(h.quits()).toBe(1);
+  });
+
+  // BUG-355: not shown used to read as Reload Window, with a fresh budget.
+  it('restarts nothing and logs no choice when the question could not be shown, then serves again once the budget has had its window', async () => {
+    let restarts = 0;
+    const h = supervisorHarness(async () => {
+      restarts += 1;
+      if (restarts <= RECOVERY_BUDGET.attempts) throw new Error('exited');
+    });
+    h.down();
+    h.supervisor.exited(sigkill);
+    await settle();
+
+    await h.unanswered();
+
+    expect(restarts).toBe(RECOVERY_BUDGET.attempts);
+    expect(h.events.map(e => e.event)).not.toContain(
+      'renderer-server.recovery-choice'
+    );
+    expect(h.events[h.events.length - 1]).toMatchObject({
+      event: 'renderer-server.recovery-prompt-failed',
+      fields: { message: 'not-presented' },
+    });
+
+    await h.runLater();
+
+    expect(restarts).toBe(RECOVERY_BUDGET.attempts + 1);
+    expect(h.reloads()).toBe(1);
   });
 
   it('asks instead of restarting a server that keeps dying', async () => {

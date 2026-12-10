@@ -1,5 +1,6 @@
 import type { MessageBoxOptions } from 'electron';
 import type { DiagnosticRecorder } from './diagnostics-log';
+import type { WindowMessageBoxOutcome } from './native-dialogs';
 
 /**
  * Self-healing for the processes the window depends on (BUG-223, incident
@@ -29,6 +30,13 @@ import type { DiagnosticRecorder } from './diagnostics-log';
  *   are budgeted per window of time. A renderer or server that keeps dying
  *   past the budget stops restarting and asks the operator (Reload Window or
  *   Quit) instead.
+ * - **Only the operator's answer is an answer** (BUG-355). A question that
+ *   could not be shown resets nothing and is never logged as a choice. The
+ *   budget refills with time, so recovery tries again once it has, and a
+ *   hang asks again while it lasts: no fast loop, and no dead end either.
+ *   These questions are sheets on the window and never app-modal, because
+ *   an app-modal box stops main, and every agent with it, until someone
+ *   answers (`native-dialogs.ts`, rule 5).
  * - **A quit is never fought.** Nothing restarts once shutdown has begun. A
  *   shutdown the operator cancels hands the processes back, and anything that
  *   died while it owned them is brought back then.
@@ -76,6 +84,41 @@ interface ChildGoneDetails {
   serviceName?: string;
   name?: string;
 }
+
+/**
+ * What came of asking the operator. Only `answered` carries a choice, and
+ * only his pressing a button produces it.
+ */
+export type PromptAnswer<Choice> =
+  | { status: 'answered'; choice: Choice }
+  /** The question was taken back before he answered. */
+  | { status: 'withdrawn' }
+  /** He could not be asked; `reason` says why. */
+  | { status: 'unanswered'; reason: string };
+
+/** Reads a native box's outcome as the answer to a prompt. */
+export function promptAnswer<Choice>(
+  outcome: WindowMessageBoxOutcome,
+  choice: (response: number) => Choice
+): PromptAnswer<Choice> {
+  switch (outcome.status) {
+    case 'answered':
+      return { status: 'answered', choice: choice(outcome.response) };
+    case 'withdrawn':
+      return { status: 'withdrawn' };
+    case 'not-shown':
+      return { status: 'unanswered', reason: outcome.reason };
+    case 'failed':
+      return { status: 'unanswered', reason: outcome.detail };
+  }
+}
+
+/** Runs `run` once `ms` have passed, without keeping the process alive. */
+type Later = (run: () => void, ms: number) => void;
+
+const laterUnref: Later = (run, ms) => {
+  setTimeout(run, ms).unref?.();
+};
 
 /** The window surface recovery touches, and nothing more. */
 export interface RecoverableWindow {
@@ -127,9 +170,9 @@ export type RecoveryChoice = 'reload' | 'quit';
  * same answer.
  */
 export function sharedRecoveryPrompt(
-  show: () => Promise<RecoveryChoice>
-): () => Promise<RecoveryChoice> {
-  let open: Promise<RecoveryChoice> | null = null;
+  show: () => Promise<PromptAnswer<RecoveryChoice>>
+): () => Promise<PromptAnswer<RecoveryChoice>> {
+  let open: Promise<PromptAnswer<RecoveryChoice>> | null = null;
   return () =>
     (open ??= show().finally(() => {
       open = null;
@@ -164,16 +207,18 @@ interface RendererRecoveryDependencies {
   /** True once shutdown is past confirmation: nothing restarts from then on. */
   isQuitting: () => boolean;
   /** Asked only when the automatic budget is spent. */
-  ask: () => Promise<RecoveryChoice>;
+  ask: () => Promise<PromptAnswer<RecoveryChoice>>;
   /** Asked while the renderer is hung; `signal` aborts it if the page recovers. */
   askWhileUnresponsive: (
     win: RecoverableWindow,
     signal: AbortSignal
-  ) => Promise<HangChoice>;
+  ) => Promise<PromptAnswer<HangChoice>>;
   quit: () => void;
   now?: () => number;
   /** Defers the reload out of Chromium's own crash notification. */
   defer?: (run: () => void) => void;
+  /** Tries again after a question that could not be asked. */
+  later?: Later;
 }
 
 /**
@@ -193,8 +238,10 @@ export function createRendererRecovery(deps: RendererRecoveryDependencies): {
 } {
   const now = deps.now ?? Date.now;
   const defer = deps.defer ?? (run => setTimeout(run, 0));
+  const later = deps.later ?? laterUnref;
   const budget = createRecoveryBudget(RECOVERY_BUDGET, now);
   let asking = false;
+  let retryPending = false;
   /** When the current hang began, while one is open. */
   let hungSince: number | null = null;
   let hangQuestion: AbortController | null = null;
@@ -229,29 +276,100 @@ export function createRendererRecovery(deps: RendererRecoveryDependencies): {
     asking = true;
     void deps
       .ask()
-      .then(choice => {
-        deps.record('renderer.recovery-choice', { choice });
-        if (choice === 'reload') {
+      .then(answer => {
+        if (answer.status !== 'answered') {
+          unanswered(
+            win,
+            answer.status === 'withdrawn' ? 'withdrawn' : answer.reason
+          );
+          return;
+        }
+        deps.record('renderer.recovery-choice', { choice: answer.choice });
+        if (answer.choice === 'reload') {
           budget.reset();
           reload(win);
-        } else if (choice === 'quit') {
+        } else {
           deps.quit();
         }
       })
-      .catch(error => {
-        deps.record('renderer.recovery-prompt-failed', {
-          message: errorMessage(error),
-        });
-      })
+      .catch(error => unanswered(win, errorMessage(error)))
       .finally(() => {
         asking = false;
       });
+  }
+
+  /**
+   * Nobody was asked, so nothing is reset and nothing reloads now. The
+   * budget is a window of time: once it has passed, an automatic attempt is
+   * allowed again, and a renderer that is still down gets it.
+   */
+  function unanswered(win: RecoverableWindow, message: string): void {
+    deps.record('renderer.recovery-prompt-failed', {
+      message,
+      retryInMs: RECOVERY_BUDGET.windowMs,
+    });
+    if (retryPending) return;
+    retryPending = true;
+    later(() => {
+      retryPending = false;
+      if (win.isDestroyed() || deps.isQuitting()) return;
+      if (!win.webContents.isCrashed()) return;
+      if (budget.spend()) {
+        deps.record('renderer.reloaded', { after: 'unanswered-prompt' });
+        reload(win);
+      } else {
+        ask(win);
+      }
+    }, RECOVERY_BUDGET.windowMs);
   }
 
   function endHang(): void {
     hangQuestion?.abort();
     hangQuestion = null;
     hungSince = null;
+  }
+
+  function askAboutHang(win: RecoverableWindow): void {
+    const question = new AbortController();
+    hangQuestion = question;
+    const hang = hungSince;
+    const failed = (message: string) => {
+      deps.record('renderer.unresponsive-prompt-failed', {
+        message,
+        retryInMs: RECOVERY_BUDGET.windowMs,
+      });
+      // Still hung and nobody was asked: ask again, while this hang lasts.
+      later(() => {
+        if (hungSince !== hang || hangQuestion) return;
+        if (win.isDestroyed() || deps.isQuitting()) return;
+        askAboutHang(win);
+      }, RECOVERY_BUDGET.windowMs);
+    };
+    void deps
+      .askWhileUnresponsive(win, question.signal)
+      .then(answer => {
+        // The page came back while the question was open: it answered itself.
+        if (question.signal.aborted || answer.status === 'withdrawn') return;
+        if (answer.status === 'unanswered') {
+          failed(answer.reason);
+          return;
+        }
+        deps.record('renderer.unresponsive-choice', { choice: answer.choice });
+        if (
+          answer.choice === 'reload' &&
+          !win.isDestroyed() &&
+          !deps.isQuitting()
+        ) {
+          reloadRequested = true;
+          win.webContents.forcefullyCrashRenderer();
+        }
+      })
+      .catch(error => {
+        if (!question.signal.aborted) failed(errorMessage(error));
+      })
+      .finally(() => {
+        if (hangQuestion === question) hangQuestion = null;
+      });
   }
 
   return {
@@ -286,27 +404,7 @@ export function createRendererRecovery(deps: RendererRecoveryDependencies): {
       if (win.isDestroyed() || deps.isQuitting() || hangQuestion) return;
       hungSince = now();
       deps.record('renderer.unresponsive');
-      const question = new AbortController();
-      hangQuestion = question;
-      void deps
-        .askWhileUnresponsive(win, question.signal)
-        .then(choice => {
-          // The page came back while the question was open: it answered itself.
-          if (question.signal.aborted) return;
-          deps.record('renderer.unresponsive-choice', { choice });
-          if (choice === 'reload' && !win.isDestroyed() && !deps.isQuitting()) {
-            reloadRequested = true;
-            win.webContents.forcefullyCrashRenderer();
-          }
-        })
-        .catch(error => {
-          deps.record('renderer.unresponsive-prompt-failed', {
-            message: errorMessage(error),
-          });
-        })
-        .finally(() => {
-          if (hangQuestion === question) hangQuestion = null;
-        });
+      askAboutHang(win);
     },
 
     rendererResponsive() {
@@ -355,9 +453,11 @@ interface RendererServerSupervisorDependencies {
   /** Reloads the window if it is showing the renderer the server serves. */
   reloadWorkspace: () => void;
   /** Asked only when the automatic budget is spent. */
-  ask: () => Promise<RecoveryChoice>;
+  ask: () => Promise<PromptAnswer<RecoveryChoice>>;
   quit: () => void;
   now?: () => number;
+  /** Tries again after a question that could not be asked. */
+  later?: Later;
 }
 
 /**
@@ -376,8 +476,10 @@ export function createRendererServerSupervisor(
   shutdownCancelled(): void;
 } {
   const budget = createRecoveryBudget(RECOVERY_BUDGET, deps.now ?? Date.now);
+  const later = deps.later ?? laterUnref;
   let restarting = false;
   let asking = false;
+  let retryPending = false;
 
   function restart(): void {
     restarting = true;
@@ -417,10 +519,18 @@ export function createRendererServerSupervisor(
     asking = true;
     void deps
       .ask()
-      .then(choice => {
+      .then(answer => {
         asking = false;
-        deps.record('renderer-server.recovery-choice', { choice });
-        if (choice === 'quit') {
+        if (answer.status !== 'answered') {
+          unanswered(
+            answer.status === 'withdrawn' ? 'withdrawn' : answer.reason
+          );
+          return;
+        }
+        deps.record('renderer-server.recovery-choice', {
+          choice: answer.choice,
+        });
+        if (answer.choice === 'quit') {
           deps.quit();
         } else if (!deps.isQuitting() && !restarting) {
           budget.reset();
@@ -430,10 +540,34 @@ export function createRendererServerSupervisor(
       })
       .catch(error => {
         asking = false;
-        deps.record('renderer-server.recovery-prompt-failed', {
-          message: errorMessage(error),
-        });
+        unanswered(errorMessage(error));
       });
+  }
+
+  /** Nobody was asked: nothing is reset. Serve again once the budget's
+   *  window has passed, if the server is still down then. */
+  function unanswered(message: string): void {
+    deps.record('renderer-server.recovery-prompt-failed', {
+      message,
+      retryInMs: RECOVERY_BUDGET.windowMs,
+    });
+    if (retryPending) return;
+    retryPending = true;
+    later(() => {
+      retryPending = false;
+      resume('unanswered-prompt');
+    }, RECOVERY_BUDGET.windowMs);
+  }
+
+  function resume(after: 'cancelled-shutdown' | 'unanswered-prompt'): void {
+    if (deps.isQuitting() || restarting || asking || !deps.isDown()) return;
+    if (!budget.spend()) {
+      deps.record('renderer-server.resumed', { action: 'ask', after });
+      ask();
+      return;
+    }
+    deps.record('renderer-server.resumed', { action: 'restart', after });
+    restart();
   }
 
   return {
@@ -452,14 +586,7 @@ export function createRendererServerSupervisor(
       restart();
     },
     shutdownCancelled() {
-      if (deps.isQuitting() || restarting || asking || !deps.isDown()) return;
-      if (!budget.spend()) {
-        deps.record('renderer-server.resumed', { action: 'ask' });
-        ask();
-        return;
-      }
-      deps.record('renderer-server.resumed', { action: 'restart' });
-      restart();
+      resume('cancelled-shutdown');
     },
   };
 }
