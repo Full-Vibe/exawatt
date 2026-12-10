@@ -908,7 +908,10 @@ if (step === 'hang') {
         reloadWorkspace: () => {
           reloads += 1;
         },
-        ask: () => new Promise(resolve => answers.push(resolve)),
+        ask: () =>
+          new Promise(resolve =>
+            answers.push(choice => resolve({ status: 'answered', choice }))
+          ),
         quit: () => {},
       });
       return {
