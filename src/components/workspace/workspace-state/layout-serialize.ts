@@ -71,6 +71,28 @@ export function shutdownTargets(projects: readonly Project[]): Set<string> {
   );
 }
 
+/**
+ * The parked tabs a shutdown that left the app open had already stopped.
+ * They did not end by the operator's hand, so they stay in the set a relaunch
+ * offers to resume; a parked tab that is still running needs no mark.
+ */
+export function stoppedByShutdown(
+  projects: readonly Project[],
+  parked: ReadonlySet<string>
+): string[] {
+  return projects.flatMap(project =>
+    project.tabs
+      .filter(isSessionTab)
+      .filter(
+        tab =>
+          parked.has(tab.durableSessionId) &&
+          !tabIsLive(tab) &&
+          tab.lifecycle !== 'resuming'
+      )
+      .map(tab => tab.id)
+  );
+}
+
 /** The persisted record for one layout. Ended tabs remain as explicit resume
  *  targets; an untouched draft is pre-session UI and vanishes with the run. */
 export function serializeLayout(

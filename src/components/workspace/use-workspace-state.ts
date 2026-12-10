@@ -405,6 +405,15 @@ export function useWorkspaceState(options: WorkspaceStateOptions = {}) {
   });
 
   // ---- persistence: debounced, on unmount, and at the shutdown checkpoint ----
+  const keepResumable = useCallback((tabIds: readonly string[]) => {
+    setProjects(prev =>
+      tabIds.reduce(
+        (projects, tabId) =>
+          patchSessionTab(projects, tabId, { resumeAfterRestart: true }),
+        prev
+      )
+    );
+  }, []);
   useWorkspacePersistence({
     projects,
     activeDir,
@@ -421,6 +430,7 @@ export function useWorkspaceState(options: WorkspaceStateOptions = {}) {
     summariesRef,
     goalVisualsRef,
     shutdownTargetsRef,
+    keepResumable,
   });
 
   // ---- verbs ----

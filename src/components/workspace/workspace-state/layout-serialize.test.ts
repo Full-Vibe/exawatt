@@ -6,6 +6,7 @@ import {
   persistedGoalVisual,
   serializeLayout,
   shutdownTargets,
+  stoppedByShutdown,
   withLiveSessionFacts,
   type SerializeContext,
 } from './layout-serialize';
@@ -264,6 +265,38 @@ describe('shutdownTargets', () => {
       'durable-resumed',
       'durable-resuming',
     ]);
+  });
+});
+
+describe('stoppedByShutdown', () => {
+  it('names the parked tabs a shutdown had already stopped, and no others', () => {
+    const projects = workspace([
+      tab('running'),
+      tab('stopped', {
+        resumeState: 'ended-resumable',
+        lifecycle: 'stopped-clean',
+        sessionId: null,
+      }),
+      tab('resuming', {
+        resumeState: 'resuming',
+        lifecycle: 'resuming',
+        sessionId: null,
+      }),
+      tab('ended-earlier', {
+        resumeState: 'ended-resumable',
+        lifecycle: 'exited',
+        sessionId: null,
+      }),
+      coworker,
+    ]).projects;
+    const parked = new Set([
+      'durable-running',
+      'durable-stopped',
+      'durable-resuming',
+    ]);
+
+    expect(stoppedByShutdown(projects, parked)).toEqual(['tab-stopped']);
+    expect(stoppedByShutdown(projects, new Set())).toEqual([]);
   });
 });
 
