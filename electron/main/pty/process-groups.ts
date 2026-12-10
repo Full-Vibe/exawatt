@@ -1,33 +1,47 @@
-import { execFile } from 'child_process';
-import { promisify } from 'util';
-
-const execFileAsync = promisify(execFile);
-
-export interface ProcessTableEntry {
-  pid: number;
-  pgid: number;
-}
-
-export function parseProcessTable(output: string): ProcessTableEntry[] {
-  return output
-    .split('\n')
-    .map(line => line.trim().split(/\s+/).map(Number))
-    .filter(parts => parts.length === 2 && parts.every(Number.isFinite))
-    .map(([pid, pgid]) => ({ pid, pgid }));
-}
-
-async function processTable(): Promise<ProcessTableEntry[]> {
-  if (process.platform === 'win32') return [];
-  const { stdout } = await execFileAsync('/bin/ps', ['-axo', 'pid=,pgid=']);
-  return parseProcessTable(stdout);
-}
+/**
+ * Stop PTY process groups and verify they are gone.
+ *
+ * A stop needs no other process. This used to fork `/bin/ps` first, with no
+ * deadline, to learn each group before signalling it: when the fork failed
+ * (a machine out of processes is exactly when the operator closes Agents) or
+ * `ps` hung, nothing was signalled at all and the stop never answered
+ * (BUG-357). Now the group is signalled first and asked afterwards, both
+ * through `kill(2)`, which cannot hang: signal 0 to a group answers whether
+ * any member is left.
+ */
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
-async function remaining(groups: Set<number>): Promise<Set<number>> {
-  const table = await processTable();
+type GroupSignal = 'sent' | 'empty' | 'refused';
+
+/**
+ * A PTY child's pid names its own process group and nothing else: node-pty
+ * starts each one as a session leader, and the system never hands a live
+ * group's id to another process. So `-pid` is that Session's group or no
+ * group at all (`ESRCH`); it cannot be Exawatt's own group, whose id is the
+ * pid of a process that is not Exawatt's child. Ids that would mean "my own
+ * group" (0) or "every process" (1) are never signalled as groups.
+ */
+function namesChildGroup(pid: number): boolean {
+  return Number.isInteger(pid) && pid > 1 && pid !== process.pid;
+}
+
+function signalGroup(pgid: number, signal: NodeJS.Signals | 0): GroupSignal {
+  try {
+    process.kill(-pgid, signal);
+    return 'sent';
+  } catch (error) {
+    // `ESRCH`: no such group, or its last member is gone. Anything else
+    // (`EPERM`: members Exawatt may not signal) is a group that exists.
+    return (error as NodeJS.ErrnoException).code === 'ESRCH'
+      ? 'empty'
+      : 'refused';
+  }
+}
+
+function remaining(groups: Set<number>): Set<number> {
   return new Set(
-    table.filter(item => groups.has(item.pgid)).map(item => item.pgid)
+    Array.from(groups).filter(group => signalGroup(group, 0) !== 'empty')
   );
 }
 
@@ -43,39 +57,25 @@ export async function stopProcessGroups(
     return;
   }
 
-  const table = await processTable();
-  const ownGroup = table.find(item => item.pid === process.pid)?.pgid;
-  const safeGroups = new Set<number>();
+  const groups = new Set<number>();
   for (const pid of pids) {
-    const entry = table.find(item => item.pid === pid);
-    if (entry && entry.pgid === pid && entry.pgid !== ownGroup) {
-      safeGroups.add(entry.pgid);
-      try {
-        process.kill(-entry.pgid, 'SIGHUP');
-      } catch {
-        // It exited between ps and signal.
-      }
-    } else {
-      fallback(pid, 'SIGHUP');
-    }
+    const sent = namesChildGroup(pid) ? signalGroup(pid, 'SIGHUP') : 'empty';
+    if (sent !== 'empty') groups.add(pid);
+    // Not a group leader, already gone, or a group that refused the signal:
+    // the process itself is still asked.
+    if (sent !== 'sent') fallback(pid, 'SIGHUP');
   }
 
   const deadline = Date.now() + graceMs;
-  let unresolved = await remaining(safeGroups);
+  let unresolved = remaining(groups);
   while (unresolved.size > 0 && Date.now() < deadline) {
     await sleep(75);
-    unresolved = await remaining(unresolved);
+    unresolved = remaining(unresolved);
   }
-  for (const group of unresolved) {
-    try {
-      process.kill(-group, 'SIGKILL');
-    } catch {
-      // Already gone.
-    }
-  }
+  for (const group of unresolved) signalGroup(group, 'SIGKILL');
   if (unresolved.size > 0) {
     await sleep(100);
-    const survivors = await remaining(unresolved);
+    const survivors = remaining(unresolved);
     if (survivors.size > 0) {
       throw new Error(
         `Could not stop process groups: ${Array.from(survivors).join(', ')}`
