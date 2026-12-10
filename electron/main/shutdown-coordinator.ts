@@ -2,6 +2,8 @@ import type {
   ShutdownIntent,
   ShutdownPhase,
   ShutdownStatus,
+  ShutdownStop,
+  ShutdownStopReason,
   ShutdownWait,
 } from '@exawatt/core/desktop-bridge';
 
@@ -38,7 +40,13 @@ import type {
  * by naming its wait, and awaited only through it.
  *
  * The operator's own answers (the confirmations) are questions, not waits:
- * they end when he answers.
+ * they end when he answers. A confirmation that could not be asked is not an
+ * answer (BUG-355): it is its own ending, `could-not-ask`.
+ *
+ * Every way a shutdown that was asked for ends with the app still open goes
+ * through one place (`ShutdownCoordinator.request`): new work resumes, one
+ * `shutdown.stopped` record says why, and the idle status carries the same
+ * reason to the window, so a quit that stops is never silent.
  */
 
 interface WaitPolicy {
@@ -138,6 +146,9 @@ interface ShutdownSteps {
   prepareUpdate: (signal: AbortSignal) => Promise<string | null>;
   /** Resolves once no Session is part-way through starting. */
   settleStarts: (signal: AbortSignal) => Promise<void>;
+  /** Resolves once every started Session has reported the identity its
+   *  harness gave it, so the layout saved next can resume it. */
+  settleIdentities: (signal: AbortSignal) => Promise<void>;
   /** Saves what the operator was holding outside the layout (BUG-260). */
   captureHeldState: (
     intent: ShutdownIntent,
@@ -147,7 +158,7 @@ interface ShutdownSteps {
     intent: ShutdownIntent,
     stage: 'pre-stop' | 'stopped',
     signal: AbortSignal
-  ) => Promise<boolean>;
+  ) => Promise<CheckpointResult>;
   flushHistory: (signal: AbortSignal) => Promise<void>;
   stopProcesses: (signal: AbortSignal) => Promise<void>;
   /** Records the run as ended cleanly, and how. */
@@ -180,6 +191,7 @@ type StepResult<K extends StepName> = Awaited<ReturnType<ShutdownSteps[K]>>;
 const STEP_WAITS: Readonly<Record<StepName, ShutdownWait>> = {
   prepareUpdate: 'update-staging',
   settleStarts: 'agents-starting',
+  settleIdentities: 'agents-starting',
   captureHeldState: 'window-saving',
   checkpoint: 'window-saving',
   flushHistory: 'history-saving',
@@ -189,24 +201,55 @@ const STEP_WAITS: Readonly<Record<StepName, ShutdownWait>> = {
   relaunchAfterFailedInstall: 'relaunching',
 };
 
+/**
+ * How the window's save ended. `unanswered` is not `failed`: a window that
+ * said nothing said nothing against what was already saved.
+ */
+export type CheckpointResult = 'saved' | 'failed' | 'unanswered';
+
+/** How a confirmation ended. Only the operator's own button is an answer. */
+export type Confirmation =
+  | { status: 'confirmed' }
+  | { status: 'declined' }
+  /** He could not be asked. */
+  | { status: 'unasked'; detail: string };
+
 export interface ShutdownDependencies extends ShutdownSteps {
   countLive: () => LiveProcessCounts;
   confirm: (
     intent: ShutdownIntent,
     counts: LiveProcessCounts
-  ) => Promise<boolean>;
-  confirmWithoutCheckpoint: (intent: ShutdownIntent) => Promise<boolean>;
+  ) => Promise<Confirmation>;
+  confirmWithoutCheckpoint: (intent: ShutdownIntent) => Promise<Confirmation>;
   /** The update did not go ahead; the notice shows why (BUG-286). */
   updateRefused: (reason: string) => void;
   pauseNewWork: () => void;
   resumeNewWork: () => void;
   /** Released in order once every Session has stopped. */
   closing: ReadonlyArray<ClosingStep>;
-  failure?: (error: unknown) => Promise<void> | void;
+  /** Tells the operator why a step left the app open. The status carries
+   *  the same reason, so nothing waits on this. */
+  failure?: (detail: string) => Promise<void> | void;
   status?: (status: ShutdownStatus) => void;
   record?: (event: string, fields: Record<string, unknown>) => void;
   timers?: Timers;
+  now?: () => number;
 }
+
+/** How one run of the phases ended. */
+type ShutdownEnd =
+  | { exited: true }
+  | { exited: false; reason: ShutdownStopReason; detail: string | null };
+
+const stop = (
+  reason: ShutdownStopReason,
+  detail: string | null = null
+): ShutdownEnd => ({ exited: false, reason, detail });
+
+const unconfirmed = (confirmation: Confirmation): ShutdownEnd =>
+  confirmation.status === 'unasked'
+    ? stop('could-not-ask', confirmation.detail)
+    : stop('declined');
 
 type WaitOutcome<T> =
   | { kind: 'done'; value: T }
@@ -228,8 +271,11 @@ class ShutdownWaitEnded extends Error {
 /** Everything the phase order may do. It holds no step. */
 interface ShutdownScript {
   countLive(): LiveProcessCounts;
-  confirm(intent: ShutdownIntent, counts: LiveProcessCounts): Promise<boolean>;
-  confirmWithoutCheckpoint(intent: ShutdownIntent): Promise<boolean>;
+  confirm(
+    intent: ShutdownIntent,
+    counts: LiveProcessCounts
+  ): Promise<Confirmation>;
+  confirmWithoutCheckpoint(intent: ShutdownIntent): Promise<Confirmation>;
   step<K extends StepName>(
     name: K,
     ...args: StepArgs<K>
@@ -272,6 +318,7 @@ export class ShutdownCoordinator {
     intent: null,
     waitingOn: null,
     cancellable: false,
+    stopped: null,
   };
   private _allowsFinalExit = false;
   private cancelCurrentWait: (() => void) | null = null;
@@ -282,22 +329,46 @@ export class ShutdownCoordinator {
   ) => void;
   private readonly script: ShutdownScript;
   private readonly publishStatus: (status: ShutdownStatus) => void;
-  private readonly reportFailure: (error: unknown) => Promise<void>;
-  private readonly returnToIdle: () => void;
+  private readonly reportFailure: (detail: string) => void;
+  private readonly returnToIdle: (stopped: ShutdownStop) => void;
+  private readonly now: () => number;
 
   constructor(deps: ShutdownDependencies) {
     this.timers = deps.timers ?? realTimers;
     this.record = deps.record ?? (() => {});
     this.publishStatus = deps.status ?? (() => {});
-    this.reportFailure = async error => await deps.failure?.(error);
-    this.returnToIdle = () => {
-      deps.resumeNewWork();
+    this.now = deps.now ?? Date.now;
+    this.reportFailure = detail => {
+      void Promise.resolve()
+        .then(() => deps.failure?.(detail))
+        .catch(error =>
+          this.record('shutdown.failure-report-failed', {
+            message: messageOf(error),
+          })
+        );
+    };
+    this.returnToIdle = stopped => {
+      // Each on its own: one that throws must not keep the other from
+      // happening, or Session creation stays paused behind a status that
+      // never returned to idle.
+      try {
+        deps.resumeNewWork();
+      } catch (error) {
+        this.record('shutdown.resume-failed', { message: messageOf(error) });
+      }
+      let counts = IDLE_COUNTS;
+      try {
+        counts = deps.countLive();
+      } catch (error) {
+        this.record('shutdown.count-failed', { message: messageOf(error) });
+      }
       this.publish({
         phase: 'idle',
-        ...deps.countLive(),
+        ...counts,
         intent: null,
         waitingOn: null,
         cancellable: false,
+        stopped,
       });
     };
     // The only place a step is called: inside its wait.
@@ -330,6 +401,7 @@ export class ShutdownCoordinator {
           intent,
           waitingOn: null,
           cancellable: false,
+          stopped: null,
         }),
       pauseNewWork: () => deps.pauseNewWork(),
       updateRefused: reason => deps.updateRefused(reason),
@@ -352,18 +424,44 @@ export class ShutdownCoordinator {
     return this._allowsFinalExit;
   }
 
+  /**
+   * True once the app is going away. False is every other ending, and each
+   * one leaves the app as it was, a `shutdown.stopped` record, and its
+   * reason on the idle status. A request made while one is running joins
+   * it; nothing here waits on anything but the phases themselves.
+   */
   request(intent: ShutdownIntent): Promise<boolean> {
     if (this.active) return this.active;
-    this.active = runShutdown(intent, this.script)
-      .catch(async error => {
-        await this.reportFailure(error);
-        return false;
-      })
-      .finally(() => {
-        if (!this._allowsFinalExit) this.returnToIdle();
-        this.active = null;
-      });
+    this.active = this.run(intent).finally(() => {
+      this.active = null;
+    });
     return this.active;
+  }
+
+  private async run(intent: ShutdownIntent): Promise<boolean> {
+    let end: ShutdownEnd;
+    try {
+      end = await runShutdown(intent, this.script);
+    } catch (error) {
+      end = stop('failed', messageOf(error) || 'No reason was reported.');
+    }
+    if (end.exited) return true;
+    const stopped: ShutdownStop = {
+      intent,
+      reason: end.reason,
+      phase: this._status.phase,
+      detail: end.detail,
+      at: this.now(),
+    };
+    this.record('shutdown.stopped', { ...stopped });
+    // Past the final exit there is nothing to return to: services are
+    // closed. The record above is what is left to say.
+    if (this._allowsFinalExit) return false;
+    this.returnToIdle(stopped);
+    if (end.reason === 'failed' || end.reason === 'timed-out') {
+      this.reportFailure(end.detail ?? 'No reason was reported.');
+    }
+    return false;
   }
 
   /**
@@ -444,29 +542,35 @@ export class ShutdownCoordinator {
   }
 }
 
-/** The phases in order. It reaches a step only through `io.step`. */
+/**
+ * The phases in order. It reaches a step only through `io.step`, and it
+ * ends in exactly one of two ways: the app is going away, or a stop with
+ * its reason.
+ */
 async function runShutdown(
   intent: ShutdownIntent,
   io: ShutdownScript
-): Promise<boolean> {
+): Promise<ShutdownEnd> {
   const counts = io.countLive();
   if (counts.agents + counts.shells > 0) {
     io.setPhase('confirming', intent, counts);
-    if (!(await io.confirm(intent, counts))) return false;
+    const confirmed = await io.confirm(intent, counts);
+    if (confirmed.status !== 'confirmed') return unconfirmed(confirmed);
   }
 
   if (intent === 'update') {
     io.setPhase('preparing', intent, counts);
     const staged = await io.step('prepareUpdate');
-    if (staged.kind === 'cancelled') return false;
-    if (staged.kind === 'failed') throw staged.error;
+    if (staged.kind === 'cancelled') return stop('cancelled');
+    if (staged.kind === 'failed')
+      return stop('failed', messageOf(staged.error));
     const refusal =
       staged.kind === 'timed-out'
         ? `Preparing the update did not finish within ${seconds('update-staging')} seconds.`
         : staged.value;
     if (refusal !== null) {
       io.updateRefused(refusal);
-      return false;
+      return stop('update-refused', refusal);
     }
   }
 
@@ -475,17 +579,31 @@ async function runShutdown(
   io.pauseNewWork();
   io.setPhase('checkpointing', intent, counts);
   const starts = await io.step('settleStarts');
-  if (starts.kind === 'cancelled') return false;
-  if (starts.kind === 'failed') throw starts.error;
+  if (starts.kind === 'cancelled') return stop('cancelled');
+  if (starts.kind === 'failed') return stop('failed', messageOf(starts.error));
   if (starts.kind === 'timed-out') {
-    throw new Error(
+    return stop(
+      'timed-out',
       'An agent was still starting, so nothing was stopped. Check it, then try again.'
     );
+  }
+  // An agent that has only just started may not have its harness's own
+  // session id yet. It gets its own wait, so the window's save below is
+  // never charged for it (BUG-355: it used to run inside that save's
+  // shorter deadline and read as "couldn't save"). Without the id the
+  // layout is saved with what is known, which is what the wait's own
+  // deadline used to do.
+  const identities = await io.step('settleIdentities');
+  if (identities.kind === 'cancelled') return stop('cancelled');
+  if (identities.kind === 'failed') {
+    io.record('shutdown.identities-failed', {
+      message: messageOf(identities.error),
+    });
   }
 
   if (intent !== 'quit') {
     const held = await io.step('captureHeldState', intent);
-    if (held.kind === 'cancelled') return false;
+    if (held.kind === 'cancelled') return stop('cancelled');
     // The layout below is the contract; held state is what it cannot
     // carry. Losing it costs the operator his place, not his work.
     if (held.kind === 'failed') {
@@ -496,54 +614,54 @@ async function runShutdown(
   }
 
   const saved = await io.step('checkpoint', intent, 'pre-stop');
-  if (saved.kind === 'cancelled') return false;
-  if (saved.kind === 'failed') {
-    io.record('shutdown.checkpoint-failed', {
-      stage: 'pre-stop',
-      message: messageOf(saved.error),
-    });
-  }
-  const checkpointed = saved.kind === 'done' && saved.value;
-  if (!checkpointed && !(await io.confirmWithoutCheckpoint(intent))) {
-    return false;
+  if (saved.kind === 'cancelled') return stop('cancelled');
+  if (checkpointResult(io, 'pre-stop', saved) !== 'saved') {
+    const anyway = await io.confirmWithoutCheckpoint(intent);
+    if (anyway.status !== 'confirmed') return unconfirmed(anyway);
   }
 
   const flushed = await io.step('flushHistory');
-  if (flushed.kind === 'cancelled') return false;
-  if (flushed.kind === 'failed') throw flushed.error;
+  if (flushed.kind === 'cancelled') return stop('cancelled');
+  if (flushed.kind === 'failed')
+    return stop('failed', messageOf(flushed.error));
   if (flushed.kind === 'timed-out') {
-    throw new Error(
+    return stop(
+      'timed-out',
       `Terminal history did not finish saving within ${seconds('history-saving')} seconds, so nothing was stopped.`
     );
   }
 
   io.setPhase('stopping', intent, counts);
   const stopped = await io.step('stopProcesses');
-  if (stopped.kind === 'failed') throw stopped.error;
+  if (stopped.kind === 'failed')
+    return stop('failed', messageOf(stopped.error));
   if (stopped.kind !== 'done') {
-    throw new Error(
+    return stop(
+      'timed-out',
       'Some Sessions did not stop in time. Check them before quitting again.'
     );
   }
   // Every Session has stopped. What remains is recorded, never waited on
   // past its deadline: the app stays open only when history would be lost.
   const reflushed = await io.step('flushHistory');
-  if (reflushed.kind === 'failed') throw reflushed.error;
+  if (reflushed.kind === 'failed') {
+    return stop('failed', messageOf(reflushed.error));
+  }
   if (reflushed.kind !== 'done') {
-    throw new Error(
+    return stop(
+      'timed-out',
       `Terminal history did not finish saving within ${seconds('history-saving')} seconds. Quit again to retry.`
     );
   }
-  // Persist stopped-clean only after process-group verification succeeds. If
-  // this commit fails, leave the run marker unclean so recovery is honest.
+  // Persist stopped-clean only after process-group verification succeeds. A
+  // window that tried to save and could not leaves the run marker unclean,
+  // so recovery is honest. A window that did not answer said nothing
+  // against the run: every Session stopped under main's own check, the
+  // history is flushed and the last saved layout stands, so the run ended
+  // cleanly, and reading it as interrupted would also throw away what the
+  // operator was holding.
   const committed = await io.step('checkpoint', intent, 'stopped');
-  if (committed.kind === 'failed') {
-    io.record('shutdown.checkpoint-failed', {
-      stage: 'stopped',
-      message: messageOf(committed.error),
-    });
-  }
-  if (committed.kind === 'done' && committed.value) {
+  if (checkpointResult(io, 'stopped', committed) !== 'failed') {
     const clean = await io.step('markClean', intent);
     if (clean.kind === 'failed') {
       io.record('shutdown.mark-clean-failed', {
@@ -584,7 +702,35 @@ async function runShutdown(
       });
     }
   }
-  return true;
+  return { exited: true };
+}
+
+/**
+ * Reads the checkpoint step's wait as one of the three ways a save ends,
+ * and records the two that are not `saved`.
+ */
+function checkpointResult(
+  io: ShutdownScript,
+  stage: 'pre-stop' | 'stopped',
+  outcome: WaitOutcome<CheckpointResult>
+): CheckpointResult {
+  if (outcome.kind === 'done' && outcome.value === 'saved') return 'saved';
+  if (outcome.kind === 'failed') {
+    io.record('shutdown.checkpoint-failed', {
+      stage,
+      message: messageOf(outcome.error),
+    });
+    return 'failed';
+  }
+  if (outcome.kind === 'done' && outcome.value === 'failed') {
+    io.record('shutdown.checkpoint-failed', {
+      stage,
+      message: 'The window could not save.',
+    });
+    return 'failed';
+  }
+  io.record('shutdown.checkpoint-unanswered', { stage });
+  return 'unanswered';
 }
 
 export function shutdownCopy(

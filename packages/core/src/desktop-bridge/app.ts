@@ -196,6 +196,35 @@ export type ShutdownWait =
   /** A failed install's reason saved, and the current version reopening. */
   | 'relaunching';
 
+/**
+ * Why a quit, restart or update that was asked for ended with the app still
+ * open (BUG-355). Every such ending has one, so none is silent.
+ */
+export type ShutdownStopReason =
+  /** The operator chose Cancel in a confirmation. */
+  | 'declined'
+  /** The operator cancelled a wait from the notice. */
+  | 'cancelled'
+  /** A confirmation could not be put on screen, so he was never asked. */
+  | 'could-not-ask'
+  /** The installer refused the update; the update notice carries why. */
+  | 'update-refused'
+  /** A step did not finish within its deadline. */
+  | 'timed-out'
+  /** A step failed. */
+  | 'failed';
+
+export interface ShutdownStop {
+  intent: ShutdownIntent;
+  reason: ShutdownStopReason;
+  /** The phase it stopped in. */
+  phase: ShutdownPhase;
+  /** What went wrong, in a sentence, when there is one to give. */
+  detail: string | null;
+  /** Epoch milliseconds: tells one stop from the next. */
+  at: number;
+}
+
 export interface ShutdownStatus {
   phase: ShutdownPhase;
   agents: number;
@@ -206,6 +235,9 @@ export interface ShutdownStatus {
   waitingOn: ShutdownWait | null;
   /** True while cancelling still leaves every Session running. */
   cancellable: boolean;
+  /** How the last shutdown asked for in this run ended, when it left the
+   *  app open. Null until one does, and again once the next begins. */
+  stopped: ShutdownStop | null;
 }
 
 /**

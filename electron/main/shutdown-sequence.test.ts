@@ -1,6 +1,11 @@
 import type { IpcMainInvokeEvent, MessageBoxOptions } from 'electron';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ShutdownCoordinator, shutdownCopy } from './shutdown-coordinator';
+import type { MessageBoxOutcome } from './native-dialogs';
+import {
+  SHUTDOWN_WAITS,
+  ShutdownCoordinator,
+  shutdownCopy,
+} from './shutdown-coordinator';
 import {
   createBeforeQuitHandler,
   createCheckpointBroker,
@@ -58,6 +63,10 @@ function world(
     dialogResponse?: number;
     /** Per-dialog answers, in order; `dialogResponse` answers the rest. */
     dialogResponses?: number[];
+    /** How a dialog ends when it is not the operator pressing a button. */
+    dialogOutcome?: Exclude<MessageBoxOutcome, { status: 'answered' }>;
+    /** Stands in for the Session manager's identity settle. */
+    settleProviderIdentities?: (timeoutMs?: number) => Promise<void>;
     renderer?: 'owner' | 'none';
     storedLayout?: unknown;
     previousHeld?: Record<string, unknown>;
@@ -65,6 +74,7 @@ function world(
 ) {
   const log: string[] = [];
   const dialogs: MessageBoxOptions[] = [];
+  const records: Array<{ event: string; fields: Record<string, unknown> }> = [];
   const sessions = options.sessions ?? [];
   const broker = createCheckpointBroker({ randomUUID: () => 'req-1' });
   const { window, sent } = fakeWindow();
@@ -88,11 +98,16 @@ function world(
     showMessageBox: async dialogOptions => {
       dialogs.push(dialogOptions);
       log.push(`dialog:${dialogOptions.title}`);
-      return {
-        response:
-          options.dialogResponses?.shift() ?? options.dialogResponse ?? 1,
-      };
+      return (
+        options.dialogOutcome ?? {
+          status: 'answered',
+          response:
+            options.dialogResponses?.shift() ?? options.dialogResponse ?? 1,
+          checkboxChecked: false,
+        }
+      );
     },
+    record: (event, fields) => void records.push({ event, fields }),
     window: () => window,
     allWindows: () => [window],
     shutdownCancelled: () => void log.push('shutdown-cancelled'),
@@ -167,7 +182,9 @@ function world(
   const dependencies = sequence.coordinatorDependencies({
     sessions: {
       list: () => sessions as never,
-      settleProviderIdentities: async () => void log.push('settle'),
+      settleProviderIdentities:
+        options.settleProviderIdentities ??
+        (async () => void log.push('settle')),
       pauseCreates: () => void log.push('pause'),
       resumeCreates: () => void log.push('resume'),
       settleStarts: async () => void log.push('settle-starts'),
@@ -184,6 +201,7 @@ function world(
   return {
     log,
     dialogs,
+    records,
     sent,
     broker,
     sequence,
@@ -285,9 +303,35 @@ describe('the shutdown sequence', () => {
     expect(log).toContain('mark-clean:quit');
   });
 
-  it('leaves the run unclean when the stopped checkpoint fails, and still finishes the quit', async () => {
+  it('leaves the run unclean when the window could not save the stopped checkpoint, and still finishes the quit', async () => {
+    const { log, sent, broker, coordinator, window } = world({
+      renderer: 'owner',
+    });
+    const quitting = coordinator.request('quit');
+    const checkpoints = () =>
+      sent.filter(([channel]) => channel === 'app:checkpoint-request');
+    const complete = (ok: boolean) =>
+      call(
+        broker.channels,
+        'app:complete-checkpoint',
+        ownerEvent(window.webContents.id),
+        'req-1',
+        ok
+      );
+    await vi.waitFor(() => expect(checkpoints()).toHaveLength(1));
+    await complete(true);
+    await vi.waitFor(() => expect(checkpoints()).toHaveLength(2));
+    await complete(false);
+
+    expect(await quitting).toBe(true);
+    expect(log).not.toContain('mark-clean:quit');
+    expect(log[log.length - 1]).toBe('finalize:quit');
+  });
+
+  // BUG-355 (1.4): the window going quiet is not the window refusing.
+  it('still records a clean run when the window never answers either checkpoint, and says which went unanswered', async () => {
     vi.useFakeTimers();
-    const { log, coordinator } = world({
+    const { log, records, coordinator } = world({
       renderer: 'owner',
       env: { EXAWATT_TEST: '1', EXAWATT_TEST_CHECKPOINT_FAILURE: 'confirm' },
     });
@@ -295,8 +339,68 @@ describe('the shutdown sequence', () => {
     await vi.runAllTimersAsync();
 
     expect(await quitting).toBe(true);
-    expect(log).not.toContain('mark-clean:quit');
+    expect(log).toContain('mark-clean:quit');
     expect(log[log.length - 1]).toBe('finalize:quit');
+    expect(
+      records
+        .filter(record => record.event === 'shutdown.checkpoint-unanswered')
+        .map(record => record.fields.stage)
+    ).toEqual(['pre-stop', 'stopped']);
+  });
+
+  // BUG-355 (1.3): the identity settle used to run for up to 22 s inside the
+  // window's 15 s save, so the save "failed" without the window being asked.
+  it('bounds the identity settle by the wait that contains it, and saves once it gives up', async () => {
+    vi.useFakeTimers();
+    const bounds: Array<number | undefined> = [];
+    const { log, coordinator } = world({
+      sessions: [agent('a')],
+      settleProviderIdentities: timeoutMs => {
+        bounds.push(timeoutMs);
+        return new Promise(() => undefined);
+      },
+    });
+    const quitting = coordinator.request('quit');
+    await vi.runAllTimersAsync();
+
+    expect(await quitting).toBe(true);
+    expect(bounds).toEqual([SHUTDOWN_WAITS['agents-starting'].deadlineMs]);
+    expect(log.some(line => line.includes('checkpoint-failed'))).toBe(false);
+    expect(log).toContain('mark-clean:quit');
+  });
+
+  // BUG-355: the quit confirmation never appeared and read as Cancel.
+  it('stops a quit whose confirmation could not be asked, and says so in the record and the status', async () => {
+    const { log, records, coordinator } = world({
+      sessions: [agent('a')],
+      env: {},
+      dialogOutcome: { status: 'failed', detail: 'no display' },
+    });
+
+    expect(await coordinator.request('quit')).toBe(false);
+
+    expect(log).not.toContain('stop-all');
+    expect(coordinator.status).toMatchObject({
+      phase: 'idle',
+      stopped: {
+        intent: 'quit',
+        reason: 'could-not-ask',
+        detail: 'no display',
+      },
+    });
+    expect(records.map(record => record.event)).toEqual(
+      expect.arrayContaining(['shutdown.dialog-unanswered', 'shutdown.stopped'])
+    );
+  });
+
+  it('does not restart when the restart question could not be asked', async () => {
+    const { log, sequence } = world({
+      env: {},
+      dialogOutcome: { status: 'failed', detail: 'no display' },
+    });
+    await sequence.promptWindowManagementRestart();
+    expect(log).not.toContain('finalize:relaunch');
+    expect(log).not.toContain('pause');
   });
 
   it('confirms live work with a native dialog outside automation, and names it first', async () => {
@@ -440,9 +544,42 @@ describe('the shutdown sequence', () => {
     expect(await restarting).toBe(true);
     expect(restart.log).toContain('held:{"navigation":"/fleet/spatial"}');
 
+    // A window that says it holds nothing is an answer, and is saved.
+    const empty = world({ renderer: 'none' });
+    const emptying = empty.coordinator.request('restart');
+    await vi.waitFor(() =>
+      expect(
+        empty.sent.find(([channel]) => channel === 'app:held-state-request')
+      ).toBeDefined()
+    );
+    await call(
+      empty.broker.channels,
+      'app:complete-held-state',
+      ownerEvent(empty.window.webContents.id),
+      'req-1',
+      null
+    );
+    expect(await emptying).toBe(true);
+    expect(empty.log).toContain('held:null');
+
     const quit = world({ renderer: 'none' });
     expect(await quit.coordinator.request('quit')).toBe(true);
     expect(quit.log.some(line => line.startsWith('held:'))).toBe(false);
+  });
+
+  // BUG-355 (1.5): a window that did not answer was saved as "holds nothing".
+  it('leaves the record of what the window holds alone when the window does not say', async () => {
+    vi.useFakeTimers();
+    const { log, records, coordinator } = world({ renderer: 'none' });
+    const restarting = coordinator.request('restart');
+    await vi.runAllTimersAsync();
+
+    expect(await restarting).toBe(true);
+    expect(log.some(line => line.startsWith('held:'))).toBe(false);
+    expect(records).toContainEqual({
+      event: 'shutdown.held-state-not-captured',
+      fields: { status: 'unanswered' },
+    });
   });
 
   it('hands the previous held state to the trusted renderer once per launch', () => {
@@ -500,13 +637,56 @@ describe('the shutdown sequence', () => {
 });
 
 describe('createCheckpointBroker', () => {
-  it('answers false when the renderer never completes the checkpoint', async () => {
+  it('tells a renderer that never completes the checkpoint from one that could not save', async () => {
     vi.useFakeTimers();
     const broker = createCheckpointBroker({ randomUUID: () => 'r' });
     const { window } = fakeWindow();
-    const answer = broker.request(window, 'quit', 'pre-stop');
+    const silent = broker.request(window, 'quit', 'pre-stop');
     await vi.advanceTimersByTimeAsync(3_000);
-    expect(await answer).toBe(false);
+    expect(await silent).toBe('unanswered');
+
+    const refusing = broker.request(window, 'quit', 'pre-stop');
+    await call(
+      broker.channels,
+      'app:complete-checkpoint',
+      ownerEvent(1),
+      'r',
+      false
+    );
+    expect(await refusing).toBe('failed');
+  });
+
+  it('tells a window that holds nothing from one that did not say, or said something unusable', async () => {
+    vi.useFakeTimers();
+    const broker = createCheckpointBroker({ randomUUID: () => 'r' });
+    const { window } = fakeWindow();
+    const complete = (held: unknown) =>
+      call(
+        broker.channels,
+        'app:complete-held-state',
+        ownerEvent(1),
+        'r',
+        held
+      );
+
+    const silent = broker.requestHeld(window);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(await silent).toEqual({ status: 'unanswered' });
+
+    const nothing = broker.requestHeld(window);
+    await complete(null);
+    expect(await nothing).toEqual({ status: 'held', held: null });
+
+    const tooLarge = broker.requestHeld(window);
+    await complete({ draft: 'x'.repeat(70_000) });
+    expect(await tooLarge).toEqual({ status: 'unusable' });
+
+    const usable = broker.requestHeld(window);
+    await complete({ navigation: '/fleet' });
+    expect(await usable).toEqual({
+      status: 'held',
+      held: { navigation: '/fleet' },
+    });
   });
 
   it('ignores completions for requests it did not make, and malformed ones', async () => {
@@ -535,7 +715,7 @@ describe('createCheckpointBroker', () => {
       'r',
       true
     );
-    expect(await answer).toBe(true);
+    expect(await answer).toBe('saved');
   });
 
   it('tracks ownership per web contents, set by the renderer and released by main', async () => {

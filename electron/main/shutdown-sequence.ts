@@ -1,11 +1,15 @@
 import type { IpcMainEvent, MessageBoxOptions } from 'electron';
 import type { TrustedChannels } from './ipc-table';
 import type { PtySessionManager } from './pty/session-manager';
-import type {
-  ClosingStep,
-  LiveProcessCounts,
-  ShutdownDependencies,
-  shutdownCopy as ShutdownCopy,
+import type { MessageBoxOutcome } from './native-dialogs';
+import {
+  SHUTDOWN_WAITS,
+  type CheckpointResult,
+  type ClosingStep,
+  type Confirmation,
+  type LiveProcessCounts,
+  type ShutdownDependencies,
+  type shutdownCopy as ShutdownCopy,
 } from './shutdown-coordinator';
 import { broadcastToWindows, pushToRenderer } from './window-broadcast';
 import type {
@@ -27,6 +31,11 @@ import type {
  * it on the console first (`[shutdown] native dialog: <kind>`), so an
  * automated quit can tell a quit that prompted from a quit that was merely
  * slow (BUG-050).
+ *
+ * Nothing here reads silence as an answer (BUG-355). A confirmation that
+ * could not be asked is `unasked`, a window that did not answer its
+ * checkpoint is `unanswered`, and a window that did not say what it holds
+ * leaves the record as it was.
  */
 
 interface CheckpointWindow {
@@ -49,35 +58,60 @@ interface CheckpointBroker {
   owns(webContentsId: number): boolean;
   /** The renderer navigated away or went away: it no longer owns the state. */
   release(webContentsId: number): void;
-  /** Asks the owning renderer to save; false on refusal, no answer in
-   *  time, or `signal` aborting first. */
+  /** Asks the owning renderer to save: `saved`, `failed` when it tried and
+   *  could not, `unanswered` on no answer in time or `signal` aborting. */
   request(
     win: CheckpointWindow,
     intent: ShutdownIntent,
     stage: CheckpointStage,
     signal?: AbortSignal
-  ): Promise<boolean>;
-  /** Asks a window for what its holders captured (BUG-260); null on no
-   *  answer in time, an answer too large to keep, or `signal` aborting. */
-  requestHeld(
-    win: CheckpointWindow,
-    signal?: AbortSignal
-  ): Promise<HeldOperatorState | null>;
+  ): Promise<CheckpointResult>;
+  /** Asks a window for what its holders captured (BUG-260). */
+  requestHeld(win: CheckpointWindow, signal?: AbortSignal): Promise<HeldAnswer>;
   channels: TrustedChannels;
 }
+
+/**
+ * What a window said it holds. Only `held` is an answer, and `held: null`
+ * is the window saying it holds nothing.
+ */
+export type HeldAnswer =
+  | { status: 'held'; held: HeldOperatorState | null }
+  /** It answered with something that cannot be kept: not a record, or too
+   *  large. */
+  | { status: 'unusable' }
+  /** No answer in time, or `signal` aborted first. */
+  | { status: 'unanswered' };
 
 /** Held state is a position and a draft or two, never a document. */
 export const MAX_HELD_STATE_BYTES = 64 * 1024;
 
-function heldStateOf(value: unknown): HeldOperatorState | null {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+function heldAnswerOf(value: unknown): HeldAnswer {
+  if (value === null || value === undefined) {
+    return { status: 'held', held: null };
+  }
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    return { status: 'unusable' };
+  }
   try {
     return JSON.stringify(value).length <= MAX_HELD_STATE_BYTES
-      ? (value as HeldOperatorState)
-      : null;
+      ? { status: 'held', held: value as HeldOperatorState }
+      : { status: 'unusable' };
   } catch {
-    return null;
+    return { status: 'unusable' };
   }
+}
+
+/** `work`, or `signal`'s reason as soon as it aborts. */
+function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const abandon = () => reject(signal.reason);
+    if (signal.aborted) return abandon();
+    signal.addEventListener('abort', abandon, { once: true });
+    work
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener('abort', abandon));
+  });
 }
 
 export function createCheckpointBroker(deps: {
@@ -85,11 +119,11 @@ export function createCheckpointBroker(deps: {
   timeoutMs?: number;
 }): CheckpointBroker {
   const timeoutMs = deps.timeoutMs ?? 3_000;
-  const pendingCheckpoints = new Map<string, (ok: boolean) => void>();
-  const pendingHeld = new Map<
+  const pendingCheckpoints = new Map<
     string,
-    (held: HeldOperatorState | null) => void
+    (result: CheckpointResult) => void
   >();
+  const pendingHeld = new Map<string, (answer: HeldAnswer) => void>();
   const workspaceCheckpointOwners = new Set<number>();
 
   return {
@@ -99,19 +133,19 @@ export function createCheckpointBroker(deps: {
     },
     request(win, intent, stage, signal) {
       const requestId = deps.randomUUID();
-      return new Promise<boolean>(resolve => {
+      return new Promise<CheckpointResult>(resolve => {
         let settled = false;
-        const abandon = () => finish(false);
-        const finish = (ok: boolean) => {
+        const abandon = () => finish('unanswered');
+        const finish = (result: CheckpointResult) => {
           if (settled) return;
           settled = true;
           clearTimeout(timeout);
           signal?.removeEventListener('abort', abandon);
           pendingCheckpoints.delete(requestId);
-          resolve(ok);
+          resolve(result);
         };
-        const timeout = setTimeout(() => finish(false), timeoutMs);
-        if (signal?.aborted) return finish(false);
+        const timeout = setTimeout(abandon, timeoutMs);
+        if (signal?.aborted) return abandon();
         signal?.addEventListener('abort', abandon, { once: true });
         pendingCheckpoints.set(requestId, finish);
         pushToRenderer(win.webContents, 'app:checkpoint-request', {
@@ -123,16 +157,16 @@ export function createCheckpointBroker(deps: {
     },
     requestHeld(win, signal) {
       const requestId = deps.randomUUID();
-      return new Promise(resolve => {
-        const abandon = () => finish(null);
+      return new Promise<HeldAnswer>(resolve => {
+        const abandon = () => finish({ status: 'unanswered' });
         const timeout = setTimeout(abandon, timeoutMs);
-        const finish = (held: HeldOperatorState | null) => {
+        const finish = (answer: HeldAnswer) => {
           clearTimeout(timeout);
           signal?.removeEventListener('abort', abandon);
           pendingHeld.delete(requestId);
-          resolve(held);
+          resolve(answer);
         };
-        if (signal?.aborted) return finish(null);
+        if (signal?.aborted) return abandon();
         signal?.addEventListener('abort', abandon, { once: true });
         pendingHeld.set(requestId, finish);
         pushToRenderer(win.webContents, 'app:held-state-request', {
@@ -143,7 +177,7 @@ export function createCheckpointBroker(deps: {
     channels: {
       'app:complete-held-state': (_event, requestId: string, held: unknown) => {
         if (typeof requestId !== 'string') return;
-        pendingHeld.get(requestId)?.(heldStateOf(held));
+        pendingHeld.get(requestId)?.(heldAnswerOf(held));
       },
       'app:set-workspace-checkpoint-owner': (
         event,
@@ -158,7 +192,7 @@ export function createCheckpointBroker(deps: {
         const complete = pendingCheckpoints.get(requestId);
         if (!complete) return;
         pendingCheckpoints.delete(requestId);
-        complete(ok);
+        complete(ok ? 'saved' : 'failed');
       },
     },
   };
@@ -179,8 +213,9 @@ export interface ShutdownSequenceDependencies {
   productName: string;
   /** Automation reads its quit answers here (EXAWATT_TEST_QUIT_RESPONSES). */
   env: NodeJS.ProcessEnv;
-  /** Shows a native message box over the main window when there is one. */
-  showMessageBox: (options: MessageBoxOptions) => Promise<{ response: number }>;
+  /** Asks the operator, over the main window when it can show a sheet and
+   *  app-modal otherwise (`NativeDialogBroker.messageBox`). */
+  showMessageBox: (options: MessageBoxOptions) => Promise<MessageBoxOutcome>;
   window: () => CheckpointWindow | null;
   allWindows: () => BroadcastWindow[];
   /**
@@ -274,9 +309,39 @@ export function createShutdownSequence(
   async function nativeDialog(
     kind: string,
     options: MessageBoxOptions
-  ): Promise<{ response: number }> {
+  ): Promise<MessageBoxOutcome> {
     log(`[shutdown] native dialog: ${kind}`);
-    return await deps.showMessageBox(options);
+    let outcome: MessageBoxOutcome;
+    try {
+      outcome = await deps.showMessageBox(options);
+    } catch (error) {
+      outcome = {
+        status: 'failed',
+        detail: error instanceof Error ? error.message : String(error),
+      };
+    }
+    if (outcome.status !== 'answered') {
+      deps.record?.('shutdown.dialog-unanswered', {
+        dialog: kind,
+        status: outcome.status,
+        ...(outcome.status === 'failed' ? { detail: outcome.detail } : {}),
+      });
+    }
+    return outcome;
+  }
+
+  /** A two-button confirmation whose second button goes ahead. */
+  function confirmationOf(outcome: MessageBoxOutcome): Confirmation {
+    if (outcome.status === 'answered') {
+      return { status: outcome.response === 1 ? 'confirmed' : 'declined' };
+    }
+    return {
+      status: 'unasked',
+      detail:
+        outcome.status === 'failed'
+          ? outcome.detail
+          : 'The confirmation was withdrawn.',
+    };
   }
 
   function broadcastShutdown(status: ShutdownStatus): void {
@@ -297,7 +362,7 @@ export function createShutdownSequence(
    */
   async function promptWindowManagementRestart(): Promise<void> {
     const message = "Window management isn't working?";
-    const result = await nativeDialog('window-management-restart', {
+    const outcome = await nativeDialog('window-management-restart', {
       type: 'info',
       title: message,
       message,
@@ -307,18 +372,20 @@ export function createShutdownSequence(
       cancelId: 0,
       noLink: true,
     });
-    if (result.response === 1) await deps.coordinator()?.request('restart');
+    if (outcome.status === 'answered' && outcome.response === 1) {
+      await deps.coordinator()?.request('restart');
+    }
   }
 
   async function confirmWithoutCheckpoint(
     intent: ShutdownIntent
-  ): Promise<boolean> {
+  ): Promise<Confirmation> {
     if (deps.env.EXAWATT_TEST === '1') {
       const answer = deps.env.EXAWATT_TEST_CHECKPOINT_FAILURE;
-      if (answer === 'confirm') return true;
-      if (answer === 'cancel') return false;
+      if (answer === 'confirm') return { status: 'confirmed' };
+      if (answer === 'cancel') return { status: 'declined' };
     }
-    const result = await nativeDialog('checkpoint-failed', {
+    const outcome = await nativeDialog('checkpoint-failed', {
       type: 'warning',
       title: `${productName} couldn't save the latest Session state`,
       message: `${productName} couldn't save the latest Session state`,
@@ -328,11 +395,10 @@ export function createShutdownSequence(
       cancelId: 0,
       noLink: true,
     });
-    return result.response === 1;
+    return confirmationOf(outcome);
   }
 
-  async function reportShutdownFailure(error: unknown): Promise<void> {
-    const detail = error instanceof Error ? error.message : String(error);
+  async function reportShutdownFailure(detail: string): Promise<void> {
     await nativeDialog('stop-failed', {
       type: 'error',
       title: `${productName} stayed open`,
@@ -353,15 +419,14 @@ export function createShutdownSequence(
     async function confirmShutdown(
       intent: ShutdownIntent,
       counts: LiveProcessCounts
-    ): Promise<boolean> {
+    ): Promise<Confirmation> {
       if (deps.env.EXAWATT_TEST === '1') {
         const response =
           testQuitResponses.shift() ?? deps.env.EXAWATT_TEST_QUIT_RESPONSE;
-        if (response === 'cancel') return false;
-        return true;
+        return { status: response === 'cancel' ? 'declined' : 'confirmed' };
       }
       const copy = runtime.shutdownCopy(intent, counts, productName);
-      const result = await nativeDialog('confirm-quit', {
+      const outcome = await nativeDialog('confirm-quit', {
         type: 'warning',
         title: copy.title,
         message: copy.title,
@@ -378,7 +443,7 @@ export function createShutdownSequence(
         cancelId: 0,
         noLink: true,
       });
-      return result.response === 1;
+      return confirmationOf(outcome);
     }
 
     /**
@@ -390,7 +455,7 @@ export function createShutdownSequence(
      * session ids cannot survive a quit that never reaches the renderer
      * checkpoint.
      */
-    async function refreshPersistedHarnessIdentities(): Promise<boolean> {
+    async function refreshPersistedHarnessIdentities(): Promise<CheckpointResult> {
       try {
         const live = new Map<string, string>();
         for (const session of ptySessions.list()) {
@@ -398,14 +463,14 @@ export function createShutdownSequence(
             live.set(session.durableSessionId, session.harnessSessionId);
           }
         }
-        if (live.size === 0) return true;
+        if (live.size === 0) return 'saved';
         const state = await deps.workspace.load();
-        if (!deps.workspace.mergeHarnessIdentities(state, live)) return true;
+        if (!deps.workspace.mergeHarnessIdentities(state, live)) return 'saved';
         await deps.workspace.save(state);
-        return true;
+        return 'saved';
       } catch (error) {
         logError('[shutdown] harness identity refresh failed', error);
-        return false;
+        return 'failed';
       }
     }
 
@@ -413,9 +478,7 @@ export function createShutdownSequence(
       intent: ShutdownIntent,
       stage: CheckpointStage,
       signal: AbortSignal
-    ): Promise<boolean> {
-      if (stage === 'pre-stop') await ptySessions.settleProviderIdentities();
-      if (signal.aborted) return false;
+    ): Promise<CheckpointResult> {
       const win = deps.window();
       // Workspace state is mutable only while the workspace hook is mounted;
       // otherwise the store on disk holds the layout and main lands the
@@ -434,13 +497,21 @@ export function createShutdownSequence(
       signal: AbortSignal
     ): Promise<void> {
       const win = deps.window();
-      const held =
+      // No window holds nothing.
+      const answer: HeldAnswer =
         win && !win.isDestroyed()
           ? await deps.checkpoints.requestHeld(win, signal)
-          : null;
-      // A wait that ended keeps the record as it was.
+          : { status: 'held', held: null };
+      // A wait that ended keeps the record as it was, and so does a window
+      // that did not say: its silence is not "nothing held".
       if (signal.aborted) return;
-      await deps.runRecord.saveHeldState(held);
+      if (answer.status !== 'held') {
+        deps.record?.('shutdown.held-state-not-captured', {
+          status: answer.status,
+        });
+        return;
+      }
+      await deps.runRecord.saveHeldState(answer.held);
     }
 
     return {
@@ -457,6 +528,16 @@ export function createShutdownSequence(
       pauseNewWork: () => ptySessions.pauseCreates(),
       resumeNewWork: () => ptySessions.resumeCreates(),
       settleStarts: signal => ptySessions.settleStarts(signal),
+      // Bounded by the wait that contains it: the settle gives up on its own
+      // at that wait's deadline, and this stops waiting the moment the wait
+      // ends for any other reason.
+      settleIdentities: signal =>
+        untilAborted(
+          ptySessions.settleProviderIdentities(
+            SHUTDOWN_WAITS['agents-starting'].deadlineMs
+          ),
+          signal
+        ),
       captureHeldState,
       checkpoint: checkpointRenderer,
       confirmWithoutCheckpoint,
@@ -498,6 +579,7 @@ export function createShutdownSequence(
         intent: null,
         waitingOn: null,
         cancellable: false,
+        stopped: null,
       },
   };
 

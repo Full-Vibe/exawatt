@@ -18,6 +18,11 @@ import type {
  *
  * Size class (decision 0039): one record, overwritten by every run. Held
  * state is capped at `MAX_HELD_STATE_BYTES` where it enters main.
+ *
+ * Writes land in the order they were asked for. Each one replaces the whole
+ * file, so two in flight at once could finish out of order: a held-state
+ * write that outlived its shutdown step would land after `markClean` and
+ * turn a clean exit back into an interrupted one.
  */
 
 export interface InstallFailure {
@@ -80,6 +85,8 @@ function previousVersionOf(
 
 export class RunStateStore {
   private current: StoredRunState | null = null;
+  /** The last write asked for; the next one starts when it has ended. */
+  private lastWrite: Promise<void> = Promise.resolve();
 
   /** `version` is this run's, `app.getVersion()`. */
   constructor(
@@ -148,11 +155,17 @@ export class RunStateStore {
     await this.write(this.current);
   }
 
-  private async write(state: StoredRunState): Promise<void> {
-    await fs.promises.mkdir(path.dirname(this.file), {
-      recursive: true,
-      mode: 0o700,
+  private write(state: StoredRunState): Promise<void> {
+    const write = this.lastWrite.then(async () => {
+      await fs.promises.mkdir(path.dirname(this.file), {
+        recursive: true,
+        mode: 0o700,
+      });
+      await replaceJsonFileAtomicAsync(this.file, state);
     });
-    await replaceJsonFileAtomicAsync(this.file, state);
+    // A failed write is its caller's to hear about, and must not stop the
+    // next one from being tried.
+    this.lastWrite = write.catch(() => undefined);
+    return write;
   }
 }
