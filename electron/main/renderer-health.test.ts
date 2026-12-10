@@ -73,7 +73,9 @@ describe('renderer health watch', () => {
     expect(log.filter(entry => entry === 'open')).toHaveLength(
       RECOVERY_BUDGET.attempts
     );
-    expect(log.at(-1)).toBe('show:ERR_CONNECTION_REFUSED');
+    expect(log.at(-1)).toBe(
+      'show:The workspace did not load (ERR_CONNECTION_REFUSED)'
+    );
     expect(records.at(-1)).toEqual([
       'renderer.load-failed',
       { ...REFUSED, server: 'serving', action: 'show' },
@@ -163,7 +165,9 @@ describe('renderer health watch', () => {
     const { watch, log, settle } = world('not-started');
     watch.loadFailed(REFUSED);
     await settle();
-    expect(log).toEqual(['show:ERR_CONNECTION_REFUSED']);
+    expect(log).toEqual([
+      'show:The workspace did not load (ERR_CONNECTION_REFUSED)',
+    ]);
   });
 
   it('does nothing once a shutdown has begun', async () => {

@@ -147,7 +147,11 @@ export function createRendererHealthWatch(
 
   return {
     loadFailed: details =>
-      void examine('load-failed', details, details.errorDescription),
+      void examine(
+        'load-failed',
+        details,
+        `The workspace did not load (${details.errorDescription || details.errorCode})`
+      ),
     loadStalled: details => void examine('load-stalled', details, ''),
     woke: () => void examine('wake', {}, ''),
     retry: () => void examine('retry', {}, ''),

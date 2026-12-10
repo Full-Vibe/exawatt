@@ -148,6 +148,36 @@ describe('createDeepLinkRouter', () => {
     expect(exchanged).toEqual(['early']);
   });
 
+  // BUG-365: with every window closed a link opened none, so a sign-in the
+  // operator finished in the browser waited for a window nobody was shown.
+  it('opens a window for a link that arrives when none is open, and delivers the link there', async () => {
+    const opened: string[] = [];
+    const world = router({
+      openWindow: () => {
+        opened.push('window');
+        world.state.window = fakeWindow('data:text/html,launch').window;
+      },
+    });
+
+    world.links.handle('exawatt://auth/callback?code=no-window');
+    world.links.handle('exawatt://auth/callback?link=linked');
+    // The second link found the window the first one opened.
+    expect(opened).toEqual(['window']);
+
+    world.state.window = null;
+    world.links.handle('exawatt://welcome');
+    expect(opened).toEqual(['window', 'window']);
+
+    const { window, sent } = fakeWindow(WORKSPACE);
+    world.state.window = window;
+    world.links.handle('exawatt://auth/callback?code=has-window');
+    world.links.handle('exawatt://welcome');
+    await settled();
+    expect(opened).toEqual(['window', 'window']);
+    expect(world.exchanged).toEqual(['has-window']);
+    expect(sent).toContainEqual(['auth:complete']);
+  });
+
   it('keeps a held link that still cannot land when the workspace loads, and delivers it later', async () => {
     const { links, state, exchanged, names } = router();
     state.window = fakeWindow().window;
@@ -158,7 +188,9 @@ describe('createDeepLinkRouter', () => {
     links.deliverPending(WORKSPACE);
     await settled();
     expect(exchanged).toEqual([]);
-    expect(names().filter(name => name === 'auth.callback.queued')).toHaveLength(2);
+    expect(
+      names().filter(name => name === 'auth.callback.queued')
+    ).toHaveLength(2);
 
     state.coordinatorReady = true;
     links.deliverPending(WORKSPACE);

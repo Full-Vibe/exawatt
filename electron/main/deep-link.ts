@@ -38,6 +38,11 @@ export interface DeepLinkDependencies {
   /** ENG-047 F2: `exawatt://welcome?w=<web id>`. Records at most one alias
    *  per installation; validates the id itself. */
   welcome?: (webId: string | null) => void;
+  /** Opens the main window when none is open (BUG-365). A link is the
+   *  operator asking for the app; with every window closed it used to open
+   *  nothing, and a sign-in link waited for a window nobody was shown. A
+   *  held link is delivered when that window's workspace loads. */
+  openWindow?: () => void;
   record: AuthDiagnosticRecorder;
   logError?: (message: string, detail: unknown) => void;
 }
@@ -82,6 +87,8 @@ export function createDeepLinkRouter(
       if (mainWindow && !mainWindow.isDestroyed()) {
         if (mainWindow.isMinimized()) mainWindow.restore();
         mainWindow.focus();
+      } else {
+        deps.openWindow?.();
       }
       return;
     }
@@ -116,6 +123,7 @@ export function createDeepLinkRouter(
           // Window not ready — queue for delivery after load
           pendingDeepLinkUrl = url;
           recordAuthDiagnostic('auth.callback.queued');
+          if (!mainWindow || mainWindow.isDestroyed()) deps.openWindow?.();
         }
       } else if (linkOutcome) {
         // An identity link that Supabase answered without a code — including
@@ -145,6 +153,7 @@ export function createDeepLinkRouter(
         } else {
           pendingDeepLinkUrl = url;
           recordAuthDiagnostic('auth.callback.queued');
+          if (!mainWindow || mainWindow.isDestroyed()) deps.openWindow?.();
         }
       } else {
         recordAuthDiagnostic('auth.callback.missing_code');
