@@ -9,6 +9,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   OPERATOR_STATS_LAUNCH_SYNC_DELAY_MS,
+  OPERATOR_STATS_SYNC_DEADLINE_MS,
   OPERATOR_STATS_SYNC_INTERVAL_MS,
   __resetOperatorStatsSyncForTests,
   readOperatorStatsSyncState,
@@ -23,6 +24,7 @@ import type {
   OperatorStatsPublicationPlan,
   OperatorStatsSyncEvent,
 } from '@exawatt/core';
+import { COMPATIBLE_SERVICE_DEADLINE_MS } from '@exawatt/core/distribution';
 import type {
   ExawattSettings,
   SettingsRead,
@@ -206,10 +208,19 @@ function installBridge(
 function installSupabase() {
   const client = {
     auth: {
-      getSession: vi.fn(async () => ({ data: { session: SESSION } })),
-      getUserIdentities: vi.fn(async () => ({
-        data: { identities: [GITHUB] },
-      })),
+      // supabase-js answers `{ data, error }` and does not throw.
+      getSession: vi.fn(
+        async (): Promise<{
+          data: { session: typeof SESSION | null };
+          error: { message: string; status?: number } | null;
+        }> => ({ data: { session: SESSION }, error: null })
+      ),
+      getUserIdentities: vi.fn(
+        async (): Promise<{
+          data: { identities: (typeof GITHUB)[] } | null;
+          error: { message: string; status?: number } | null;
+        }> => ({ data: { identities: [GITHUB] }, error: null })
+      ),
     },
   };
   supabaseClient.current = client;
@@ -227,6 +238,7 @@ afterEach(() => {
   supabaseClient.current = null;
   removeBridgeDouble();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 describe('runOperatorStatsSync', () => {
@@ -306,6 +318,160 @@ describe('runOperatorStatsSync', () => {
     expect(readOperatorStatsSyncState()).toMatchObject({
       lastOutcome: 'failed',
       lastFailure: 'rejected',
+    });
+  });
+
+  // BUG-356 (8.5): supabase-js reports an auth-service failure as
+  // `{ data, error }`. Read without `error`, it was "signed out" or "not
+  // linked", nothing was recorded, and the panel kept its old "Up to date".
+  it.each([
+    [
+      'session',
+      (client: ReturnType<typeof installSupabase>) =>
+        client.auth.getSession.mockResolvedValue({
+          data: { session: null },
+          error: { message: 'Failed to fetch' },
+        }),
+    ],
+    [
+      'identity',
+      (client: ReturnType<typeof installSupabase>) =>
+        client.auth.getUserIdentities.mockResolvedValue({
+          data: null,
+          error: { message: 'Service unavailable', status: 503 },
+        }),
+    ],
+  ] as const)(
+    'a failed %s lookup is a recorded failed sync, never signed out or unlinked',
+    async (_step, fail) => {
+      const { record, plan } = installBridge({ autoPublish: true });
+      fail(installSupabase());
+      const fetchSpy = vi.fn();
+      vi.stubGlobal('fetch', fetchSpy);
+
+      const result = await runOperatorStatsSync();
+
+      expect(result).toMatchObject({ outcome: 'failed', failure: 'account' });
+      expect(record).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ kind: 'failed', failure: 'account' })
+      );
+      expect(readOperatorStatsSyncState()).toMatchObject({
+        phase: 'idle',
+        lastOutcome: 'failed',
+        lastFailure: 'account',
+      });
+      expect(plan).not.toHaveBeenCalled();
+      expect(fetchSpy).not.toHaveBeenCalled();
+    }
+  );
+
+  it('a real signed-out answer is still signed out, with nothing recorded', async () => {
+    const { record } = installBridge({ autoPublish: true });
+    installSupabase().auth.getSession.mockResolvedValue({
+      data: { session: null },
+      error: null,
+    });
+
+    expect((await runOperatorStatsSync()).outcome).toBe('signed-out');
+    expect(record).not.toHaveBeenCalled();
+  });
+
+  // BUG-356 (8.4): one step that never answers used to hold "Syncing…" and
+  // the disabled Sync now button for the life of the window.
+  it('lets go of a sync whose step never answers, records where it stopped, and can sync again', async () => {
+    vi.useFakeTimers();
+    const { record, plan } = installBridge({ autoPublish: true });
+    installSupabase();
+    plan.mockImplementationOnce(() => new Promise(() => undefined));
+    const fetchSpy = vi.fn<typeof fetch>(async () =>
+      serviceResponse(PUBLISH_RESPONSE)
+    );
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const stuck = runOperatorStatsSync();
+    await vi.advanceTimersByTimeAsync(OPERATOR_STATS_SYNC_DEADLINE_MS - 1);
+    expect(readOperatorStatsSyncState().phase).toBe('syncing');
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(await stuck).toMatchObject({ outcome: 'failed', failure: 'timeout' });
+    expect(readOperatorStatsSyncState()).toMatchObject({
+      phase: 'idle',
+      lastOutcome: 'failed',
+      lastFailure: 'timeout',
+    });
+    expect(record).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        kind: 'failed',
+        failure: 'timeout',
+        detail: expect.stringContaining('plan'),
+      })
+    );
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    const next = runOperatorStatsSync();
+    expect(next).not.toBe(stuck);
+    expect((await next).outcome).toBe('synced');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('gives every hosted call of a sync the client deadline', async () => {
+    vi.useFakeTimers();
+    const { record } = installBridge({ autoPublish: true });
+    installSupabase();
+    // The publication is sent and no response ever comes.
+    vi.stubGlobal(
+      'fetch',
+      (_url: RequestInfo | URL, init?: RequestInit) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            'abort',
+            () => reject(init.signal?.reason),
+            { once: true }
+          );
+        })
+    );
+
+    const sync = runOperatorStatsSync();
+    await vi.advanceTimersByTimeAsync(COMPATIBLE_SERVICE_DEADLINE_MS);
+
+    expect(await sync).toMatchObject({ outcome: 'failed', failure: 'network' });
+    expect(record).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        kind: 'failed',
+        failure: 'network',
+        retryable: true,
+        detail: expect.stringContaining('timeout'),
+      })
+    );
+    expect(readOperatorStatsSyncState().phase).toBe('idle');
+  });
+
+  it('keeps a failure whose record could not be written until a later success', async () => {
+    const { record, emit, settings } = installBridge({ autoPublish: true });
+    installSupabase();
+    record.mockRejectedValueOnce(new Error('main is not answering'));
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new TypeError('Failed to fetch');
+      })
+    );
+
+    await runOperatorStatsSync();
+    // Any unrelated settings change arrives with the old successful sync and
+    // no failure on record.
+    emit({
+      ...(await settings.get()),
+      operatorProfile: {
+        autoPublish: true,
+        startedAt: '2026-08-10T00:00:00.000Z',
+        lastSyncedAt: '2026-08-11T00:00:00.000Z',
+      },
+    });
+
+    expect(readOperatorStatsSyncState()).toMatchObject({
+      lastOutcome: 'failed',
+      lastFailure: 'network',
     });
   });
 

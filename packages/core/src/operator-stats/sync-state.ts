@@ -1,3 +1,4 @@
+import { COMPATIBLE_SERVICE_PROBLEM_DETAIL_MAX } from '../distribution/service-protocol';
 import { isCalendarDate } from './calendar';
 import type { OperatorStatsCoverage } from './types';
 
@@ -13,6 +14,11 @@ const OPERATOR_STATS_SYNC_FAILURES = [
   'local-state',
   /** The planner produced something the contract refuses: a defect, loud. */
   'local-contract',
+  /** The account service did not say who is signed in or what is linked. A
+   *  failed lookup is a failed sync, never "signed out" or "not linked". */
+  'account',
+  /** The sync did not finish inside its own deadline. */
+  'timeout',
   'network',
   'unauthorized',
   'identity',
@@ -59,6 +65,15 @@ export type OperatorStatsSyncEvent =
        *  never stored in settings and never rendered. */
       detail: string | null;
     } & OperatorStatsSyncFailureRecord);
+
+/**
+ * The longest `detail` a sync record carries. It is the service codec's own
+ * bound, so the longest detail a conforming service can send is recordable,
+ * and the recorder clips to it instead of refusing: a refused record is a
+ * failure nobody hears about (BUG-356).
+ */
+export const OPERATOR_STATS_SYNC_DETAIL_MAX =
+  COMPATIBLE_SERVICE_PROBLEM_DETAIL_MAX;
 
 const CODE = /^[a-z0-9_]{1,64}$/;
 
@@ -137,7 +152,7 @@ export function parseOperatorStatsSyncEvent(
           Number(status) >= 100 &&
           Number(status) <= 599)
       ) ||
-      !(detail === null || (typeof detail === 'string' && detail.length <= 300))
+      !(detail === null || typeof detail === 'string')
     ) {
       return null;
     }
@@ -145,7 +160,10 @@ export function parseOperatorStatsSyncEvent(
       kind: 'failed',
       ...record,
       status: status as number | null,
-      detail: detail as string | null,
+      detail:
+        detail === null
+          ? null
+          : detail.slice(0, OPERATOR_STATS_SYNC_DETAIL_MAX),
     };
   }
   return null;

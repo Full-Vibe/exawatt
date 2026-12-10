@@ -811,6 +811,54 @@ describe('honest sync status while publishing is on', () => {
     expect(document.querySelector('time')).not.toBeNull();
   });
 
+  // BUG-356 (8.5): the line was derived from `lastSyncedAt` alone, so a sync
+  // that published nothing still read "Up to date" above an old profile.
+  it.each(['signed-out', 'unlinked'] as const)(
+    'does not call the profile up to date after a sync that ended %s',
+    async outcome => {
+      electronPanel({ autoPublish: true, published: true });
+
+      await mount();
+      act(() =>
+        syncStore.set({
+          phase: 'idle',
+          lastOutcome: outcome,
+          lastSyncedAt: Date.now() - 3 * 24 * 3_600_000,
+        })
+      );
+
+      expect(document.querySelector('[data-sync-state="synced"]')).toBeNull();
+      expect(
+        document.querySelector(`[data-sync-state="${outcome}"]`)
+      ).not.toBeNull();
+      // The profile's age is shown whenever it is not current.
+      expect(document.querySelector('time')).not.toBeNull();
+    }
+  );
+
+  it.each(['account', 'timeout'] as const)(
+    'shows a failed %s sync as failed and still retrying, with the profile age',
+    async failure => {
+      electronPanel({ autoPublish: true, published: true });
+
+      await mount();
+      act(() =>
+        syncStore.set({
+          phase: 'idle',
+          lastOutcome: 'failed',
+          lastFailure: failure,
+          lastSyncedAt: Date.now() - 2 * 3_600_000,
+        })
+      );
+
+      expect(
+        document.querySelector('[data-sync-state="failed"]')
+      ).not.toBeNull();
+      expect(document.querySelector('time')).not.toBeNull();
+      expect(screen.getByRole('button', { name: 'Sync now' })).toBeEnabled();
+    }
+  );
+
   it('lets impatience trigger the same coalesced sync', async () => {
     electronPanel({ autoPublish: true, published: true });
 

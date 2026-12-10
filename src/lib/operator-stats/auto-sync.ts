@@ -26,6 +26,12 @@
  * when it is off. A paused, signed-out, or unlinked state performs no hosted
  * call and therefore never emits `hosted_call_failed`; only a genuine
  * attempt-and-fail does (service `operator_stats`).
+ *
+ * Two more rules, from BUG-356. A sync always ends: every hosted call has
+ * the client deadline, and the executor has its own, so "Syncing…" cannot
+ * outlive a step that never answers. And signed-out and unlinked are things
+ * the account service SAID: a lookup that failed is a failed sync with a
+ * recorded reason, never one of those two.
  */
 
 import { settingsOrThrow } from '@/lib/settings/settings-read';
@@ -39,11 +45,14 @@ import type {
   OperatorStatsSyncFailure,
   OperatorStatsSyncFailureRecord,
 } from '@exawatt/core';
-import { isTerminalSyncFailure } from '@exawatt/core';
 import {
+  isTerminalSyncFailure,
+  OPERATOR_STATS_SYNC_DETAIL_MAX,
+} from '@exawatt/core';
+import {
+  classifyCompatibleServiceFailure,
   getOperatorStatsProfile,
   isCompatibleServiceProblemError,
-  isCompatibleServiceProtocolError,
   publishOperatorStats,
 } from '@exawatt/core/distribution';
 import {
@@ -61,6 +70,13 @@ export type { OperatorStatsSyncFailure } from '@exawatt/core';
 /** Well past startup so a sync never competes with launch work. */
 export const OPERATOR_STATS_LAUNCH_SYNC_DELAY_MS = 2 * 60_000;
 export const OPERATOR_STATS_SYNC_INTERVAL_MS = 6 * 60 * 60_000;
+/**
+ * How long one sync may run before the executor lets go of it. A backlog is
+ * many publications, each with its own 30 s call deadline, so this is long;
+ * a sync cut off here loses nothing, because every publication that arrived
+ * already moved the cursor and the next sync resumes from it.
+ */
+export const OPERATOR_STATS_SYNC_DEADLINE_MS = 5 * 60_000;
 
 export type OperatorStatsSyncOutcome =
   /** The switch is off or absent. Nothing was read and nothing left. */
@@ -107,12 +123,44 @@ export interface OperatorStatsPlanRequest {
   cursor: OperatorStatsPublicationCursor | null;
 }
 
+/**
+ * What the account service said. `absent` is an answer (nobody is signed in,
+ * no GitHub identity is linked); `failed` is the lack of one, and the two
+ * can never be the same value: a failed lookup used to read as signed out or
+ * unlinked, and the panel went on saying "Up to date" (BUG-356).
+ */
+export type AccountLookup<T> =
+  | { status: 'found'; value: T }
+  | { status: 'absent' }
+  | { status: 'failed'; httpStatus: number | null; detail: string | null };
+
+/** The step a sync is on, so one that never ends says where it stopped. */
+export type OperatorStatsSyncStep =
+  | 'preference'
+  | 'session'
+  | 'identity'
+  | 'publication-state'
+  | 'hosted-profile'
+  | 'plan'
+  | 'publish'
+  | 'record';
+
+/** One run as its executor sees it: `signal` aborts when the executor has
+ *  let go, after which the run sends and records nothing more. */
+export interface OperatorStatsSyncRun {
+  signal: AbortSignal;
+  at(step: OperatorStatsSyncStep): void;
+}
+
 export interface OperatorStatsSyncDeps {
   isAutoPublishEnabled: () => Promise<boolean>;
-  getSession: () => Promise<Session | null>;
-  getGithubIdentity: () => Promise<UserIdentity | null>;
+  getSession: () => Promise<AccountLookup<Session>>;
+  getGithubIdentity: () => Promise<AccountLookup<UserIdentity>>;
   getPublicationState: () => Promise<OperatorProfilePublicationState>;
-  getHostedProfileState: (accessToken: string) => Promise<{
+  getHostedProfileState: (
+    accessToken: string,
+    signal?: AbortSignal
+  ) => Promise<{
     ok: boolean;
     status: number;
     profile: HostedOperatorProfileState | null;
@@ -125,7 +173,8 @@ export interface OperatorStatsSyncDeps {
   ) => Promise<OperatorStatsPublicationPlan>;
   post: (
     body: string,
-    accessToken: string
+    accessToken: string,
+    signal?: AbortSignal
   ) => Promise<{ ok: boolean; status: number }>;
   /** Folds one step into the durable record (and main's diagnostics log). */
   recordSync: (event: OperatorStatsSyncEvent) => Promise<void>;
@@ -189,29 +238,47 @@ function syncFailureForStatus(
  *  itself are final; a 404, 408, 425 or 429 from an edge or a deploy is not. */
 const FINAL_BARE_STATUSES = new Set([400, 413, 415, 422]);
 
-/** Classifies a hosted call that threw, and counts it (decision `0034`). */
+/**
+ * Classifies a hosted call that threw, through the one classification every
+ * hosted caller shares, and counts it (decision `0034`). A deadline and a
+ * dropped connection are counted apart; both are `network` to the status
+ * line, which only needs to know that trying again can work, and the detail
+ * says which one it was and at what stage.
+ */
 function hostedFailure(
   cause: unknown,
   deps: OperatorStatsSyncDeps
 ): SyncFailure {
-  if (isCompatibleServiceProblemError(cause)) {
-    deps.captureFailure(hostedFailureForStatus(cause.status), cause.status);
+  const call = classifyCompatibleServiceFailure(cause);
+  if (call.class === 'problem' && call.status !== null) {
+    deps.captureFailure(hostedFailureForStatus(call.status), call.status);
     return {
-      failure: syncFailureForStatus(cause.status, cause.retryable),
-      retryable: cause.retryable,
-      status: cause.status,
-      code: cause.code,
-      detail: cause.problem.detail ?? null,
+      failure: syncFailureForStatus(call.status, call.retryable),
+      retryable: call.retryable,
+      status: call.status,
+      code: call.code,
+      detail: isCompatibleServiceProblemError(cause)
+        ? (cause.problem.detail ?? null)
+        : null,
     };
   }
-  const protocolFailure = isCompatibleServiceProtocolError(cause);
-  deps.captureFailure(protocolFailure ? 'invalid_response' : 'network', null);
+  const timedOut =
+    call.class === 'timeout' ||
+    (call.class === 'response-lost' && call.reason !== 'transport');
+  deps.captureFailure(
+    call.class === 'protocol'
+      ? 'invalid_response'
+      : timedOut
+        ? 'timeout'
+        : 'network',
+    null
+  );
   return {
-    failure: protocolFailure ? 'service' : 'network',
-    retryable: !protocolFailure,
-    status: null,
+    failure: call.class === 'protocol' ? 'service' : 'network',
+    retryable: call.retryable,
+    status: call.status,
     code: null,
-    detail: null,
+    detail: detailOf(cause),
   };
 }
 
@@ -231,7 +298,40 @@ function statusFailure(status: number, deps: OperatorStatsSyncDeps) {
 }
 
 function detailOf(cause: unknown): string | null {
-  return cause instanceof Error ? cause.message.slice(0, 300) : null;
+  return cause instanceof Error
+    ? cause.message.slice(0, OPERATOR_STATS_SYNC_DETAIL_MAX)
+    : null;
+}
+
+/** A lookup the account service did not answer. A session it rejected has
+ *  its own remedy; anything else is the service, and is tried again. */
+function accountFailure(
+  lookup: { httpStatus: number | null; detail: string | null },
+  step: 'session' | 'identity'
+): SyncFailure {
+  const rejected = lookup.httpStatus === 401 || lookup.httpStatus === 403;
+  return {
+    failure: rejected ? 'unauthorized' : 'account',
+    retryable: !rejected,
+    status: lookup.httpStatus,
+    code: null,
+    detail: `${step} lookup failed${lookup.detail ? `: ${lookup.detail}` : ''}`.slice(
+      0,
+      OPERATOR_STATS_SYNC_DETAIL_MAX
+    ),
+  };
+}
+
+/** Runs a lookup so that one which throws is the same outcome as one which
+ *  reports its failure: `failed`, never `absent`. */
+async function lookedUp<T>(
+  read: () => Promise<AccountLookup<T>>
+): Promise<AccountLookup<T>> {
+  try {
+    return await read();
+  } catch (cause) {
+    return { status: 'failed', httpStatus: null, detail: detailOf(cause) };
+  }
 }
 
 /**
@@ -246,31 +346,55 @@ function detailOf(cause: unknown): string | null {
  * profile that stops updating says why.
  */
 export async function performOperatorStatsSync(
-  deps: OperatorStatsSyncDeps
+  deps: OperatorStatsSyncDeps,
+  run?: OperatorStatsSyncRun
 ): Promise<OperatorStatsSyncResult> {
-  if (!(await deps.isAutoPublishEnabled())) {
-    return { outcome: 'paused', snapshot: null, failure: null };
-  }
-  const session = await deps.getSession();
-  if (!session) return { outcome: 'signed-out', snapshot: null, failure: null };
-  const github = await deps.getGithubIdentity();
-  if (!github) return { outcome: 'unlinked', snapshot: null, failure: null };
-
+  // Once the executor has let go of this run, it has already reported the
+  // outcome. Whatever the run learns afterwards is neither sent nor recorded.
+  const abandoned = () => run?.signal.aborted === true;
   const failed = async (
     failure: SyncFailure
   ): Promise<OperatorStatsSyncResult> => {
-    try {
-      await deps.recordSync({
-        kind: 'failed',
-        at: new Date(deps.now()).toISOString(),
-        ...failure,
-      });
-    } catch {
-      // The record is the status line's memory, not the sync's outcome.
+    if (!abandoned()) {
+      run?.at('record');
+      try {
+        await deps.recordSync({
+          kind: 'failed',
+          at: new Date(deps.now()).toISOString(),
+          ...failure,
+        });
+      } catch {
+        // The record is the status line's memory, not the sync's outcome.
+        // Main writes its own line for a record it cannot read.
+      }
     }
     return { outcome: 'failed', snapshot: null, failure: failure.failure };
   };
 
+  run?.at('preference');
+  if (!(await deps.isAutoPublishEnabled())) {
+    return { outcome: 'paused', snapshot: null, failure: null };
+  }
+  run?.at('session');
+  const sessionLookup = await lookedUp(deps.getSession);
+  if (sessionLookup.status === 'absent') {
+    return { outcome: 'signed-out', snapshot: null, failure: null };
+  }
+  if (sessionLookup.status === 'failed') {
+    return failed(accountFailure(sessionLookup, 'session'));
+  }
+  const session = sessionLookup.value;
+  run?.at('identity');
+  const githubLookup = await lookedUp(deps.getGithubIdentity);
+  if (githubLookup.status === 'absent') {
+    return { outcome: 'unlinked', snapshot: null, failure: null };
+  }
+  if (githubLookup.status === 'failed') {
+    return failed(accountFailure(githubLookup, 'identity'));
+  }
+  const github = githubLookup.value;
+
+  run?.at('publication-state');
   let publication: OperatorProfilePublicationState;
   try {
     publication = await deps.getPublicationState();
@@ -289,8 +413,12 @@ export async function performOperatorStatsSync(
     let hosted: Awaited<
       ReturnType<OperatorStatsSyncDeps['getHostedProfileState']>
     >;
+    run?.at('hosted-profile');
     try {
-      hosted = await deps.getHostedProfileState(session.access_token);
+      hosted = await deps.getHostedProfileState(
+        session.access_token,
+        run?.signal
+      );
     } catch (cause) {
       return failed(hostedFailure(cause, deps));
     }
@@ -328,6 +456,7 @@ export async function performOperatorStatsSync(
         }
       : null;
   let plan: OperatorStatsPublicationPlan;
+  run?.at('plan');
   try {
     plan = await deps.plan({ since, timezone: deps.timezone(), cursor });
   } catch (cause) {
@@ -351,15 +480,24 @@ export async function performOperatorStatsSync(
     if (!(await deps.isAutoPublishEnabled())) {
       return { outcome: 'paused', snapshot: null, failure: null };
     }
+    if (abandoned()) {
+      return { outcome: 'failed', snapshot: null, failure: 'timeout' };
+    }
+    run?.at('publish');
     try {
       const response = await deps.post(
         buildPublishBody(next, github),
-        session.access_token
+        session.access_token,
+        run?.signal
       );
       if (!response.ok) return failed(statusFailure(response.status, deps));
     } catch (cause) {
+      if (abandoned()) {
+        return { outcome: 'failed', snapshot: null, failure: 'timeout' };
+      }
       return failed(hostedFailure(cause, deps));
     }
+    run?.at('record');
     try {
       await deps.recordSync({
         kind: 'published',
@@ -404,6 +542,14 @@ let state: OperatorStatsSyncState = {
 
 const listeners = new Set<() => void>();
 
+/**
+ * When the failure the state shows happened. Only a success recorded after
+ * it may clear it: a failure whose own record could not be written has no
+ * durable trace, and any unrelated settings change used to read that absence
+ * as "a later success cleared it" and put "Up to date" back (BUG-356).
+ */
+let failedAt: number | null = null;
+
 function setState(patch: Partial<OperatorStatsSyncState>): void {
   state = { ...state, ...patch };
   for (const listener of listeners) listener();
@@ -429,6 +575,8 @@ export function hydrateOperatorStatsSyncState(
   const patch: Partial<OperatorStatsSyncState> = {};
   if (lastSyncedAt !== state.lastSyncedAt) patch.lastSyncedAt = lastSyncedAt;
   if (publication?.lastFailure) {
+    const at = Date.parse(publication.lastFailure.at);
+    if (Number.isFinite(at)) failedAt = Math.max(failedAt ?? 0, at);
     if (
       state.lastOutcome !== 'failed' ||
       state.lastFailure !== publication.lastFailure.failure
@@ -436,10 +584,16 @@ export function hydrateOperatorStatsSyncState(
       patch.lastOutcome = 'failed';
       patch.lastFailure = publication.lastFailure.failure;
     }
-  } else if (state.lastOutcome === 'failed' && Number.isFinite(parsed)) {
-    // A later success anywhere cleared the durable failure.
+  } else if (
+    state.lastOutcome === 'failed' &&
+    Number.isFinite(parsed) &&
+    failedAt !== null &&
+    parsed >= failedAt
+  ) {
+    // A success recorded after the failure cleared it.
     patch.lastOutcome = 'synced';
     patch.lastFailure = null;
+    failedAt = null;
   }
   if (Object.keys(patch).length > 0) setState(patch);
 }
@@ -479,16 +633,33 @@ function defaultDeps(): OperatorStatsSyncDeps | null {
       }
     },
     getSession: async () => {
-      if (!supabase) return null;
-      const { data } = await supabase.auth.getSession();
-      return data.session;
+      if (!supabase) return { status: 'absent' };
+      const { data, error } = await supabase.auth.getSession();
+      if (error) {
+        return {
+          status: 'failed',
+          httpStatus: error.status ?? null,
+          detail: error.message,
+        };
+      }
+      return data.session
+        ? { status: 'found', value: data.session }
+        : { status: 'absent' };
     },
     getGithubIdentity: async () => {
-      if (!supabase) return null;
+      if (!supabase) return { status: 'absent' };
       // Server truth, not the session's snapshot — a stale snapshot is what
       // made a completed link look unfinished (see publish-panel.tsx).
-      const { data } = await supabase.auth.getUserIdentities();
-      return findGithub(data?.identities);
+      const { data, error } = await supabase.auth.getUserIdentities();
+      if (error || !data) {
+        return {
+          status: 'failed',
+          httpStatus: error?.status ?? null,
+          detail: error?.message ?? null,
+        };
+      }
+      const github = findGithub(data.identities);
+      return github ? { status: 'found', value: github } : { status: 'absent' };
     },
     getPublicationState: async () => {
       if (!settingsBridge) return {};
@@ -496,8 +667,10 @@ function defaultDeps(): OperatorStatsSyncDeps | null {
       const settings = settingsOrThrow(await settingsBridge.get());
       return settings.operatorProfile ?? {};
     },
-    getHostedProfileState: async accessToken => {
-      const body = await getOperatorStatsProfile(endpoint, accessToken);
+    getHostedProfileState: async (accessToken, signal) => {
+      const body = await getOperatorStatsProfile(endpoint, accessToken, {
+        signal,
+      });
       return {
         ok: true,
         status: 200,
@@ -513,11 +686,12 @@ function defaultDeps(): OperatorStatsSyncDeps | null {
       hydrateOperatorStatsSyncState(settings.operatorProfile);
     },
     plan: request => localApi.plan(request),
-    post: async (body, accessToken) => {
+    post: async (body, accessToken, signal) => {
       await publishOperatorStats(
         endpoint,
         accessToken,
-        JSON.parse(body) as OperatorStatsPublishPayload
+        JSON.parse(body) as OperatorStatsPublishPayload,
+        { signal }
       );
       return { ok: true, status: 200 };
     },
@@ -563,15 +737,62 @@ export function runOperatorStatsSync(): Promise<OperatorStatsSyncResult> {
     });
   }
   setState({ phase: 'syncing' });
-  inFlight = performOperatorStatsSync(deps)
-    .catch(
-      (): OperatorStatsSyncResult => ({
-        outcome: 'failed',
-        snapshot: null,
-        failure: 'service',
-      })
-    )
+  // The executor's own bound: whatever a step waits on (the settings bridge,
+  // the account service, the local scan), `inFlight` clears, the panel stops
+  // saying "Syncing…" and Sync now works again (BUG-356). The run it lets go
+  // of is aborted, so it sends and records nothing afterwards.
+  const abandon = new AbortController();
+  let step: OperatorStatsSyncStep = 'preference';
+  let timer: number | undefined;
+  const deadline = new Promise<OperatorStatsSyncResult>(resolve => {
+    timer = window.setTimeout(() => {
+      abandon.abort(
+        new DOMException('The sync deadline passed.', 'TimeoutError')
+      );
+      void deps
+        .recordSync({
+          kind: 'failed',
+          at: new Date(deps.now()).toISOString(),
+          failure: 'timeout',
+          retryable: true,
+          status: null,
+          code: null,
+          detail: `No answer from the ${step} step within ${OPERATOR_STATS_SYNC_DEADLINE_MS} ms`,
+        })
+        .catch(() => undefined);
+      resolve({ outcome: 'failed', snapshot: null, failure: 'timeout' });
+    }, OPERATOR_STATS_SYNC_DEADLINE_MS);
+  });
+  inFlight = Promise.race([
+    performOperatorStatsSync(deps, {
+      signal: abandon.signal,
+      at: next => {
+        step = next;
+      },
+    }).catch((cause: unknown): OperatorStatsSyncResult => {
+      // Nothing in a sync is meant to throw past its own handling, so this
+      // is a defect; it still leaves its line.
+      void deps
+        .recordSync({
+          kind: 'failed',
+          at: new Date(deps.now()).toISOString(),
+          failure: 'service',
+          retryable: true,
+          status: null,
+          code: null,
+          detail: `The ${step} step threw${
+            cause instanceof Error ? `: ${cause.message}` : ''
+          }`.slice(0, OPERATOR_STATS_SYNC_DETAIL_MAX),
+        })
+        .catch(() => undefined);
+      return { outcome: 'failed', snapshot: null, failure: 'service' };
+    }),
+    deadline,
+  ])
     .then(result => {
+      window.clearTimeout(timer);
+      if (result.outcome === 'failed') failedAt = deps.now();
+      else if (result.outcome === 'synced') failedAt = null;
       setState({
         phase: 'idle',
         lastOutcome: result.outcome,
@@ -644,6 +865,7 @@ export function startOperatorStatsAutoSync(
 /** Test seam: forget status and coalescing between suites. */
 export function __resetOperatorStatsSyncForTests(): void {
   inFlight = null;
+  failedAt = null;
   state = {
     phase: 'idle',
     lastOutcome: null,

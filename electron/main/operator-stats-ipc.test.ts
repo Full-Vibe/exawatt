@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
-import { localLogAssurance, type ConsumptionSample } from '@exawatt/core';
+import {
+  localLogAssurance,
+  OPERATOR_STATS_SYNC_DETAIL_MAX,
+  type ConsumptionSample,
+} from '@exawatt/core';
+import { COMPATIBLE_SERVICE_PROBLEM_DETAIL_MAX } from '@exawatt/core/distribution';
 import {
   planLocalOperatorStats,
   recordOperatorStatsSyncEvent,
@@ -137,13 +142,54 @@ describe('Operator stats sync record', () => {
     expect(persist).toHaveBeenCalledTimes(1);
   });
 
-  it('refuses a malformed event from the renderer', () => {
+  it('refuses a malformed event from the renderer, and says it did', () => {
+    const record = vi.fn();
+    const persist = vi.fn(() => ({}));
     expect(() =>
       recordOperatorStatsSyncEvent(
         { kind: 'published', at: 'yesterday', coverage: null },
-        vi.fn(),
-        vi.fn(() => ({}))
+        record,
+        persist
       )
     ).toThrow(/Invalid operator stats sync event/);
+    expect(persist).not.toHaveBeenCalled();
+    expect(record).toHaveBeenCalledWith('operator-stats.record-invalid', {
+      fields: ['kind', 'at', 'coverage'],
+    });
+  });
+
+  // BUG-356 (8.6): the service codec allows a longer detail than this
+  // recorder used to accept, so those failures were never recorded at all.
+  it('records a failure whose detail is as long as the service may send, clipped to the shared bound', () => {
+    const record = vi.fn();
+    const persist = vi.fn(() => ({}));
+    const failure = {
+      kind: 'failed' as const,
+      at: '2026-09-24T01:00:00.000Z',
+      failure: 'rejected' as const,
+      retryable: false,
+      status: 400,
+      code: 'invalid_request',
+    };
+
+    recordOperatorStatsSyncEvent(
+      { ...failure, detail: 'd'.repeat(COMPATIBLE_SERVICE_PROBLEM_DETAIL_MAX) },
+      record,
+      persist
+    );
+    recordOperatorStatsSyncEvent(
+      { ...failure, detail: 'd'.repeat(OPERATOR_STATS_SYNC_DETAIL_MAX * 4) },
+      record,
+      persist
+    );
+
+    expect(OPERATOR_STATS_SYNC_DETAIL_MAX).toBe(
+      COMPATIBLE_SERVICE_PROBLEM_DETAIL_MAX
+    );
+    expect(persist).toHaveBeenCalledTimes(2);
+    for (const [event, fields] of record.mock.calls) {
+      expect(event).toBe('operator-stats.sync-failed');
+      expect(fields.detail).toBe('d'.repeat(OPERATOR_STATS_SYNC_DETAIL_MAX));
+    }
   });
 });

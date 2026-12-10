@@ -28,7 +28,10 @@ import {
   type OperatorStatsPublicationPlan,
   type OperatorStatsSyncEvent,
 } from '@exawatt/core';
-import { CompatibleServiceProblemError } from '@exawatt/core/distribution';
+import {
+  CompatibleServiceProblemError,
+  CompatibleServiceUnansweredError,
+} from '@exawatt/core/distribution';
 import {
   __resetOperatorStatsSyncForTests,
   performOperatorStatsSync,
@@ -108,8 +111,8 @@ function buildDeps(overrides: Partial<OperatorStatsSyncDeps> = {}) {
   const captureSpy = vi.fn<OperatorStatsSyncDeps['captureFailure']>();
   const deps: OperatorStatsSyncDeps = {
     isAutoPublishEnabled: async () => true,
-    getSession: async () => SESSION,
-    getGithubIdentity: async () => GITHUB,
+    getSession: async () => ({ status: 'found', value: SESSION }),
+    getGithubIdentity: async () => ({ status: 'found', value: GITHUB }),
     getPublicationState: async () => publicationState,
     getHostedProfileState: async () => ({
       ok: true,
@@ -195,7 +198,7 @@ describe('performOperatorStatsSync gates', () => {
   });
 
   it('waits for sign-in without attempting or counting anything', async () => {
-    const deps = buildDeps({ getSession: async () => null });
+    const deps = buildDeps({ getSession: async () => ({ status: 'absent' }) });
 
     const result = await performOperatorStatsSync(deps);
 
@@ -207,7 +210,9 @@ describe('performOperatorStatsSync gates', () => {
   });
 
   it('waits for a GitHub link without attempting or counting anything', async () => {
-    const deps = buildDeps({ getGithubIdentity: async () => null });
+    const deps = buildDeps({
+      getGithubIdentity: async () => ({ status: 'absent' }),
+    });
 
     const result = await performOperatorStatsSync(deps);
 
@@ -357,7 +362,124 @@ describe('performOperatorStatsSync sync', () => {
   });
 });
 
+// BUG-356 (8.5): signed out and unlinked are answers. A lookup the account
+// service did not answer used to be read as one of them, so nothing was
+// recorded and the panel went on saying the profile was up to date.
+describe('performOperatorStatsSync account lookups', () => {
+  it.each([
+    [
+      'session',
+      {
+        getSession: async () => ({
+          status: 'failed' as const,
+          httpStatus: null,
+          detail: 'Failed to fetch',
+        }),
+      },
+    ],
+    [
+      'identity',
+      {
+        getGithubIdentity: async () => ({
+          status: 'failed' as const,
+          httpStatus: 503,
+          detail: 'upstream unavailable',
+        }),
+      },
+    ],
+    [
+      'session',
+      {
+        getSession: async () => {
+          throw new Error('lock not acquired');
+        },
+      },
+    ],
+  ] as const)(
+    'a failed %s lookup is a failed, recorded sync that will be tried again',
+    async (step, overrides) => {
+      const deps = buildDeps(overrides);
+
+      const result = await performOperatorStatsSync(deps);
+
+      expect(result).toMatchObject({ outcome: 'failed', failure: 'account' });
+      expect(deps.events).toHaveLength(1);
+      expect(deps.events[0]).toMatchObject({
+        kind: 'failed',
+        failure: 'account',
+        retryable: true,
+      });
+      expect(
+        deps.events[0].kind === 'failed' && deps.events[0].detail
+      ).toContain(step);
+      expect(deps.planSpy).not.toHaveBeenCalled();
+      expect(deps.postSpy).not.toHaveBeenCalled();
+    }
+  );
+
+  it('a session the account service rejected asks for sign-in, not a retry', async () => {
+    const deps = buildDeps({
+      getGithubIdentity: async () => ({
+        status: 'failed',
+        httpStatus: 401,
+        detail: 'invalid JWT',
+      }),
+    });
+
+    const result = await performOperatorStatsSync(deps);
+
+    expect(result).toMatchObject({ outcome: 'failed', failure: 'unauthorized' });
+    expect(deps.events[0]).toMatchObject({
+      failure: 'unauthorized',
+      retryable: false,
+      status: 401,
+    });
+  });
+});
+
 describe('performOperatorStatsSync failures', () => {
+  it('counts a deadline apart from a dropped connection, and records the stage', async () => {
+    const deps = buildDeps({
+      post: async () => {
+        throw new CompatibleServiceUnansweredError('timeout', 'reading', 200);
+      },
+    });
+
+    const result = await performOperatorStatsSync(deps);
+
+    expect(result).toMatchObject({ outcome: 'failed', failure: 'network' });
+    expect(deps.captureSpy).toHaveBeenCalledExactlyOnceWith('timeout', null);
+    expect(deps.events[0]).toMatchObject({
+      kind: 'failed',
+      failure: 'network',
+      retryable: true,
+      status: 200,
+    });
+    expect(
+      deps.events[0].kind === 'failed' && deps.events[0].detail
+    ).toContain('reading');
+  });
+
+  it('a run its executor let go of sends and records nothing more', async () => {
+    const abandon = new AbortController();
+    const deps = buildDeps({
+      plan: async () => {
+        // The executor's deadline passes while the local plan is running.
+        abandon.abort();
+        return planOf(publication('2026-08-04', '2026-08-10'));
+      },
+    });
+
+    const result = await performOperatorStatsSync(deps, {
+      signal: abandon.signal,
+      at: () => undefined,
+    });
+
+    expect(result.outcome).toBe('failed');
+    expect(deps.postSpy).not.toHaveBeenCalled();
+    expect(deps.events).toEqual([]);
+  });
+
   it('counts an HTTP refusal as operator_stats with the canonical class', async () => {
     const deps = buildDeps({ post: async () => ({ ok: false, status: 401 }) });
 

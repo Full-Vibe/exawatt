@@ -77,12 +77,20 @@ const SYNC_FAILURE_COPY: Record<OperatorStatsSyncFailure, string> = {
   'local-state':
     'Publishing state could not be saved. Restart Exawatt to retry.',
   'local-contract': 'Publishing stopped. The last sync was declined.',
-  network: 'Offline. Sync will retry automatically.',
+  account: 'Couldn’t check your account. Sync will retry automatically.',
+  timeout: 'The last sync didn’t finish. Sync will retry automatically.',
+  network: 'Couldn’t reach the publishing service. Sync will retry automatically.',
   unauthorized: 'Sign in again to resume publishing.',
   identity: 'Relink GitHub to resume publishing.',
   rejected: 'Publishing stopped. The last sync was declined.',
   service: 'Publishing service unavailable. Sync will retry automatically.',
 };
+
+/** A sync that could not start, in the words of what unblocks it. */
+const WAITING_COPY = {
+  'signed-out': SYNC_FAILURE_COPY.unauthorized,
+  unlinked: 'Link GitHub to resume publishing.',
+} as const;
 
 const UPDATE_PHASES = new Set(['available', 'downloading', 'downloaded']);
 
@@ -534,6 +542,13 @@ export function PublishPanel() {
 
   const syncing = sync.phase === 'syncing';
   const failing = sync.lastOutcome === 'failed';
+  // The line states the last outcome. A sync that stopped because nobody was
+  // signed in, or no GitHub identity was linked, published nothing, so an
+  // older `lastSyncedAt` is not "Up to date" (BUG-356).
+  const waitingOn =
+    sync.lastOutcome === 'signed-out' || sync.lastOutcome === 'unlinked'
+      ? sync.lastOutcome
+      : null;
   const stopped = failing && isTerminalSyncFailure(sync.lastFailure);
   const remedyUpdate = stopped && newerVersion !== null;
   const statusLine = !autoPublish
@@ -548,9 +563,11 @@ export function PublishPanel() {
           ? sync.lastFailure
             ? SYNC_FAILURE_COPY[sync.lastFailure]
             : 'Sync failed. Sync will retry automatically.'
-          : sync.lastSyncedAt
-            ? `Up to date · synced ${formatSyncedAt(sync.lastSyncedAt)}`
-            : 'Publishing on. First sync runs shortly.';
+          : waitingOn
+            ? WAITING_COPY[waitingOn]
+            : sync.lastSyncedAt
+              ? `Up to date · synced ${formatSyncedAt(sync.lastSyncedAt)}`
+              : 'Publishing on. First sync runs shortly.';
   const syncState = !autoPublish
     ? 'paused'
     : syncing
@@ -559,13 +576,15 @@ export function PublishPanel() {
         ? 'stopped'
         : failing
           ? 'failed'
-          : sync.lastSyncedAt
-            ? 'synced'
-            : 'waiting';
+          : waitingOn
+            ? waitingOn
+            : sync.lastSyncedAt
+              ? 'synced'
+              : 'waiting';
   // Whenever the public profile is not current, say how old it is: the age
   // is the one number that tells an owner whether the board still shows him.
   const staleSince =
-    published && sync.lastSyncedAt && (failing || !autoPublish)
+    published && sync.lastSyncedAt && (failing || waitingOn || !autoPublish)
       ? sync.lastSyncedAt
       : null;
 

@@ -145,7 +145,17 @@ export function recordOperatorStatsSyncEvent(
   persist: typeof recordOperatorStatsSync = recordOperatorStatsSync
 ) {
   const event = parseOperatorStatsSyncEvent(raw);
-  if (!event) throw new Error('Invalid operator stats sync event');
+  if (!event) {
+    // A step main cannot read is still a step that happened: say so here,
+    // because the renderer's sync does not wait on this record's answer.
+    record('operator-stats.record-invalid', {
+      fields:
+        raw && typeof raw === 'object' && !Array.isArray(raw)
+          ? Object.keys(raw).slice(0, 32)
+          : typeof raw,
+    });
+    throw new Error('Invalid operator stats sync event');
+  }
   if (event.kind === 'failed') {
     record('operator-stats.sync-failed', {
       failure: event.failure,
