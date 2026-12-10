@@ -402,7 +402,8 @@ export class BusDispatcher {
         this.unhold(message.recipient.target.ptyId, message);
         this.release(message.recipient.target.ptyId);
       }
-      await Promise.all(handed);
+      // The refusal does not wait for each recipient's line to reach this
+      // message: there is nothing in it to hand over.
       this.deps.record('bus.ledger-write-failed', {
         write: 'message',
         reason: writeFailure(write),
