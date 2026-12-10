@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { CompatibleServiceUnansweredError } from '@exawatt/core/distribution';
 import {
   MAIN_ANALYTICS_QUEUE_CAP,
   __resetMainAnalyticsForTests,
@@ -112,6 +113,18 @@ describe('main-process analytics bridge (ENG-030 OS1.5b)', () => {
     ).toBe('timeout');
     expect(transportFailureFor(new TypeError('fetch failed'))).toBe('network');
     expect(transportFailureFor('offline')).toBe('network');
+    // A hosted call's own typed failure: the deadline during the body read is
+    // still a timeout, and a dropped connection is still the network.
+    expect(
+      transportFailureFor(
+        new CompatibleServiceUnansweredError('timeout', 'reading', 200)
+      )
+    ).toBe('timeout');
+    expect(
+      transportFailureFor(
+        new CompatibleServiceUnansweredError('transport', 'sending', null)
+      )
+    ).toBe('network');
 
     recordHostedCallTransportFailure(
       'conversation_summary',

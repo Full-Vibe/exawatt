@@ -37,6 +37,7 @@ import {
   type AgentPermissionMode,
 } from '@exawatt/core';
 import { isAnalyticsId } from '@exawatt/core/desktop-bridge';
+import { isCompatibleServiceUnansweredError } from '@exawatt/core/distribution';
 
 export const MAIN_ANALYTICS_QUEUE_CAP = 16;
 
@@ -268,9 +269,14 @@ export function recordHostedCallHttpFailure(
   });
 }
 
-/** `AbortSignal.timeout` rejects with `TimeoutError`; anything else that kept
- *  the request from producing a status is a network failure. */
+/** A hosted call that went unanswered says why itself; a deadline or a
+ *  cancellation is a timeout. Otherwise `AbortSignal.timeout` rejects with
+ *  `TimeoutError`, and anything else that kept the request from producing a
+ *  status is a network failure. */
 export function transportFailureFor(error: unknown): MainTransportFailure {
+  if (isCompatibleServiceUnansweredError(error)) {
+    return error.reason === 'transport' ? 'network' : 'timeout';
+  }
   const name =
     error && typeof error === 'object'
       ? (error as { name?: unknown }).name

@@ -8,12 +8,23 @@ import {
   CompatibleServiceProtocolError,
   decodeCompatibleServiceJson,
   fetchCompatibleService,
+  readCompatibleServiceBody,
   type CompatibleServiceFetch,
 } from './service-protocol';
 
+/**
+ * How long any hosted call may stay unanswered, headers and body together.
+ * No caller waits on a service without a bound (BUG-356): a call that names
+ * no deadline of its own gets this one.
+ */
+export const COMPATIBLE_SERVICE_DEADLINE_MS = 30_000;
+
 export interface CompatibleServiceCallOptions {
   fetcher?: CompatibleServiceFetch;
+  /** The caller's own cancellation; it never replaces the deadline. */
   signal?: AbortSignal;
+  /** This call's deadline, when the default does not fit it. */
+  deadlineMs?: number;
 }
 
 export interface ContextLabelRequestV1 {
@@ -94,8 +105,12 @@ export class ProductFeedbackRequestSizeError extends RangeError {
   }
 }
 
-/** Foreground feedback never remains pending indefinitely; retries retain its key. */
-const FEEDBACK_REQUEST_DEADLINE_MS = 30_000;
+/**
+ * Foreground feedback never remains pending indefinitely; retries retain its
+ * key. Decision `0045` sets this value, and the hosted route must answer
+ * inside it, so it is named apart from the shared default.
+ */
+export const FEEDBACK_REQUEST_DEADLINE_MS = 30_000;
 
 export interface OperatorStatsProfileV1 {
   enabled: boolean;
@@ -135,7 +150,9 @@ function expectedStatus(
     'invalid_response_status',
     `Compatible service returned unexpected success status ${response.status}`,
     endpoint.protocolVersion,
-    String(endpoint.protocolVersion)
+    String(endpoint.protocolVersion),
+    undefined,
+    response.status
   );
 }
 
@@ -146,7 +163,54 @@ function authorizedHeaders(accessToken: string, json = false): HeadersInit {
   };
 }
 
-async function callJson<T>(
+/**
+ * The one door for a hosted call. It owns the deadline, which covers the
+ * request, the response headers and the body read, and every failure leaves
+ * it as one of the three typed errors `classifyCompatibleServiceFailure`
+ * reads: unanswered, protocol, or problem.
+ *
+ * The deadline is a timer the call clears when it settles, and it aborts with
+ * a `TimeoutError` like `AbortSignal.timeout` does, so a lost response names
+ * the deadline rather than a bare abort.
+ */
+async function callService<T>(
+  endpoint: DistributionEndpointRefV1,
+  accessToken: string,
+  request: { method: 'GET' | 'POST' | 'DELETE'; body?: string },
+  allowedStatuses: readonly number[],
+  read: (response: Response, signal: AbortSignal) => Promise<T>,
+  options: CompatibleServiceCallOptions
+): Promise<T> {
+  const deadline = new AbortController();
+  const timer = setTimeout(
+    () =>
+      deadline.abort(
+        new DOMException('The service deadline passed.', 'TimeoutError')
+      ),
+    options.deadlineMs ?? COMPATIBLE_SERVICE_DEADLINE_MS
+  );
+  const signal = options.signal
+    ? AbortSignal.any([options.signal, deadline.signal])
+    : deadline.signal;
+  try {
+    const response = await fetchCompatibleService(
+      endpoint,
+      {
+        method: request.method,
+        headers: authorizedHeaders(accessToken, request.body !== undefined),
+        ...(request.body === undefined ? {} : { body: request.body }),
+        signal,
+      },
+      options.fetcher
+    );
+    expectedStatus(endpoint, response, allowedStatuses);
+    return await read(response, signal);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function callJson<T>(
   endpoint: DistributionEndpointRefV1,
   accessToken: string,
   method: 'GET' | 'POST',
@@ -161,20 +225,17 @@ async function callJson<T>(
     encodedBody !== undefined && maximumRequestBytes !== undefined &&
     new TextEncoder().encode(encodedBody).byteLength > maximumRequestBytes
   ) {
-    throw new ProductFeedbackRequestSizeError();
+    return Promise.reject(new ProductFeedbackRequestSizeError());
   }
-  const response = await fetchCompatibleService(
+  return callService(
     endpoint,
-    {
-      method,
-      headers: authorizedHeaders(accessToken, body !== undefined),
-      ...(encodedBody === undefined ? {} : { body: encodedBody }),
-      ...(options.signal ? { signal: options.signal } : {}),
-    },
-    options.fetcher
+    accessToken,
+    { method, ...(encodedBody === undefined ? {} : { body: encodedBody }) },
+    allowedStatuses,
+    (response, signal) =>
+      decodeCompatibleServiceJson(endpoint, response, decode, signal),
+    options
   );
-  expectedStatus(endpoint, response, allowedStatuses);
-  return decodeCompatibleServiceJson(endpoint, response, decode);
 }
 
 function decodeContextLabel(value: unknown): ContextLabelResponseV1 {
@@ -380,10 +441,6 @@ export function submitProductFeedback(
   request: ProductFeedbackRequestV1,
   options: CompatibleServiceCallOptions = {}
 ): Promise<ProductFeedbackResponseV1> {
-  const deadline = AbortSignal.timeout(FEEDBACK_REQUEST_DEADLINE_MS);
-  const signal = options.signal
-    ? AbortSignal.any([options.signal, deadline])
-    : deadline;
   return callJson(
     endpoint,
     accessToken,
@@ -391,9 +448,22 @@ export function submitProductFeedback(
     request,
     [200, 201],
     decodeProductFeedback,
-    { ...options, signal },
+    { deadlineMs: FEEDBACK_REQUEST_DEADLINE_MS, ...options },
     MAX_FEEDBACK_REQUEST_BYTES
   );
+}
+
+/**
+ * Exact production V1 GET of the feedback capability document. The caller
+ * owns the document's shape, so it supplies the decoder.
+ */
+export function getProductFeedbackCapability<T>(
+  endpoint: DistributionEndpointRefV1,
+  accessToken: string,
+  decode: (value: unknown) => T,
+  options: CompatibleServiceCallOptions = {}
+): Promise<T> {
+  return callJson(endpoint, accessToken, 'GET', undefined, [200], decode, options);
 }
 
 /** Exact production V1 GET used by automatic operator-stat publication. */
@@ -437,26 +507,27 @@ export async function disableOperatorStatsProfile(
   accessToken: string,
   options: CompatibleServiceCallOptions = {}
 ): Promise<void> {
-  const response = await fetchCompatibleService(
+  await callService(
     endpoint,
-    {
-      method: 'DELETE',
-      headers: authorizedHeaders(accessToken),
-      ...(options.signal ? { signal: options.signal } : {}),
+    accessToken,
+    { method: 'DELETE' },
+    [204],
+    async (response, signal) => {
+      const contentLength = response.headers.get('content-length');
+      if (
+        (contentLength !== null && contentLength !== '0') ||
+        (await readCompatibleServiceBody(response, signal)).length !== 0
+      ) {
+        throw new CompatibleServiceProtocolError(
+          'invalid_response_body',
+          'Compatible service returned a body for a 204 response',
+          endpoint.protocolVersion,
+          String(endpoint.protocolVersion),
+          undefined,
+          response.status
+        );
+      }
     },
-    options.fetcher
+    options
   );
-  expectedStatus(endpoint, response, [204]);
-  const contentLength = response.headers.get('content-length');
-  if (
-    (contentLength !== null && contentLength !== '0') ||
-    (await response.text()).length !== 0
-  ) {
-    throw new CompatibleServiceProtocolError(
-      'invalid_response_body',
-      'Compatible service returned a body for a 204 response',
-      endpoint.protocolVersion,
-      String(endpoint.protocolVersion)
-    );
-  }
 }

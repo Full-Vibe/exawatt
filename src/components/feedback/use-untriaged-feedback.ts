@@ -1,10 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import {
-  decodeCompatibleServiceJson,
-  fetchCompatibleService,
-} from '@exawatt/core/distribution';
+import { getProductFeedbackCapability } from '@exawatt/core/distribution';
 import { createOptionalClient } from '@/lib/supabase/client';
 import { resolvedDistribution } from '@/lib/distribution/resolved';
 import { parseFeedbackTriageCapability } from '@/lib/feedback/capability-contract';
@@ -55,16 +52,10 @@ export function useUntriagedFeedbackCount(enabled = true): number | null {
           if (!stale()) setCount(null);
           return;
         }
-        const response = await fetchCompatibleService(endpoint, {
-          method: 'GET',
-          headers: {
-            accept: 'application/json',
-            authorization: `Bearer ${sessionData.session.access_token}`,
-          },
-        });
-        const capability = await decodeCompatibleServiceJson(
+        // Through the hosted-call door, so the read has its deadline.
+        const capability = await getProductFeedbackCapability(
           endpoint,
-          response,
+          sessionData.session.access_token,
           value => {
             const parsed = parseFeedbackTriageCapability(value);
             if (!parsed) throw new TypeError('feedback capability is invalid');
