@@ -1,0 +1,155 @@
+import type { DiagnosticRecorder } from './diagnostics-log';
+import { createRecoveryBudget, RECOVERY_BUDGET } from './process-recovery';
+import type { RendererServerHealth } from './renderer-server';
+
+/**
+ * Supervision of the renderer by what the window can load, not only by
+ * which processes are alive (BUG-365).
+ *
+ * `process-recovery.ts` brings back a renderer or a renderer server that
+ * died. Neither covers a server that is alive and no longer answers, a
+ * reload that fails, or a load that never finishes: no process exits, so
+ * nothing fired, and the operator was left with a blank window, no prompt
+ * and no record.
+ *
+ * This watch hears three things from the composition root: a main-frame
+ * load that failed, a window still loading past its deadline, and the host
+ * waking. On each it asks the server whether it is serving
+ * (`RendererServer.health`) and acts on the answer:
+ *
+ * - **serving**: a failed load is reloaded; a slow one is left to finish.
+ * - **not answering**: the server is replaced on its port and the window
+ *   reloaded.
+ * - **down or starting**: the exit supervisor already owns it, and reloads
+ *   the window when the server is back. Nothing is done twice.
+ * - **not started** (development): the failure is shown.
+ *
+ * Automatic attempts share one budget. When it is spent, or a replacement
+ * fails, the window shows the launch screen's failure state with the
+ * reason and its Try Again, which comes back here as `retry`. Nothing runs
+ * once a shutdown is past its confirmation. Every step is recorded.
+ */
+
+/** What the failure screen says. */
+export interface RendererFailureNotice {
+  /** Chromium's error, the server's state or the restart's failure. */
+  reason: string;
+}
+
+interface RendererHealthDependencies {
+  record: DiagnosticRecorder;
+  /** True once shutdown is past confirmation: nothing restarts from then on. */
+  isQuitting: () => boolean;
+  health: () => Promise<RendererServerHealth>;
+  /** Ends the server that does not answer and starts another on its port. */
+  replace: () => Promise<unknown>;
+  /** Loads the workspace in the window, whatever it shows now. */
+  openWorkspace: () => void;
+  /** Shows the launch screen's failure state. */
+  showFailure: (failure: RendererFailureNotice) => void;
+  now?: () => number;
+}
+
+type Cause = 'load-failed' | 'load-stalled' | 'wake' | 'retry';
+
+export interface RendererHealthWatch {
+  /** A workspace load failed. */
+  loadFailed(details: { errorCode: number; errorDescription: string }): void;
+  /** The window has been loading past its deadline. */
+  loadStalled(details: { waitedMs: number }): void;
+  /** The host woke. */
+  woke(): void;
+  /** The operator asked to try again from the failure screen or the menu. */
+  retry(): void;
+}
+
+const messageOf = (error: unknown) =>
+  error instanceof Error ? error.message : String(error);
+
+export function createRendererHealthWatch(
+  deps: RendererHealthDependencies
+): RendererHealthWatch {
+  const budget = createRecoveryBudget(RECOVERY_BUDGET, deps.now ?? Date.now);
+  /** One examination at a time; a signal during one is covered by it. */
+  let examining = false;
+
+  async function examine(
+    cause: Cause,
+    fields: Record<string, unknown>,
+    reason: string
+  ): Promise<void> {
+    if (examining || deps.isQuitting()) return;
+    examining = true;
+    try {
+      const server = await deps.health();
+      if (deps.isQuitting()) return;
+      const report = (action: string) => {
+        // A wake that finds the server serving is not news.
+        if (cause === 'wake' && action === 'none') return;
+        deps.record(`renderer.${cause}`, { ...fields, server, action });
+      };
+      // The operator asked: that is a new budget, as it is for recovery.
+      if (cause === 'retry') budget.reset();
+
+      const exitOwned = server === 'down' || server === 'starting';
+      // An operator's retry is not left waiting on a supervisor that may
+      // have stopped trying: a replacement joins any start in flight.
+      if (exitOwned && cause !== 'retry') {
+        report('none');
+        return;
+      }
+      if (server === 'not-answering' || exitOwned) {
+        if (!budget.spend()) {
+          report('show');
+          deps.showFailure({ reason: 'The local server stopped answering' });
+          return;
+        }
+        report('replace');
+        try {
+          await deps.replace();
+        } catch (error) {
+          deps.record('renderer-server.replace-failed', {
+            message: messageOf(error),
+          });
+          if (!deps.isQuitting()) {
+            deps.showFailure({ reason: messageOf(error) });
+          }
+          return;
+        }
+        deps.record('renderer-server.replaced', { after: cause });
+        if (!deps.isQuitting()) deps.openWorkspace();
+        return;
+      }
+      // Serving, or nothing of ours to ask (development).
+      if (cause === 'retry') {
+        report('open');
+        deps.openWorkspace();
+      } else if (cause === 'load-failed') {
+        if (server === 'serving' && budget.spend()) {
+          report('reload');
+          deps.openWorkspace();
+        } else {
+          report('show');
+          deps.showFailure({ reason });
+        }
+      } else {
+        report('none');
+      }
+    } catch (error) {
+      deps.record('renderer.health-check-failed', {
+        cause,
+        message: messageOf(error),
+      });
+    } finally {
+      examining = false;
+    }
+  }
+
+  return {
+    loadFailed: details =>
+      void examine('load-failed', details, details.errorDescription),
+    loadStalled: details => void examine('load-stalled', details, ''),
+    woke: () => void examine('wake', {}, ''),
+    retry: () => void examine('retry', {}, ''),
+  };
+}

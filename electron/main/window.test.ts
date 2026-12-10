@@ -7,10 +7,12 @@ import {
   createStartupScreen,
   createWorkspaceTarget,
   LAUNCH_SCREEN_COMMIT_MS,
+  LOAD_STALL_MS,
   testWindowPosition,
   type MainWindowDependencies,
 } from './window';
 import { AX_TILEABLE_WINDOW_SHAPE } from './window-shape';
+import { STARTUP_RETRY_FRAGMENT } from './launch-screen';
 
 const WORKSPACE = 'http://127.0.0.1:23456/workspace';
 
@@ -111,6 +113,13 @@ function harness(overrides: Partial<MainWindowDependencies> = {}) {
       log.push(`renderer-gone:${details.reason}`),
     onRenderUnresponsive: () => log.push('renderer-unresponsive'),
     onRenderResponsive: () => log.push('renderer-responsive'),
+    onLoadFailed: details =>
+      log.push(
+        `load-failed:${details.errorCode}:${details.workspace ? 'workspace' : 'other'}`
+      ),
+    onLoadStalled: details =>
+      log.push(`load-stalled:${details.workspace ? 'workspace' : 'other'}`),
+    onStartupRetry: () => log.push('startup-retry'),
     record: (event, fields) => records.push({ event, ...fields }),
     ...overrides,
   };
@@ -468,6 +477,126 @@ describe('createMainWindowController', () => {
     const asked = harness({ openDevTools: true });
     asked.controller.open(WORKSPACE, appearance);
     expect(asked.windows[0].webContents.devTools).toEqual([{ mode: 'detach' }]);
+  });
+});
+
+describe('every load is observed (BUG-365)', () => {
+  const LAUNCH = 'data:text/html,launch';
+  const turn = () => new Promise(resolve => setImmediate(resolve));
+
+  function opened() {
+    const world = harness();
+    world.controller.open(LAUNCH, appearance);
+    return { ...world, win: world.windows[0] };
+  }
+
+  // `navigate` awaited `loadURL` with no deadline, and every startup step
+  // after the first workspace load waited behind it.
+  it('answers timed-out for a load still running at its deadline, and leaves the load alone', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const win = new FakeWindow({});
+      win.loadURL = (url: string) => {
+        win.loaded.push(url);
+        win.webContents.url = url;
+        return url === WORKSPACE
+          ? new Promise<void>(() => {})
+          : Promise.resolve();
+      };
+      const { controller, records } = harness({
+        createBrowserWindow: () => win as unknown as BrowserWindow,
+      });
+      controller.open(LAUNCH, appearance);
+      const entering = controller.navigate(WORKSPACE);
+      await turn();
+      expect(win.loaded).toEqual([LAUNCH, WORKSPACE]);
+
+      vi.advanceTimersByTime(LOAD_STALL_MS);
+
+      await expect(entering).resolves.toBe('timed-out');
+      expect(win.loaded).toEqual([LAUNCH, WORKSPACE]);
+      expect(records).toContainEqual({
+        event: 'window.load-timed-out',
+        waitedMs: LOAD_STALL_MS,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('answers loaded for a load that finished, and no-window when there is none', async () => {
+    const { controller } = harness();
+    await expect(controller.navigate(WORKSPACE)).resolves.toBe('no-window');
+    controller.open(LAUNCH, appearance);
+    await expect(controller.navigate(WORKSPACE)).resolves.toBe('loaded');
+  });
+
+  it('reports a main-frame load that failed, on any navigation', () => {
+    const { win, log } = opened();
+    const failLoad = (code: number, url: string, mainFrame: boolean) =>
+      win.webContents.emit('did-fail-load', {}, code, 'ERR', url, mainFrame);
+
+    failLoad(-102, WORKSPACE, true);
+    failLoad(-2, LAUNCH, true);
+    expect(log).toContain('load-failed:-102:workspace');
+    expect(log).toContain('load-failed:-2:other');
+
+    // Replaced by another navigation, or a frame inside the page: not a
+    // failed window.
+    const before = log.length;
+    failLoad(-3, WORKSPACE, true);
+    failLoad(-102, WORKSPACE, false);
+    expect(log).toHaveLength(before);
+  });
+
+  it('reports a window that is still loading at the deadline, once', () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const { win, log } = opened();
+      win.webContents.url = WORKSPACE;
+      const stalls = () =>
+        log.filter(entry => entry.startsWith('load-stalled'));
+
+      win.webContents.emit('did-start-loading');
+      vi.advanceTimersByTime(LOAD_STALL_MS - 1);
+      expect(stalls()).toEqual([]);
+      vi.advanceTimersByTime(1);
+      expect(stalls()).toEqual(['load-stalled:workspace']);
+      vi.advanceTimersByTime(LOAD_STALL_MS * 3);
+      expect(stalls()).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('says nothing about a load that finished or was replaced in time', () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const { win, log } = opened();
+      win.webContents.emit('did-start-loading');
+      vi.advanceTimersByTime(LOAD_STALL_MS - 1);
+      win.webContents.emit('did-stop-loading');
+      vi.advanceTimersByTime(LOAD_STALL_MS);
+      expect(log.some(entry => entry.startsWith('load-stalled'))).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('hears the launch screen ask to try again, and only the launch screen', () => {
+    const { win, log } = opened();
+    const inPage = (url: string, mainFrame = true) =>
+      win.webContents.emit('did-navigate-in-page', {}, url, mainFrame);
+
+    inPage(`${LAUNCH}${STARTUP_RETRY_FRAGMENT}1`);
+    expect(log.filter(entry => entry === 'startup-retry')).toHaveLength(1);
+    inPage(`${LAUNCH}${STARTUP_RETRY_FRAGMENT}2`);
+    expect(log.filter(entry => entry === 'startup-retry')).toHaveLength(2);
+
+    inPage(`${WORKSPACE}${STARTUP_RETRY_FRAGMENT}1`);
+    inPage(`${LAUNCH}${STARTUP_RETRY_FRAGMENT}3`, false);
+    inPage(`${LAUNCH}#elsewhere`);
+    expect(log.filter(entry => entry === 'startup-retry')).toHaveLength(2);
   });
 });
 

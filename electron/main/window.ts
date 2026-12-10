@@ -4,7 +4,7 @@ import type {
   Display,
 } from 'electron';
 import type { DiagnosticRecorder } from './diagnostics-log';
-import type { StartupStage } from './launch-screen';
+import { isStartupRetryRequest, type StartupStage } from './launch-screen';
 import type { NativeAppearanceResolution } from './appearance';
 import type { WindowLaunchMode } from './window-launch-mode';
 import { AX_TILEABLE_WINDOW_SHAPE } from './window-shape';
@@ -119,6 +119,21 @@ export function testWindowPosition(
  *  not by now is not coming, and waiting on it only keeps the operator out. */
 export const LAUNCH_SCREEN_COMMIT_MS = 5_000;
 
+/**
+ * How long a load may run before it is treated as stalled (BUG-365). The
+ * renderer is served from this machine and loads in a second or two; one
+ * still loading by now is recorded and its server is asked whether it is
+ * serving. The load itself is left alone: it may yet finish.
+ */
+export const LOAD_STALL_MS = 30_000;
+
+/** Chromium's code for a load another navigation replaced: not a failure. */
+const NET_ERR_ABORTED = -3;
+
+/** How a `navigate` ended. `timed-out` is a load still running at its
+ *  deadline; it is not `loaded`, and callers must not read it as one. */
+export type NavigateOutcome = 'loaded' | 'timed-out' | 'no-window';
+
 /** Electron's load rejection names its net error in `code`; its message
  *  carries the whole URL, which for the launch screen is the entire page. */
 function loadFailure(error: unknown): string {
@@ -156,6 +171,17 @@ export interface MainWindowDependencies {
   /** The renderer stopped answering input, and started again (BUG-129). */
   onRenderUnresponsive: (win: BrowserWindow) => void;
   onRenderResponsive: () => void;
+  /** A main-frame load failed, on any navigation or reload (BUG-365).
+   *  `workspace` when it was the renderer's page and not the launch screen. */
+  onLoadFailed: (details: {
+    errorCode: number;
+    errorDescription: string;
+    workspace: boolean;
+  }) => void;
+  /** The window has been loading for `LOAD_STALL_MS` without finishing. */
+  onLoadStalled: (details: { waitedMs: number; workspace: boolean }) => void;
+  /** The launch screen's Try Again. */
+  onStartupRetry: () => void;
   /** main.jsonl: why a launch screen's wait ended without its commit. */
   record: DiagnosticRecorder;
 }
@@ -171,9 +197,10 @@ interface MainWindowController {
   present(): 'focused' | 'shown' | 'hidden';
   /** Loads `url` into the main window once the navigation it opened with
    *  has committed, failed, lost its renderer, or had
-   *  `LAUNCH_SCREEN_COMMIT_MS` to commit; a window closed meanwhile is left
-   *  alone. Rejects as `loadURL` does when the load itself fails. */
-  navigate(url: string): Promise<void>;
+   *  `LAUNCH_SCREEN_COMMIT_MS` to commit; a window closed meanwhile is
+   *  `no-window`. Rejects as `loadURL` does when the load itself fails, and
+   *  answers `timed-out` when it is still loading after `LOAD_STALL_MS`. */
+  navigate(url: string): Promise<NavigateOutcome>;
   /** Reloads `focused` when it is a web window, else the main window. It
    *  never depends on the renderer being alive to receive focus (BUG-223). */
   reload(focused: unknown, options: { ignoringCache: boolean }): void;
@@ -256,6 +283,10 @@ export function createMainWindowController(
       'did-navigate-in-page',
       (_event, target, isMainFrame) => {
         if (!isMainFrame) return;
+        if (isStartupRetryRequest(target)) {
+          deps.onStartupRetry();
+          return;
+        }
         try {
           if (new URL(target).pathname !== '/workspace') clearCheckpointOwner();
         } catch {
@@ -274,6 +305,39 @@ export function createMainWindowController(
     });
     win.webContents.on('unresponsive', () => deps.onRenderUnresponsive(win));
     win.webContents.on('responsive', () => deps.onRenderResponsive());
+
+    // Every load is observed, not only the first: a reload or a later
+    // navigation that fails or never finishes used to leave a blank window
+    // with no record (BUG-365).
+    win.webContents.on(
+      'did-fail-load',
+      (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+        if (!isMainFrame || errorCode === NET_ERR_ABORTED) return;
+        deps.onLoadFailed({
+          errorCode,
+          errorDescription,
+          workspace: deps.isWorkspaceTarget(validatedURL),
+        });
+      }
+    );
+    let loadingSince: ReturnType<typeof setTimeout> | null = null;
+    const loadingOver = () => {
+      if (loadingSince) clearTimeout(loadingSince);
+      loadingSince = null;
+    };
+    win.webContents.on('did-start-loading', () => {
+      if (loadingSince) return;
+      loadingSince = setTimeout(() => {
+        loadingSince = null;
+        if (win.isDestroyed()) return;
+        deps.onLoadStalled({
+          waitedMs: LOAD_STALL_MS,
+          workspace: deps.isWorkspaceTarget(win.webContents.getURL()),
+        });
+      }, LOAD_STALL_MS);
+    });
+    win.webContents.on('did-stop-loading', loadingOver);
+    win.once('closed', loadingOver);
 
     // A second navigation never starts while this one is in flight
     // (`navigate`): at a new window's first frames an attaching debugger can
@@ -369,10 +433,27 @@ export function createMainWindowController(
     },
     async navigate(url) {
       const win = mainWindow;
-      if (!win || win.isDestroyed()) return;
+      if (!win || win.isDestroyed()) return 'no-window';
       await opening;
-      if (mainWindow !== win || win.isDestroyed()) return;
-      await win.loadURL(url);
+      if (mainWindow !== win || win.isDestroyed()) return 'no-window';
+      let deadline: ReturnType<typeof setTimeout> | undefined;
+      const load = win.loadURL(url).then(() => 'loaded' as const);
+      try {
+        const outcome = await Promise.race([
+          load,
+          new Promise<'timed-out'>(resolve => {
+            deadline = setTimeout(() => resolve('timed-out'), LOAD_STALL_MS);
+          }),
+        ]);
+        if (outcome === 'timed-out') {
+          deps.record('window.load-timed-out', { waitedMs: LOAD_STALL_MS });
+          // Still running; if it fails later, `did-fail-load` says so.
+          void load.catch(() => {});
+        }
+        return outcome;
+      } finally {
+        clearTimeout(deadline);
+      }
     },
     reload(focused, { ignoringCache }) {
       const target =

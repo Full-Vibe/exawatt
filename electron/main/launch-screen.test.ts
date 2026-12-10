@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { launchScreenUrl } from './launch-screen';
+import { isStartupRetryRequest, launchScreenUrl } from './launch-screen';
 import { THEME_BOOTSTRAP_REGISTRY } from './generated-theme-bootstrap';
 
 describe('launch screen', () => {
@@ -38,8 +38,56 @@ describe('launch screen', () => {
     expect(html).toContain('<title>Acme &lt;Agents&gt; — Starting</title>');
     expect(html).toContain('<h1>ACME &lt;AGENTS&gt;</h1>');
     expect(html).not.toContain('<Agents>');
-    expect(html).toContain(
-      'stage.label || "Starting Acme \\u003cAgents>"'
+    expect(html).toContain('stage.label || "Starting Acme \\u003cAgents>"');
+  });
+
+  // BUG-365 (11.2): a failed startup was a dead end. The document has no
+  // bridge, so it asks by changing its fragment, which main hears.
+  it('offers Try Again only on a failed stage, and asks main with a new fragment each time', () => {
+    const url = launchScreenUrl();
+    const html = decodeURIComponent(url.split(',')[1]);
+    const script = /<script>([\s\S]*)<\/script>/.exec(html)![1];
+    const listeners: Array<() => void> = [];
+    const element = () => ({
+      textContent: '',
+      hidden: true,
+      style: {} as Record<string, string>,
+      addEventListener: (_event: string, listener: () => void) =>
+        void listeners.push(listener),
+    });
+    const elements: Record<string, ReturnType<typeof element>> = {};
+    const document = {
+      body: { dataset: {} as Record<string, string> },
+      getElementById: (id: string) => (elements[id] ??= element()),
+    };
+    const window = { location: { hash: '' } } as {
+      location: { hash: string };
+      exawattSetStartupStage?: (stage: Record<string, unknown>) => void;
+    };
+    new Function('document', 'window', script)(document, window);
+    const retry = elements['startup-retry'];
+
+    window.exawattSetStartupStage!({ progress: 0.5, label: 'a', detail: 'b' });
+    expect(retry.hidden).toBe(true);
+    window.exawattSetStartupStage!({
+      progress: 0.5,
+      label: 'a',
+      detail: 'b',
+      failed: true,
+    });
+    expect(retry.hidden).toBe(false);
+
+    const asked = new Set<string>();
+    for (let click = 0; click < 2; click += 1) {
+      for (const listener of listeners) listener();
+      const next = `${url}#${window.location.hash}`;
+      expect(isStartupRetryRequest(next)).toBe(true);
+      asked.add(next);
+    }
+    expect(asked.size).toBe(2);
+    expect(isStartupRetryRequest(url)).toBe(false);
+    expect(isStartupRetryRequest(`http://127.0.0.1:1/workspace#retry-1`)).toBe(
+      false
     );
   });
 });

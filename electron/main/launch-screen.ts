@@ -10,6 +10,21 @@ export interface StartupStage {
 
 export type LaunchAppearance = NativeAppearanceBootstrap;
 
+/**
+ * How the launch document asks main to try again (BUG-365). The document is
+ * a `data:` page with no bridge, so its one control changes the fragment and
+ * main hears the in-page navigation (`window.ts`). Every click makes a new
+ * fragment, so a second try is a navigation too.
+ */
+export const STARTUP_RETRY_FRAGMENT = '#retry-';
+
+/** Whether an in-page navigation is the launch document asking to retry. */
+export function isStartupRetryRequest(url: string): boolean {
+  if (!url.startsWith('data:text/html')) return false;
+  const fragment = url.lastIndexOf('#');
+  return fragment !== -1 && url.startsWith(STARTUP_RETRY_FRAGMENT, fragment);
+}
+
 function escapeHtml(value: string): string {
   return value.replace(
     /[&<>"']/g,
@@ -202,6 +217,24 @@ const html = (appearance: LaunchAppearance, productName: string) => {
         text-align: right;
       }
 
+      .retry {
+        justify-self: start;
+        margin-top: 4px;
+        padding: 6px 12px;
+        color: var(--ink);
+        background: transparent;
+        border: 1px solid var(--faint);
+        border-radius: 4px;
+        font: inherit;
+        font-weight: 600;
+        letter-spacing: 0.04em;
+        text-transform: none;
+        cursor: pointer;
+        -webkit-app-region: no-drag;
+      }
+      .retry:hover, .retry:focus-visible { border-color: var(--ink); outline: none; }
+      .retry[hidden] { display: none; }
+
       body[data-failed="true"] .progress { background: var(--danger); }
       body[data-failed="true"] .percent { color: var(--danger); }
       body[data-failed="true"] .mark span { background: var(--danger); animation: none; transform: scaleY(0.34); }
@@ -242,6 +275,7 @@ const html = (appearance: LaunchAppearance, productName: string) => {
           <span class="status-label" id="startup-label">Opening command surface</span>
           <span class="status-detail" id="startup-detail">Preparing the local agent interface</span>
           <div class="track" aria-hidden="true"><div class="progress" id="startup-progress"></div></div>
+          <button class="retry" id="startup-retry" type="button" hidden>Try Again</button>
         </div>
         <span class="percent" id="startup-percent">08</span>
       </footer>
@@ -252,6 +286,13 @@ const html = (appearance: LaunchAppearance, productName: string) => {
         const detail = document.getElementById('startup-detail');
         const progress = document.getElementById('startup-progress');
         const percent = document.getElementById('startup-percent');
+        const retry = document.getElementById('startup-retry');
+        let retries = 0;
+        retry.addEventListener('click', () => {
+          retries += 1;
+          retry.hidden = true;
+          window.location.hash = ${JSON.stringify(STARTUP_RETRY_FRAGMENT.slice(1))} + retries;
+        });
         window.exawattSetStartupStage = stage => {
           const value = Math.max(0, Math.min(1, Number(stage.progress) || 0));
           label.textContent = String(stage.label || ${startupFallback});
@@ -259,6 +300,7 @@ const html = (appearance: LaunchAppearance, productName: string) => {
           progress.style.transform = 'scaleX(' + value + ')';
           percent.textContent = String(Math.round(value * 100)).padStart(2, '0');
           document.body.dataset.failed = stage.failed ? 'true' : 'false';
+          retry.hidden = !stage.failed;
         };
       })();
     </script>
