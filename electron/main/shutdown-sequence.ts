@@ -75,7 +75,7 @@ interface CheckpointBroker {
  * What a window said it holds. Only `held` is an answer, and `held: null`
  * is the window saying it holds nothing.
  */
-export type HeldAnswer =
+type HeldAnswer =
   | { status: 'held'; held: HeldOperatorState | null }
   /** It answered with something that cannot be kept: not a record, or too
    *  large. */

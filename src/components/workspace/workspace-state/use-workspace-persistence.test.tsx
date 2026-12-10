@@ -29,6 +29,7 @@ function tab(id: string): SessionTab {
     cwd: REPO,
     sessionId: `pty-${id}`,
     harnessSessionId: `conversation-${id}`,
+    roadmapItemId: null,
     resumeState: 'live',
     lifecycle: 'running',
     exitCode: null,
