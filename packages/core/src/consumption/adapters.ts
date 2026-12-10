@@ -33,6 +33,7 @@ import {
   type ConsumptionSourceAdapter,
   type ConsumptionSourceScan,
   type ConsumptionWatermark,
+  type ConsumptionCoverage,
   type ConsumptionWatermarks,
 } from './ports';
 import {
@@ -209,15 +210,17 @@ interface AdapterPassState {
   rawWindows: PlanWindow[];
   watermarks: ConsumptionWatermarks;
   aborted: boolean;
+  coverage: ConsumptionCoverage;
 }
 
-function emptyPass(): AdapterPassState {
+function emptyPass(coverage: ConsumptionCoverage): AdapterPassState {
   return {
     diagnostics: emptyDiagnostics(),
     rawSamples: [],
     rawWindows: [],
     watermarks: {},
     aborted: false,
+    coverage,
   };
 }
 
@@ -291,6 +294,7 @@ function finishPass(
       diagnostics: pass.diagnostics,
       watermarks: pass.watermarks,
       aborted: pass.aborted,
+      coverage: pass.coverage,
     };
   }
   const merged = mergeSamples(pass.rawSamples);
@@ -305,6 +309,7 @@ function finishPass(
     diagnostics: pass.diagnostics,
     watermarks: pass.watermarks,
     aborted: pass.aborted,
+    coverage: pass.coverage,
   };
 }
 
@@ -365,8 +370,9 @@ export class ClaudeConsumptionAdapter implements ConsumptionSourceAdapter {
     fs: ConsumptionFileSystem,
     options: ConsumptionScanOptions = {}
   ): Promise<ConsumptionSourceScan> {
-    const pass = emptyPass();
-    const files = selectFiles(await fs.listFiles(this.root), options);
+    const listing = await fs.listFiles(this.root);
+    const pass = emptyPass(listing.coverage);
+    const files = selectFiles(listing.files, options);
     let bytesReadTotal = 0;
 
     for (let index = 0; index < files.length; index += 1) {
@@ -450,8 +456,9 @@ export class CodexConsumptionAdapter implements ConsumptionSourceAdapter {
     fs: ConsumptionFileSystem,
     options: ConsumptionScanOptions = {}
   ): Promise<ConsumptionSourceScan> {
-    const pass = emptyPass();
-    const files = selectFiles(await fs.listFiles(this.root), options);
+    const listing = await fs.listFiles(this.root);
+    const pass = emptyPass(listing.coverage);
+    const files = selectFiles(listing.files, options);
     let bytesReadTotal = 0;
 
     for (let index = 0; index < files.length; index += 1) {
@@ -591,12 +598,9 @@ export class GrokConsumptionAdapter implements ConsumptionSourceAdapter {
     fs: ConsumptionFileSystem,
     options: ConsumptionScanOptions = {}
   ): Promise<ConsumptionSourceScan> {
-    const pass = emptyPass();
-    const files = selectFiles(
-      await fs.listFiles(this.root),
-      options,
-      isGrokUpdatesFile
-    );
+    const listing = await fs.listFiles(this.root);
+    const pass = emptyPass(listing.coverage);
+    const files = selectFiles(listing.files, options, isGrokUpdatesFile);
     let bytesReadTotal = 0;
 
     for (let index = 0; index < files.length; index += 1) {

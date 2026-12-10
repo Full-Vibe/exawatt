@@ -45,6 +45,7 @@
  *   corpus and every surface must say so rather than presenting a low total
  *   as truth.
  */
+import type { ConsumptionIncompleteSource } from './ports';
 import type { ConsumptionSourceId, PlanAccountSourceId } from './types';
 import type {
   ConsumptionDiagnostics,
@@ -303,6 +304,13 @@ export interface LiveConsumptionSnapshot {
   diagnostics: ConsumptionDiagnostics;
   /** Sources whose corpus directory held zero files (harness not installed). */
   emptySources: ConsumptionSourceId[];
+  /**
+   * Sources whose corpus directory could not be listed in full on the latest
+   * pass: a folder or file that exists and could not be read, or more files
+   * than the scan lists. Their numbers are what could be read, not the
+   * whole; such a source is never in `emptySources` on that account.
+   */
+  incompleteSources: ConsumptionIncompleteSource[];
 }
 
 export interface LiveConsumptionSnapshotRequest {
@@ -348,5 +356,6 @@ export function emptyLiveConsumptionSnapshot(
     sessionIdentities: [],
     diagnostics: emptyDiagnostics(),
     emptySources: [],
+    incompleteSources: [],
   };
 }

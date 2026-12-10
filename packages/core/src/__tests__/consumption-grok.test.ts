@@ -26,6 +26,7 @@ import type {
   ConsumptionChunk,
   ConsumptionFileRef,
   ConsumptionFileSystem,
+  ConsumptionListing,
 } from '../consumption/ports';
 
 /** The harness's own long-cwd regression fixtures (paths.rs `LONG_CWDS`). */
@@ -39,14 +40,20 @@ const LONG_CWDS = [
 class MemoryFileSystem implements ConsumptionFileSystem {
   constructor(private readonly files: Record<string, string>) {}
 
-  async listFiles(root: string): Promise<ConsumptionFileRef[]> {
-    return Object.entries(this.files)
+  async listFiles(root: string): Promise<ConsumptionListing> {
+    const files = Object.entries(this.files)
       .filter(([path]) => path.startsWith(root))
       .map(([path, content], index) => ({
         path,
         size: Buffer.byteLength(content, 'utf8'),
         mtimeMs: 1_000 + index,
       }));
+    // An in-memory tree has no empty directories: no path under the root is
+    // a root that does not exist.
+    return {
+      files,
+      coverage: { status: files.length > 0 ? 'complete' : 'missing' },
+    };
   }
 
   async readFrom(

@@ -47,6 +47,7 @@ import {
   type ConsumptionFileProgress,
   type ConsumptionFileRef,
   type ConsumptionFileSystem,
+  type ConsumptionIncompleteSource,
   type ConsumptionSample,
   type ConsumptionScanOptions,
   type ConsumptionScanState,
@@ -68,6 +69,7 @@ import {
   defaultGrokConsumptionRoot,
 } from '@exawatt/core/server';
 import type { ConsumptionScannerLike } from '../consumption-ipc';
+import type { DiagnosticRecorder } from '../diagnostics-log';
 import {
   CONSUMPTION_STATE_REPAIR_VERSION,
   ConsumptionStateStore,
@@ -124,7 +126,26 @@ export interface ConsumptionScannerServiceOptions {
    * the history the same sync then published (BUG-141).
    */
   sampleHorizonMs?: number | (() => number);
+  /** `logs/main.jsonl`: a pass that failed, or could not read all of a root. */
+  record?: DiagnosticRecorder;
   now?: () => number;
+}
+
+/** A thrown value as fields safe to record: no message, which can hold a path. */
+function failureFields(error: unknown): Record<string, unknown> {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return {
+    errorName: error instanceof Error ? error.name : 'unknown',
+    ...(typeof code === 'string' ? { code } : {}),
+  };
+}
+
+/**
+ * The store records its own write failures (`store.write-failed`). A write
+ * the pass does not wait on must still not become an unhandled rejection.
+ */
+function unawaited(write: Promise<void>): void {
+  write.catch(() => undefined);
 }
 
 interface AppendBuffer {
@@ -156,6 +177,7 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
   private readonly initialDelayMs: number;
   private readonly identities: () => ProviderIdentityRecord[];
   private readonly resolveSampleHorizonMs: () => number;
+  private readonly record: DiagnosticRecorder;
 
   /**
    * Bounded live sample state. This is the collection BUG-032 named: it is
@@ -169,6 +191,13 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
   private diagnostics = emptyDiagnostics();
   private discardedDegenerateWindows = 0;
   private emptySources: ConsumptionSourceId[] = [];
+  /**
+   * Sources whose root the latest finished pass could not list in full
+   * (BUG-364). Their watermarks are kept, they are never called "not
+   * installed", and while any folder went unread the settled view refuses,
+   * because what was read is not the operator's whole usage.
+   */
+  private incompleteSources: ConsumptionIncompleteSource[] = [];
   /** The newest state repair completed; see `CONSUMPTION_STATE_REPAIRS`. */
   private repairVersion = CONSUMPTION_STATE_REPAIR_VERSION;
 
@@ -220,6 +249,7 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
     this.appendEveryFiles = options.appendEveryFiles ?? 25;
     this.initialDelayMs = options.initialDelayMs ?? 1_000;
     this.identities = options.identities ?? (() => []);
+    this.record = options.record ?? (() => {});
   }
 
   /* ---------------------------------------------------------------- */
@@ -248,6 +278,7 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
       sessionIdentities: this.identityLinks(),
       diagnostics: { ...this.diagnostics },
       emptySources: [...this.emptySources],
+      incompleteSources: this.incompleteSources.map(entry => ({ ...entry })),
     };
   }
 
@@ -263,6 +294,11 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
    * never erase newer activity with a partial snapshot, and report the prune
    * line so it can never erase OLDER activity either: before
    * `completeSinceMs` the view is missing what retention dropped.
+   *
+   * It refuses, by throwing, whenever what it holds is not the whole of the
+   * operator's local usage: no finished scan yet, saved history that cannot
+   * be read, or a usage folder the latest pass could not read (BUG-364). A
+   * refusal is recorded as `consumption.view-refused` with its reason.
    */
   async settledSampleView(sinceMs: number): Promise<{
     samples: ConsumptionSample[];
@@ -276,17 +312,39 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
     this.kickIfStale();
     await this.settle();
     if (!this.firstScanComplete) {
-      throw new Error('Local usage scan is incomplete');
+      throw this.refusal('scan-unfinished', 'Local usage scan is incomplete');
     }
     // A scan run in memory beside unreadable history holds only what the
     // harnesses still keep; publishing it would replace the older activity.
     if (this.store.blocked) {
-      throw new Error('Saved usage history is unreadable');
+      throw this.refusal(
+        'history-unreadable',
+        'Saved usage history is unreadable'
+      );
+    }
+    // A folder that exists and could not be read may hold any amount of
+    // usage. A count without it is not the operator's count.
+    const unread = this.incompleteSources.filter(entry => entry.unreadable > 0);
+    if (unread.length > 0) {
+      throw this.refusal(
+        'folders-unreadable',
+        'Local usage folders could not be read completely',
+        { sources: unread.map(entry => entry.source) }
+      );
     }
     return {
       samples: this.samples.since(sinceMs),
       completeSinceMs: this.samples.prunedThroughMs,
     };
+  }
+
+  private refusal(
+    reason: 'scan-unfinished' | 'history-unreadable' | 'folders-unreadable',
+    message: string,
+    fields: Record<string, unknown> = {}
+  ): Error {
+    this.record('consumption.view-refused', { reason, ...fields });
+    return new Error(message);
   }
 
   rescan(): void {
@@ -346,7 +404,9 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
       try {
         this.hydrate(await this.store.load());
       } catch (error) {
-        console.error('Consumption state load failed; rescanning', error);
+        // Nothing saved could be adopted; the first pass rebuilds from the
+        // harness logs.
+        this.record('consumption.state-load-failed', failureFields(error));
       }
       this.startWatching();
       this.schedulePass(this.initialDelayMs);
@@ -432,7 +492,7 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
       if (this.passAbort || this.disposed) return;
       this.passPromise = this.runPass()
         .catch(error => {
-          console.error('Consumption scan pass failed', error);
+          this.record('consumption.pass-failed', failureFields(error));
         })
         .finally(() => {
           this.passPromise = null;
@@ -456,7 +516,7 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
         const loaded = await this.store.load();
         if (!this.store.blocked) this.hydrate(loaded);
       } catch (error) {
-        console.error('Consumption state reload failed', error);
+        this.record('consumption.state-load-failed', failureFields(error));
       }
     }
     this.phase = this.firstScanComplete ? 'incremental' : 'first-scan';
@@ -482,11 +542,13 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
       }
       const batch = buffer;
       buffer = emptyBuffer();
-      void this.store.append({
-        samples: batch.samples,
-        observations: batch.observations,
-        marks: batch.marks,
-      });
+      unawaited(
+        this.store.append({
+          samples: batch.samples,
+          observations: batch.observations,
+          marks: batch.marks,
+        })
+      );
     };
 
     const sink = {
@@ -571,7 +633,9 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
     };
 
     let aborted = false;
+    let finished = false;
     const emptySources: ConsumptionSourceId[] = [];
+    const incompleteSources: ConsumptionIncompleteSource[] = [];
     const returnedMarks: ConsumptionWatermarks = {};
     try {
       const results = await Promise.all(
@@ -590,24 +654,46 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
         );
         Object.assign(returnedMarks, result.watermarks);
         if (result.aborted) aborted = true;
-        if (result.diagnostics.filesSeen === 0) {
+        if (result.coverage.status === 'incomplete') {
+          // Zero files from a root that could not be read says nothing about
+          // whether the harness is installed.
+          incompleteSources.push({
+            source: adapters[i].source,
+            unreadable: result.coverage.unreadable,
+            truncated: result.coverage.truncated,
+          });
+        } else if (result.diagnostics.filesSeen === 0) {
           emptySources.push(adapters[i].source);
         }
       }
+      finished = true;
     } finally {
       flushBuffer();
       const passDiag = passDiagnostics.value;
       passDiag.duplicatesMerged += corpusDuplicates;
       this.diagnostics = addDiagnostics(this.diagnostics, passDiag);
-      if (aborted || abort.aborted) {
+      if (!finished) {
+        // An adapter threw. What it reached keeps its marks; the pass says
+        // nothing else about the corpus, and `schedulePass` records it.
+        Object.assign(this.watermarks, returnedMarks);
+      } else if (aborted || abort.aborted) {
         // Keep marks for everything that finished; files never reached keep
         // their previous marks, which are already in `this.watermarks`.
         Object.assign(this.watermarks, returnedMarks);
         this.cancelled = true;
       } else {
-        // A completed pass is the authoritative file inventory: replacing the
-        // map lets deleted transcripts' marks fall away.
-        this.watermarks = returnedMarks;
+        if (incompleteSources.length === 0) {
+          // A pass that listed every root in full is the authoritative file
+          // inventory: replacing the map lets deleted transcripts' marks
+          // fall away.
+          this.watermarks = returnedMarks;
+        } else {
+          // Files this pass could not list are not files that are gone.
+          // Their marks stay, so they are not re-read from byte 0 once the
+          // folder reads again.
+          Object.assign(this.watermarks, returnedMarks);
+        }
+        this.noteCoverage(incompleteSources);
         this.emptySources = emptySources;
         this.lastScanAt = new Date(this.now()).toISOString();
         this.corpusBytes = Object.values(this.watermarks).reduce(
@@ -625,7 +711,7 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
       this.passAbort = null;
       this.lastPassEndedMs = this.now();
       this.revision += 1;
-      void this.store.writeMeta(this.meta());
+      unawaited(this.store.writeMeta(this.meta()));
       // The horizon is re-resolved from its owner HERE, after the pass, so a
       // publication anchor recorded since boot narrows a window that started
       // at the ceiling. A narrowing that dropped samples has shrunk the
@@ -635,11 +721,13 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
         this.resolveSampleHorizonMs()
       );
       if (!aborted && (narrowedBy > 0 || this.store.shouldCompact)) {
-        void this.store.compact(
-          this.samples.values(),
-          this.watermarks,
-          this.observations.list(),
-          this.meta()
+        unawaited(
+          this.store.compact(
+            this.samples.values(),
+            this.watermarks,
+            this.observations.list(),
+            this.meta()
+          )
         );
       }
       this.publish();
@@ -647,6 +735,20 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
         this.schedulePass(this.debounceMs);
       }
     }
+  }
+
+  /** Adopt a finished pass's coverage; record it only when it changed. */
+  private noteCoverage(incomplete: ConsumptionIncompleteSource[]): void {
+    const before = JSON.stringify(this.incompleteSources);
+    this.incompleteSources = incomplete;
+    if (JSON.stringify(incomplete) === before) return;
+    if (incomplete.length === 0) {
+      this.record('consumption.scan-complete-again', {});
+      return;
+    }
+    this.record('consumption.scan-incomplete', {
+      sources: incomplete.map(entry => ({ ...entry })),
+    });
   }
 
   /* ---------------------------------------------------------------- */
@@ -718,7 +820,7 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
       try {
         listener(event);
       } catch (error) {
-        console.error('Consumption update listener failed', error);
+        this.record('consumption.listener-failed', failureFields(error));
       }
     }
   }

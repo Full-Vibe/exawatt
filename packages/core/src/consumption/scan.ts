@@ -6,6 +6,7 @@ import { mergeSamples } from './merge';
 import { latestPlanWindows } from './parse-codex';
 import type {
   ConsumptionFileSystem,
+  ConsumptionIncompleteSource,
   ConsumptionScanOptions,
   ConsumptionSourceAdapter,
   ConsumptionWatermarks,
@@ -27,8 +28,13 @@ export interface ConsumptionScan {
   diagnostics: ConsumptionDiagnostics;
   perSource: Record<string, ConsumptionDiagnostics>;
   watermarks: ConsumptionWatermarks;
-  /** Sources that reported zero files. Explicit absence, not silent zero. */
+  /**
+   * Sources whose root was read in full and held zero files. Explicit
+   * absence, not silent zero: a source in `incompleteSources` is never here.
+   */
   emptySources: ConsumptionSourceId[];
+  /** Sources whose root could not be listed in full this scan. */
+  incompleteSources: ConsumptionIncompleteSource[];
   /** Any adapter's pass was aborted; results are valid but partial. */
   aborted: boolean;
 }
@@ -44,6 +50,7 @@ export async function scanConsumption(
   const perSource: Record<string, ConsumptionDiagnostics> = {};
   const watermarks: ConsumptionWatermarks = {};
   const emptySources: ConsumptionSourceId[] = [];
+  const incompleteSources: ConsumptionIncompleteSource[] = [];
   let diagnostics = emptyDiagnostics();
   let aborted = false;
 
@@ -66,7 +73,15 @@ export async function scanConsumption(
     perSource[adapter.source] = result.diagnostics;
     diagnostics = addDiagnostics(diagnostics, result.diagnostics);
     Object.assign(watermarks, result.watermarks);
-    if (result.diagnostics.filesSeen === 0) emptySources.push(adapter.source);
+    if (result.coverage.status === 'incomplete') {
+      incompleteSources.push({
+        source: adapter.source,
+        unreadable: result.coverage.unreadable,
+        truncated: result.coverage.truncated,
+      });
+    } else if (result.diagnostics.filesSeen === 0) {
+      emptySources.push(adapter.source);
+    }
     if (result.aborted) aborted = true;
   }
 
@@ -89,6 +104,7 @@ export async function scanConsumption(
     perSource,
     watermarks,
     emptySources,
+    incompleteSources,
     aborted,
   };
 }

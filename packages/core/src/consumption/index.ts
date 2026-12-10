@@ -92,9 +92,12 @@ export {
 export { DEFAULT_SCAN_CHUNK_BYTES } from './ports';
 export type {
   ConsumptionChunk,
+  ConsumptionCoverage,
   ConsumptionFileProgress,
   ConsumptionFileRef,
   ConsumptionFileSystem,
+  ConsumptionIncompleteSource,
+  ConsumptionListing,
   ConsumptionScanAbort,
   ConsumptionScanOptions,
   ConsumptionScanSink,

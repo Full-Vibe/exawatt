@@ -412,6 +412,7 @@ export async function bootstrapCommandSurface(
           // (BUG-141). `sampleRetentionPolicy` is the one owner both hydrate
           // and compaction consult.
           sampleHorizonMs: sampleRetentionPolicy(),
+          record: deps.mainDiagnostics,
         });
         registerOperatorStatsIPC(
           runtime.consumptionScanner,

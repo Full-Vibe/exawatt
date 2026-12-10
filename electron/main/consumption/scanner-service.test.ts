@@ -13,7 +13,7 @@ import { NodeConsumptionFileSystem } from '@exawatt/core/server';
 import type {
   ConsumptionChunk,
   ConsumptionFileSystem,
-  ConsumptionFileRef,
+  ConsumptionListing,
   ConsumptionUpdatedEvent,
 } from '@exawatt/core';
 import {
@@ -28,6 +28,7 @@ import {
   CLAUDE_DELEGATED_META_JSON,
   CLAUDE_ORDINARY_JSONL,
 } from '../../../packages/core/src/__tests__/consumption-fixtures';
+import { configureJsonStoreDiagnostics } from '../atomic-json-file';
 import { ConsumptionScannerService } from './scanner-service';
 import { ConsumptionStateStore } from './state-store';
 
@@ -522,13 +523,157 @@ describe('saved history that cannot be read (BUG-247)', () => {
   });
 });
 
+describe('a usage folder that cannot be read (BUG-364)', () => {
+  /** `chmod 000` does not stop root, so the case cannot be set up as root. */
+  const asRoot = process.getuid?.() === 0;
+  const project = () => path.join(claudeRoot, '-w-acme');
+  let lockedProject: string | null = null;
+
+  afterEach(async () => {
+    if (lockedProject) await fs.promises.chmod(lockedProject, 0o700);
+    lockedProject = null;
+  });
+
+  /** Counts every read from byte 0, per file. */
+  class FullReadCounter implements ConsumptionFileSystem {
+    private readonly real = new NodeConsumptionFileSystem();
+    readonly fullReads = new Map<string, number>();
+    listFiles(dir: string): Promise<ConsumptionListing> {
+      return this.real.listFiles(dir);
+    }
+    readFrom(
+      p: string,
+      fromByte: number,
+      maxBytes?: number
+    ): Promise<ConsumptionChunk | null> {
+      if (fromByte === 0) {
+        this.fullReads.set(p, (this.fullReads.get(p) ?? 0) + 1);
+      }
+      return this.real.readFrom(p, fromByte, maxBytes);
+    }
+  }
+
+  it.skipIf(asRoot)(
+    'is an incomplete pass: marks kept, harness still installed, view refused',
+    async () => {
+      const recorded: Array<[string, Record<string, unknown> | undefined]> =
+        [];
+      const fileSystem = new FullReadCounter();
+      const service = makeService({
+        fileSystem,
+        record: (event, fields) => recorded.push([event, fields]),
+      });
+      await service.snapshot();
+      await service.settle();
+      const before = (await service.settledSampleView(0)).samples.length;
+      expect(before).toBeGreaterThan(0);
+
+      lockedProject = project();
+      await fs.promises.chmod(lockedProject, 0o000);
+      service.rescan();
+      await service.settle();
+
+      const during = await service.snapshot();
+      expect(during.incompleteSources).toEqual([
+        { source: 'claude-code', unreadable: 1, truncated: false },
+      ]);
+      // Zero files listed is not "Claude Code is not installed".
+      expect(during.emptySources).not.toContain('claude-code');
+      await expect(service.settledSampleView(0)).rejects.toThrow(
+        /could not be read completely/
+      );
+      expect(recorded).toContainEqual([
+        'consumption.scan-incomplete',
+        {
+          sources: [
+            { source: 'claude-code', unreadable: 1, truncated: false },
+          ],
+        },
+      ]);
+      expect(recorded).toContainEqual([
+        'consumption.view-refused',
+        { reason: 'folders-unreadable', sources: ['claude-code'] },
+      ]);
+
+      await fs.promises.chmod(lockedProject, 0o700);
+      service.rescan();
+      await service.settle();
+
+      expect((await service.snapshot()).incompleteSources).toEqual([]);
+      expect((await service.settledSampleView(0)).samples).toHaveLength(
+        before
+      );
+      expect(recorded.map(([event]) => event)).toContain(
+        'consumption.scan-complete-again'
+      );
+      // The marks survived the unreadable pass: nothing was read twice.
+      const transcript = path.join(project(), 'sess-claude-1.jsonl');
+      expect(fileSystem.fullReads.get(transcript)).toBe(1);
+    }
+  );
+
+  it('reports a listing the file cap cut short, and still serves the view', async () => {
+    const recorded: Array<[string, Record<string, unknown> | undefined]> = [];
+    const service = makeService({
+      fileSystem: new NodeConsumptionFileSystem({ maxFiles: 1 }),
+      record: (event, fields) => recorded.push([event, fields]),
+    });
+    await service.snapshot();
+    await service.settle();
+
+    const snapshot = await service.snapshot();
+    expect(snapshot.incompleteSources).toContainEqual({
+      source: 'claude-code',
+      unreadable: 0,
+      truncated: true,
+    });
+    expect(recorded.map(([event]) => event)).toContain(
+      'consumption.scan-incomplete'
+    );
+    await expect(service.settledSampleView(0)).resolves.toBeDefined();
+  });
+});
+
+describe('a state write that fails (BUG-364)', () => {
+  afterEach(() => {
+    configureJsonStoreDiagnostics(() => {});
+  });
+
+  it('leaves a line, once, and the pass still finishes', async () => {
+    const recorded: Array<[string, Record<string, unknown>]> = [];
+    configureJsonStoreDiagnostics((event, fields) =>
+      recorded.push([event, fields ?? {}])
+    );
+    // The state directory's place is taken by a file: nothing can be saved.
+    await fs.promises.writeFile(stateDir, 'not a directory');
+    const service = makeService();
+    await service.snapshot();
+    await service.settle();
+    service.rescan();
+    await service.settle();
+
+    expect((await service.snapshot()).scanState.firstScanComplete).toBe(true);
+    const failures = recorded.filter(
+      ([event]) => event === 'store.write-failed'
+    );
+    expect(failures.map(([, fields]) => fields.write).sort()).toEqual([
+      'append',
+      'meta',
+    ]);
+    for (const [, fields] of failures) {
+      expect(typeof fields.code).toBe('string');
+      expect(Object.keys(fields).sort()).toEqual(['code', 'store', 'write']);
+    }
+  });
+});
+
 describe('cancellation', () => {
   /** Wraps the real filesystem with a delay per read, so a pass is slow
    *  enough to cancel deterministically. */
   class SlowFileSystem implements ConsumptionFileSystem {
     private readonly real = new NodeConsumptionFileSystem();
     constructor(private readonly delayMs: number) {}
-    listFiles(dir: string): Promise<ConsumptionFileRef[]> {
+    listFiles(dir: string): Promise<ConsumptionListing> {
       return this.real.listFiles(dir);
     }
     async readFrom(
@@ -598,7 +743,7 @@ describe('state saved before BUG-249', () => {
   class CountingFileSystem implements ConsumptionFileSystem {
     private readonly real = new NodeConsumptionFileSystem();
     readonly fullReads = new Map<string, number>();
-    listFiles(dir: string): Promise<ConsumptionFileRef[]> {
+    listFiles(dir: string): Promise<ConsumptionListing> {
       return this.real.listFiles(dir);
     }
     readFrom(

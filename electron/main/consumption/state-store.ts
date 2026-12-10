@@ -183,6 +183,9 @@ export interface ConsumptionStateStoreOptions {
   sampleHorizonMs?: number | (() => number);
 }
 
+/** The three writes the store makes; named in a failure's record. */
+type ConsumptionWrite = 'append' | 'meta' | 'compact';
+
 export interface ConsumptionAppendBatch {
   /** Post-merge sample values touched by this batch. */
   samples: ConsumptionSample[];
@@ -325,6 +328,8 @@ export class ConsumptionStateStore {
    */
   private unreadable: ConfigFileUnreadableCause | null = null;
   private readonly watch: UnreadableStateWatch;
+  /** Writes whose latest attempt failed, by error code. */
+  private readonly failing = new Map<ConsumptionWrite, string>();
 
   constructor(
     private readonly dir: string,
@@ -590,7 +595,7 @@ export class ConsumptionStateStore {
     }
     const buffer = lines.join('\n') + '\n';
     this.appendedBytes += Buffer.byteLength(buffer, 'utf8');
-    return this.enqueue(async () => {
+    return this.enqueue('append', async () => {
       await this.ensureDir();
       await fs.promises.appendFile(this.logPath, buffer, {
         encoding: 'utf8',
@@ -602,7 +607,7 @@ export class ConsumptionStateStore {
   /** Atomic meta replace. */
   writeMeta(meta: ConsumptionScanMetaV1): Promise<void> {
     if (this.unreadable) return Promise.resolve();
-    return this.enqueue(async () => {
+    return this.enqueue('meta', async () => {
       await this.ensureDir();
       await this.atomicReplace(
         this.metaPath,
@@ -628,7 +633,7 @@ export class ConsumptionStateStore {
     meta: ConsumptionScanMetaV1
   ): Promise<void> {
     if (this.unreadable) return Promise.resolve();
-    return this.enqueue(async () => {
+    return this.enqueue('compact', async () => {
       await this.ensureDir();
       const temporary = `${this.logPath}.tmp-${process.pid}-${++this.temporarySequence}`;
       const stream = fs.createWriteStream(temporary, {
@@ -676,11 +681,32 @@ export class ConsumptionStateStore {
     await this.operationTail;
   }
 
-  private enqueue(operation: () => Promise<void>): Promise<void> {
+  /**
+   * Runs one write after the ones before it. A write that fails is recorded
+   * here, by error code and never by message (a message can carry a path),
+   * so it leaves a line whether or not the caller waits on it (BUG-364). A
+   * run of the same failure records once, and the write that succeeds after
+   * it records the recovery. The returned promise still rejects for a caller
+   * that needs to know.
+   */
+  private enqueue(
+    write: ConsumptionWrite,
+    operation: () => Promise<void>
+  ): Promise<void> {
     const chained = this.operationTail.then(operation);
-    this.operationTail = chained.catch(error => {
-      console.error('Consumption state write failed', error);
-    });
+    const store = write === 'meta' ? META_FILE : LOG_FILE;
+    this.operationTail = chained.then(
+      () => {
+        if (!this.failing.delete(write)) return;
+        recordStoreDiagnostic('store.write-recovered', { store, write });
+      },
+      error => {
+        const code = errorCode(error);
+        if (this.failing.get(write) === code) return;
+        this.failing.set(write, code);
+        recordStoreDiagnostic('store.write-failed', { store, write, code });
+      }
+    );
     return chained;
   }
 

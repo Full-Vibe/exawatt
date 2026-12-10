@@ -13,6 +13,7 @@ import type {
   ConsumptionChunk,
   ConsumptionFileRef,
   ConsumptionFileSystem,
+  ConsumptionListing,
   ConsumptionScanSink,
   ConsumptionSourceAdapter,
   ConsumptionWatermark,
@@ -45,14 +46,20 @@ class BoundedMemoryFileSystem implements ConsumptionFileSystem {
     this.files = { ...this.files, [path]: content };
   }
 
-  async listFiles(root: string): Promise<ConsumptionFileRef[]> {
-    return Object.entries(this.files)
+  async listFiles(root: string): Promise<ConsumptionListing> {
+    const files = Object.entries(this.files)
       .filter(([path]) => path.startsWith(root))
       .map(([path, content], index) => ({
         path,
         size: Buffer.byteLength(content, 'utf8'),
         mtimeMs: 1_000 + index,
       }));
+    // An in-memory tree has no empty directories: no path under the root is
+    // a root that does not exist.
+    return {
+      files,
+      coverage: { status: files.length > 0 ? 'complete' : 'missing' },
+    };
   }
 
   async readFrom(
@@ -550,6 +557,7 @@ describe('scanConsumption window observations', () => {
         },
         watermarks: {},
         aborted: false,
+        coverage: { status: 'complete' },
       }),
     };
 

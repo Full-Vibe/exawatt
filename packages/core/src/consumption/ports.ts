@@ -33,9 +33,41 @@ export interface ConsumptionChunk {
   toByte: number;
 }
 
+/**
+ * How much of a corpus root a listing covers. A listing that could not read
+ * part of the tree is NOT the same answer as a tree with nothing in it
+ * (BUG-364): the first says nothing about what is there.
+ *
+ * - `complete`: every directory under the root was read and every candidate
+ *   file is listed.
+ * - `missing`: the root does not exist. The harness is not installed.
+ * - `incomplete`: `files` holds what could be listed, and that is not all of
+ *   it. `unreadable` counts directories and files that exist and could not be
+ *   read; `truncated` says the file cap cut the listing short.
+ */
+export type ConsumptionCoverage =
+  | { status: 'complete' }
+  | { status: 'missing' }
+  | { status: 'incomplete'; unreadable: number; truncated: boolean };
+
+/** One source whose root could not be listed in full, and how. */
+export interface ConsumptionIncompleteSource {
+  source: ConsumptionSourceId;
+  /** Directories and files that exist and could not be read. */
+  unreadable: number;
+  /** The file cap cut the listing short. */
+  truncated: boolean;
+}
+
+export interface ConsumptionListing {
+  files: ConsumptionFileRef[];
+  coverage: ConsumptionCoverage;
+}
+
 export interface ConsumptionFileSystem {
-  /** Every candidate file under `root`, recursively. Missing root -> []. */
-  listFiles(root: string): Promise<ConsumptionFileRef[]>;
+  /** Every candidate file under `root`, recursively, and how much of the
+   *  tree that is. Must not throw: what could not be read is `coverage`. */
+  listFiles(root: string): Promise<ConsumptionListing>;
   /**
    * Read `path` from `fromByte`, to EOF or for at most `maxBytes` when given.
    * A bounded read may end mid-line or even mid-UTF-8-sequence; callers only
@@ -160,6 +192,12 @@ export interface ConsumptionSourceScan extends ConsumptionScanResult {
   windowObservations: PlanWindow[];
   /** The pass was aborted via `signal`. Partial results are still valid. */
   aborted: boolean;
+  /**
+   * How much of the source's root this pass could list. Anything but
+   * `complete` or `missing` means `watermarks` is not the file inventory and
+   * zero files is not "nothing there".
+   */
+  coverage: ConsumptionCoverage;
 }
 
 export interface ConsumptionSourceAdapter {
