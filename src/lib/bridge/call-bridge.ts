@@ -68,6 +68,12 @@ export async function callBridge<T>(
   label: string,
   call: () => Promise<T>
 ): Promise<BridgeOutcome<T>> {
+  const outcome = await settle(call);
+  if (outcome.status === 'failed') reportFailure(label);
+  return outcome;
+}
+
+async function settle<T>(call: () => Promise<T>): Promise<BridgeOutcome<T>> {
   try {
     return { status: 'answered', value: await call() };
   } catch (error) {
@@ -80,7 +86,33 @@ export async function callBridge<T>(
       // An arbitrary rejection may have a throwing accessor or no toString.
       message = 'The request failed. Try again.';
     }
-    reportFailure(label);
     return { status: 'failed', error, message };
   }
+}
+
+/** Only fixed labels, never paths, Project or Session ids. */
+const failedReads = new Set<string>();
+
+/**
+ * A repeating read has the same outcomes as callBridge. Report only its
+ * first failure until an answer restores it. Preload owns timeouts. On a
+ * bad outcome keep the last good view and retry instead of substituting
+ * an empty answer.
+ */
+export async function readBridge<T>(
+  label: string,
+  call: () => Promise<T>
+): Promise<BridgeOutcome<T>> {
+  const outcome = await settle(call);
+  if (outcome.status === 'answered') {
+    failedReads.delete(label);
+  } else if (outcome.status === 'failed' && !failedReads.has(label)) {
+    failedReads.add(label);
+    reportFailure(label);
+  }
+  return outcome;
+}
+
+export function resetBridgeReadsForTests(): void {
+  failedReads.clear();
 }

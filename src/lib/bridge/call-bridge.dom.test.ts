@@ -5,7 +5,11 @@ import {
   removeBridgeDouble,
   unansweredBridgeCall,
 } from '@/test-support/desktop-bridge-double';
-import { callBridge } from './call-bridge';
+import {
+  callBridge,
+  readBridge,
+  resetBridgeReadsForTests,
+} from './call-bridge';
 
 function bridge(
   spec: Omit<Parameters<typeof installBridgeDouble>[0], 'app'> = {}
@@ -26,6 +30,7 @@ function bridge(
 
 afterEach(() => {
   removeBridgeDouble();
+  resetBridgeReadsForTests();
   vi.useRealTimers();
 });
 
@@ -129,5 +134,71 @@ describe('callBridge', () => {
     await expect(
       callBridge('pty.list', () => Promise.reject(new Error('no bridge')))
     ).resolves.toMatchObject({ status: 'failed', message: 'no bridge' });
+  });
+});
+
+describe('readBridge', () => {
+  it('reports a run of failed reads once, until it recovers', async () => {
+    let answers = false;
+    const reports = bridge({
+      pty: {
+        list: () =>
+          answers ? Promise.resolve([]) : Promise.reject(new Error('down')),
+      },
+    });
+    const poll = () => readBridge('pty.list', () => window.electron!.pty.list());
+
+    expect((await poll()).status).toBe('failed');
+    expect((await poll()).status).toBe('failed');
+    expect((await poll()).status).toBe('failed');
+    expect(reports).toHaveLength(1);
+    expect(reports).toEqual([{ label: 'pty.list' }]);
+
+    answers = true;
+    expect(await poll()).toEqual({ status: 'answered', value: [] });
+    expect(reports).toHaveLength(1);
+
+    // A healthy read says nothing, and a new run is reported again.
+    await poll();
+    expect(reports).toHaveLength(1);
+    answers = false;
+    await poll();
+    expect(reports).toHaveLength(2);
+  });
+
+  it('keeps each label to its own run', async () => {
+    const reports = bridge({
+      pty: {
+        list: () => Promise.reject(new Error('down')),
+        closedSessions: () => Promise.reject(new Error('down')),
+      },
+    });
+    await readBridge('pty.list', () => window.electron!.pty.list());
+    await readBridge('pty.closedSessions', () =>
+      window.electron!.pty.closedSessions()
+    );
+    await readBridge('pty.list', () => window.electron!.pty.list());
+    expect(reports.map(report => report.label)).toEqual([
+      expect.stringContaining('pty.list'),
+      expect.stringContaining('pty.closedSessions'),
+    ]);
+  });
+
+  it('gives a poll main never answers the unanswered outcome on every tick without duplicating preload reports', async () => {
+    vi.useFakeTimers();
+    const reports = bridge({
+      workspace: { load: unansweredBridgeCall('workspace:load', 1_000) },
+    });
+    const outcomes: string[] = [];
+    const tick = () =>
+      void readBridge('workspace.load', () =>
+        window.electron!.workspace.load()
+      ).then(outcome => outcomes.push(outcome.status));
+    tick();
+    await vi.advanceTimersByTimeAsync(500);
+    tick();
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(outcomes).toEqual(['unanswered', 'unanswered']);
+    expect(reports).toEqual([]);
   });
 });
