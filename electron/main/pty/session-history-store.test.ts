@@ -3,17 +3,77 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { transientAllocationAsync } from '../cost.test-support';
-import { SessionHistoryStore } from './session-history-store';
+import type { DiagnosticFields } from '../diagnostics-log';
+import {
+  SessionHistoryFlushError,
+  SessionHistoryStore,
+} from './session-history-store';
 import { TranscriptWindow } from './transcript-window';
+
+// The quarantine move is the shared owner's. It runs for real here; one test
+// makes it fail the way the real one does (an errno error, the file where it
+// was) to prove nothing is written over bytes that could not be moved.
+const quarantine = vi.hoisted(() => ({ refuse: false }));
+vi.mock('../atomic-json-file', async importOriginal => {
+  const actual = await importOriginal<typeof import('../atomic-json-file')>();
+  return {
+    ...actual,
+    setAsideDamagedFile: (file: string, recoveryFile?: string) => {
+      if (quarantine.refuse) {
+        throw Object.assign(new Error('EACCES: permission denied, rename'), {
+          code: 'EACCES',
+        });
+      }
+      return actual.setAsideDamagedFile(file, recoveryFile);
+    },
+  };
+});
 
 const roots: string[] = [];
 
-async function store(): Promise<{ root: string; value: SessionHistoryStore }> {
+interface Recorded {
+  event: string;
+  fields: DiagnosticFields;
+}
+
+async function store(flushDelayMs = 1): Promise<{
+  root: string;
+  value: SessionHistoryStore;
+  recorded: Recorded[];
+  /** A second store over the same directory: the next launch. */
+  reopen: () => SessionHistoryStore;
+}> {
   const root = await fs.promises.mkdtemp(
     path.join(os.tmpdir(), 'exawatt-history-')
   );
   roots.push(root);
-  return { root, value: new SessionHistoryStore(root, 1) };
+  const recorded: Recorded[] = [];
+  const record = (event: string, fields: DiagnosticFields = {}) => {
+    recorded.push({ event, fields });
+  };
+  return {
+    root,
+    value: new SessionHistoryStore(root, flushDelayMs, record),
+    recorded,
+    reopen: () => new SessionHistoryStore(root, flushDelayMs, record),
+  };
+}
+
+/** The window a relaunch builds from what the store read back. */
+function resumed(read: { text: string; cursor: number }): TranscriptWindow {
+  const window = new TranscriptWindow(4_000_000);
+  window.seed(read.text, read.cursor);
+  return window;
+}
+
+/** The files a Session's damaged history was moved to, by what they held. */
+async function setAside(root: string, prefix: string): Promise<string[]> {
+  const names = (await fs.promises.readdir(root)).filter(
+    name => name.startsWith(prefix) && name.includes('.corrupt-')
+  );
+  return Promise.all(
+    names.map(name => fs.promises.readFile(path.join(root, name), 'utf8'))
+  );
 }
 
 /** A live transcript, which is what the store now persists from. */
@@ -24,6 +84,7 @@ function live(text = '', limit = 4_000_000): TranscriptWindow {
 }
 
 afterEach(async () => {
+  quarantine.refuse = false;
   await Promise.all(
     roots
       .splice(0)
@@ -38,10 +99,10 @@ describe('SessionHistoryStore', () => {
     await value.flush();
 
     await expect(value.load('tab-one')).resolves.toEqual({
+      status: 'ok',
       text: 'prior output\n',
       cursor: 13,
       updatedAt: 42,
-      corrupt: false,
     });
     expect((await fs.promises.stat(root)).mode & 0o777).toBe(0o700);
     expect(
@@ -61,7 +122,7 @@ describe('SessionHistoryStore', () => {
     value.queue('tab-one', window, 2);
     await flushing;
     await value.flush();
-    expect((await value.load('tab-one')).text).toBe('onetwo');
+    expect(await value.load('tab-one')).toMatchObject({ text: 'onetwo' });
   });
 
   it('serializes overlapping flushes onto one consistent file', async () => {
@@ -99,7 +160,7 @@ describe('SessionHistoryStore', () => {
       // The store no longer holds a copy of any Session's transcript, so a
       // stale snapshot cannot exist to win the race; ordering is all that is
       // left to prove.
-      expect((await value.load('tab-one')).text).toBe('oldnew');
+      expect(await value.load('tab-one')).toMatchObject({ text: 'oldnew' });
       expect(
         (await fs.promises.readdir(root)).some(name => name.includes('.tmp-'))
       ).toBe(false);
@@ -134,7 +195,7 @@ describe('SessionHistoryStore', () => {
       release();
       await Promise.all([flushing, deleting]);
       expect(await fs.promises.readdir(root)).not.toContain('tab-one.json');
-      expect((await value.load('tab-one')).text).toBe('');
+      expect(await value.load('tab-one')).toEqual({ status: 'absent' });
     } finally {
       rename.mockRestore();
     }
@@ -194,10 +255,11 @@ describe('SessionHistoryStore', () => {
     value.queue('busy', window, 3);
     await value.flush();
 
-    const reloaded = await value.load('busy');
-    expect(reloaded.corrupt).toBe(false);
-    expect(reloaded.cursor).toBe(window.cursor);
-    expect(reloaded.text).toBe(window.text());
+    expect(await value.load('busy')).toMatchObject({
+      status: 'ok',
+      cursor: window.cursor,
+      text: window.text(),
+    });
   });
 
   it('round-trips a long trimmed transcript through snapshot and journal', async () => {
@@ -226,14 +288,15 @@ describe('SessionHistoryStore', () => {
       }
       await value.flush();
     }
-    const reloaded = await value.load('noisy');
-    expect(reloaded.corrupt).toBe(false);
     // Saturated and trimmed many times over: the head sits just after a
     // newline, so retention lands a little under the limit rather than on it.
     expect(window.length).toBeGreaterThan(limit - 4096);
     expect(window.length).toBeLessThanOrEqual(limit);
-    expect(reloaded.cursor).toBe(window.cursor);
-    expect(reloaded.text).toBe(window.text());
+    expect(await value.load('noisy')).toMatchObject({
+      status: 'ok',
+      cursor: window.cursor,
+      text: window.text(),
+    });
   });
 
   it('rewrites the snapshot when the live transcript is not a continuation', async () => {
@@ -249,7 +312,7 @@ describe('SessionHistoryStore', () => {
     });
   });
 
-  it('isolates malformed records and deletes only the selected Session', async () => {
+  it('sets damaged history aside and never writes over it', async () => {
     const { root, value } = await store();
     await value.initialize();
     await fs.promises.writeFile(path.join(root, 'broken.json'), '{nope', {
@@ -258,11 +321,110 @@ describe('SessionHistoryStore', () => {
     value.queue('healthy', live('ok'), 1);
     await value.flush();
 
-    expect((await value.load('broken')).corrupt).toBe(true);
-    expect((await value.load('healthy')).text).toBe('ok');
+    // Unreadable is its own answer, and stays one for the rest of the run.
+    expect(await value.load('broken')).toEqual({ status: 'unreadable' });
+    expect(await value.load('broken')).toEqual({ status: 'unreadable' });
+    expect(await setAside(root, 'broken.json')).toEqual(['{nope']);
+    expect(await value.load('healthy')).toMatchObject({ text: 'ok' });
+
+    // The Session runs on: its new output is saved beside the damaged bytes.
+    value.queue('broken', live('after the damage\n'), 2);
+    await value.flush();
+    expect(await value.load('broken')).toMatchObject({
+      status: 'ok',
+      text: 'after the damage\n',
+    });
+    expect(await setAside(root, 'broken.json')).toEqual(['{nope']);
+
     await value.delete('healthy');
-    expect((await value.load('healthy')).text).toBe('');
-    expect((await value.load('broken')).corrupt).toBe(true);
+    expect(await value.load('healthy')).toEqual({ status: 'absent' });
+    expect(await value.load('broken')).toMatchObject({ status: 'ok' });
+  });
+
+  it('sets a damaged snapshot aside together with the journal that continued it', async () => {
+    const { root, value, reopen } = await store();
+    const window = live('first\n');
+    value.queue('tab', window, 1);
+    await value.flush();
+    window.append('second\n');
+    value.queue('tab', window, 2);
+    await value.flush();
+    const journal = await fs.promises.readFile(
+      path.join(root, 'tab.journal'),
+      'utf8'
+    );
+    await fs.promises.writeFile(path.join(root, 'tab.json'), '{"v":1,"te');
+
+    const relaunched = reopen();
+    expect(await relaunched.load('tab')).toEqual({ status: 'unreadable' });
+    expect(await setAside(root, 'tab.json')).toEqual(['{"v":1,"te']);
+    expect(await setAside(root, 'tab.journal')).toEqual([journal]);
+  });
+
+  it.skipIf(process.getuid?.() === 0)(
+    'never replaces history the operating system would not read',
+    async () => {
+      const { root, value, recorded, reopen } = await store();
+      value.queue('tab', live('irreplaceable\n'), 1);
+      await value.flush();
+      const snapshot = path.join(root, 'tab.json');
+      const saved = await fs.promises.readFile(snapshot, 'utf8');
+      await fs.promises.chmod(snapshot, 0o000);
+
+      const relaunched = reopen();
+      expect(await relaunched.load('tab')).toEqual({ status: 'unreadable' });
+      // The read alone moves nothing: a later read may succeed.
+      expect(await fs.promises.readdir(root)).toEqual(['tab.json']);
+
+      // The Session starts with no scrollback and produces output. While the
+      // old bytes cannot be moved, nothing is written and the output waits.
+      const window = live('new run\n');
+      quarantine.refuse = true;
+      relaunched.queue('tab', window, 2);
+      await expect(relaunched.flush()).rejects.toBeInstanceOf(
+        SessionHistoryFlushError
+      );
+      expect(await fs.promises.readdir(root)).toEqual(['tab.json']);
+
+      // Once they can be moved they are kept whole, and the wait ends.
+      quarantine.refuse = false;
+      await relaunched.flush();
+      const [aside] = (await fs.promises.readdir(root)).filter(name =>
+        name.includes('.corrupt-')
+      );
+      await fs.promises.chmod(path.join(root, aside), 0o600);
+      expect(await setAside(root, 'tab.json')).toEqual([saved]);
+      expect(await relaunched.load('tab')).toMatchObject({
+        status: 'ok',
+        text: 'new run\n',
+      });
+      expect(recorded.map(entry => entry.event)).toEqual(
+        expect.arrayContaining([
+          'session-history.unreadable',
+          'session-history.flush-failed',
+          'session-history.set-aside',
+          'session-history.flush-recovered',
+        ])
+      );
+    }
+  );
+
+  it('answers unreadable for a journal with no snapshot to continue', async () => {
+    const { root, value } = await store();
+    await value.initialize();
+    const orphan = `${JSON.stringify({
+      v: 1,
+      fromCursor: 40,
+      cursor: 44,
+      retainedLength: 44,
+      text: 'tail',
+      updatedAt: 3,
+    })}\n`;
+    await fs.promises.writeFile(path.join(root, 'tab.journal'), orphan);
+    expect(await value.load('tab')).toEqual({ status: 'unreadable' });
+    expect(
+      await fs.promises.readFile(path.join(root, 'tab.journal'), 'utf8')
+    ).toBe(orphan);
   });
 
   it('rejects path-like Session IDs', async () => {
@@ -270,6 +432,213 @@ describe('SessionHistoryStore', () => {
     await expect(value.load('../escape')).rejects.toThrow(
       'Invalid durable Session ID'
     );
+  });
+});
+
+// ── BUG-358: a journal that tore or went bad costs the records after the
+// damage, never the history before it, and never the output that follows.
+describe('a damaged journal', () => {
+  /** A Session with a snapshot and two journal records, as a crash left it. */
+  async function journalled() {
+    const made = await store();
+    const window = live('snapshot\n');
+    made.value.queue('tab', window, 1);
+    await made.value.flush();
+    for (const line of ['one\n', 'two\n']) {
+      window.append(line);
+      made.value.queue('tab', window, 2);
+      await made.value.flush();
+    }
+    return { ...made, journal: path.join(made.root, 'tab.journal') };
+  }
+
+  it('drops an append that never completed and keeps journalling after it', async () => {
+    const { journal, reopen } = await journalled();
+    // The process died part-way through an append: no newline.
+    await fs.promises.appendFile(journal, '{"v":1,"fromCursor":17,"cur');
+
+    const relaunched = reopen();
+    const read = await relaunched.load('tab');
+    expect(read).toMatchObject({ status: 'ok', text: 'snapshot\none\ntwo\n' });
+    if (read.status !== 'ok') return;
+
+    const window = resumed(read);
+    window.append('three\n');
+    relaunched.queue('tab', window, 3);
+    await relaunched.flush();
+
+    // The next launch reads every record, the new one included.
+    expect(await reopen().load('tab')).toMatchObject({
+      status: 'ok',
+      text: 'snapshot\none\ntwo\nthree\n',
+      cursor: window.cursor,
+    });
+  });
+
+  it('replays up to the first bad record and keeps the damaged journal whole', async () => {
+    const { journal, reopen, root } = await journalled();
+    const [first, second] = (await fs.promises.readFile(journal, 'utf8'))
+      .split('\n')
+      .filter(Boolean);
+    const damaged = `${first}\n{"v":1,"fromCursor":"glued\n${second}\n`;
+    await fs.promises.writeFile(journal, damaged);
+
+    const relaunched = reopen();
+    const read = await relaunched.load('tab');
+    expect(read).toMatchObject({ status: 'ok', text: 'snapshot\none\n' });
+    if (read.status !== 'ok') return;
+    // Reading moves nothing: the Session may never run again.
+    expect(await fs.promises.readFile(journal, 'utf8')).toBe(damaged);
+
+    const window = resumed(read);
+    window.append('after\n');
+    relaunched.queue('tab', window, 3);
+    await relaunched.flush();
+
+    expect(await setAside(root, 'tab.journal')).toEqual([damaged]);
+    expect(await reopen().load('tab')).toMatchObject({
+      status: 'ok',
+      text: 'snapshot\none\nafter\n',
+      cursor: window.cursor,
+    });
+  });
+});
+
+// ── BUG-358: output that could not be saved is still owed.
+describe('a failed save', () => {
+  function diskFull(): Error {
+    return Object.assign(new Error('ENOSPC: no space left on device, write'), {
+      code: 'ENOSPC',
+    });
+  }
+
+  it('stays queued, so asking again saves it', async () => {
+    const { value, recorded } = await store();
+    const window = live('saved\n');
+    value.queue('tab', window, 1);
+    await value.flush();
+
+    const appendFile = vi
+      .spyOn(fs.promises, 'appendFile')
+      .mockRejectedValueOnce(diskFull());
+    try {
+      window.append('owed\n');
+      value.queue('tab', window, 2);
+      await expect(value.flush()).rejects.toBeInstanceOf(
+        SessionHistoryFlushError
+      );
+      // Nothing new is queued; the Session is idle. The retry is the store's.
+      await value.flush();
+    } finally {
+      appendFile.mockRestore();
+    }
+    expect(await value.load('tab')).toMatchObject({ text: 'saved\nowed\n' });
+    expect(recorded).toEqual([
+      {
+        event: 'session-history.flush-failed',
+        fields: { sessionId: 'tab', code: 'ENOSPC', attempt: 1 },
+      },
+      {
+        event: 'session-history.flush-recovered',
+        fields: { sessionId: 'tab', attempts: 1 },
+      },
+    ]);
+  });
+
+  it('is retried by the store itself, without another caller', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const { value, recorded, reopen } = await store();
+    const appendFile = vi.spyOn(fs.promises, 'appendFile');
+    try {
+      const window = live('saved\n');
+      value.queue('tab', window, 1);
+      await value.flush();
+
+      appendFile.mockRejectedValueOnce(diskFull());
+      window.append('owed\n');
+      value.queue('tab', window, 2);
+      const settled = (event: string) =>
+        vi.waitFor(() =>
+          expect(recorded.map(entry => entry.event)).toContain(event)
+        );
+      // The flush timer fires, the save fails, and the retry is scheduled.
+      await vi.advanceTimersByTimeAsync(1);
+      await settled('session-history.flush-failed');
+      await vi.advanceTimersByTimeAsync(60_000);
+      await settled('session-history.flush-recovered');
+      expect(await reopen().load('tab')).toMatchObject({
+        text: 'saved\nowed\n',
+      });
+    } finally {
+      appendFile.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not hold back the Sessions that can be saved', async () => {
+    const { value } = await store();
+    const stuck = live('stuck\n');
+    const fine = live('fine\n');
+    value.queue('stuck', stuck, 1);
+    value.queue('fine', fine, 1);
+    await value.flush();
+
+    const original = fs.promises.appendFile.bind(fs.promises);
+    const appendFile = vi
+      .spyOn(fs.promises, 'appendFile')
+      .mockImplementation(async (...args) => {
+        if (String(args[0]).endsWith('stuck.journal')) throw diskFull();
+        return original(...(args as Parameters<typeof original>));
+      });
+    try {
+      stuck.append('more\n');
+      fine.append('more\n');
+      value.queue('stuck', stuck, 2);
+      value.queue('fine', fine, 2);
+      await expect(value.flush()).rejects.toMatchObject({ unsaved: 1 });
+      expect(await value.load('fine')).toMatchObject({ text: 'fine\nmore\n' });
+    } finally {
+      appendFile.mockRestore();
+    }
+    await value.flush();
+    expect(await value.load('stuck')).toMatchObject({ text: 'stuck\nmore\n' });
+  });
+});
+
+describe('a deleted Session', () => {
+  it('is saved again when the same Session starts over', async () => {
+    const { value, reopen } = await store();
+    value.queue('tab', live('first life\n'), 1);
+    await value.flush();
+    await value.delete('tab');
+
+    value.queue('tab', live('second life\n'), 2);
+    await value.flush();
+    expect(await reopen().load('tab')).toMatchObject({
+      status: 'ok',
+      text: 'second life\n',
+    });
+  });
+});
+
+describe('a read inside the flush delay', () => {
+  it('answers with the output that is queued, not the older file', async () => {
+    // A long delay: nothing here is saved by the timer.
+    const { value } = await store(60_000);
+    const window = new TranscriptWindow(4_000_000);
+    window.append('saved\r\n');
+    value.queue('session-a', window, 1);
+    await value.flush();
+    window.append('printed since the last save\r\n');
+    value.queue('session-a', window, 2);
+
+    expect(await value.load('session-a')).toEqual({
+      status: 'ok',
+      text: 'saved\r\nprinted since the last save\r\n',
+      cursor: window.cursor,
+      updatedAt: 2,
+    });
+    await value.flush();
   });
 });
 
@@ -305,8 +674,8 @@ describe('history metadata and per-Session serialization', () => {
       value.load('slow'),
       value.load('quick'),
     ]);
-    expect(slow.text).toHaveLength(400_000);
-    expect(quick.text).toBe('ok');
+    expect(slow).toMatchObject({ text: 'y'.repeat(400_000) });
+    expect(quick).toMatchObject({ text: 'ok' });
   });
 });
 
@@ -366,10 +735,10 @@ describe('journal replay cost', () => {
     const expectedMany = await journal(root, 'many', 4_000, bytes / 4_000);
 
     const few = await transientAllocationAsync(async () => {
-      expect((await value.load('few')).text).toBe(expectedFew);
+      expect(await value.load('few')).toMatchObject({ text: expectedFew });
     });
     const many = await transientAllocationAsync(async () => {
-      expect((await value.load('many')).text).toBe(expectedMany);
+      expect(await value.load('many')).toMatchObject({ text: expectedMany });
     });
 
     // Same delta bytes, 80x the records. The string representation copied the
