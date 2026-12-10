@@ -1,7 +1,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import {
   AGENT_HARNESSES,
   BUS_MAX_RECIPIENTS,
@@ -10,6 +10,7 @@ import {
   type BusSendResult,
   type BusSender,
   type DeliveryEvent,
+  type DeliveryResult,
   type MessageRecord,
   type TurnInitiator,
 } from '@exawatt/core';
@@ -121,7 +122,13 @@ function world(
   doors: Partial<Record<AgentHarness, BusDoors>>,
   states: Record<string, RecipientState> = {},
   wrapStore: (store: BusStore) => BusStore = store => store,
-  replyDoorOf: (target: BusTarget) => BusReplyDoor | undefined = () => undefined
+  replyDoorOf: (target: BusTarget) => BusReplyDoor | undefined = () =>
+    undefined,
+  deadlines?: {
+    deliveryMs?: number;
+    ledgerMs?: number;
+    slowHandoverMs?: number;
+  }
 ) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bus-dispatch-'));
   roots.push(root);
@@ -129,6 +136,8 @@ function world(
   const live = recipients(states);
   const terminal = recordingTerminal(true);
   const pushed: MessageRecord[] = [];
+  /** What reached `logs/main.jsonl`. */
+  const recorded: Array<[string, Record<string, unknown> | undefined]> = [];
   /** What the turn truth was told, in order, with every door's hand-over:
    *  `expect <pty> <initiator>` and `door <pty>`. */
   const turns: string[] = [];
@@ -141,7 +150,12 @@ function world(
     replyDoorOf,
     contextFor: () => ({
       terminal: terminal.door,
-      runSourceCommand: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+      runSourceCommand: async () => ({
+        kind: 'exited',
+        exitCode: 0,
+        stdout: '',
+        stderr: '',
+      }),
       sourceEnvironment: async () => ({}),
     }),
     harnessLabel: harness =>
@@ -156,9 +170,11 @@ function world(
       return () => turns.push(`withdraw ${ptyId} ${who}`);
     },
     onRecord: record => pushed.push(record),
+    record: (event, fields) => recorded.push([event, fields]),
+    deadlines,
     now: () => (clock += 1),
   });
-  return { dispatcher, store, live, terminal, pushed, turns, root };
+  return { dispatcher, store, live, terminal, pushed, recorded, turns, root };
 }
 
 const codexSender: BusSender = {
@@ -436,9 +452,10 @@ describe('a peer message', () => {
       .poll(() => pushed.at(-1)?.deliveries[0].delivery.state)
       .toBe('delivered');
     const read = await store.read('/work/app');
+    // Logged as accepted before the door was asked, then what the door said.
     expect(
       read.ok && read.records[0].deliveries[0].history.map(event => event.state)
-    ).toEqual(['queued', 'delivered']);
+    ).toEqual(['unknown', 'queued', 'delivered']);
   });
 });
 
@@ -722,7 +739,10 @@ describe('a message to several recipients (BUG-329)', () => {
         read.records[0].deliveries.map(entry =>
           entry.history.map(event => event.state)
         )
-    ).toEqual([['delivered'], ['queued', 'delivered']]);
+    ).toEqual([
+      ['unknown', 'delivered'],
+      ['unknown', 'queued', 'delivered'],
+    ]);
   });
 
   it('holds one recipient while typing to the other, and logs the held delivery when it lands', async () => {
@@ -1026,6 +1046,257 @@ describe('the reply hint', () => {
     expect(codex.handed[0].text.split('\n')[0]).toMatch(
       /exawatt send @claude-1.*sandbox may block/
     );
+  });
+});
+
+/**
+ * A ledger the test controls: each write can be held open or failed. It
+ * answers the way the real one does (promises that settle or reject, a read
+ * that folds delivery lines into their record), no more.
+ */
+function controlledStore() {
+  const records = new Map<string, MessageRecord>();
+  const control: {
+    append: (() => Promise<void>) | null;
+    appendDelivery: (() => Promise<void>) | null;
+  } = { append: null, appendDelivery: null };
+  const store: BusStore = {
+    async append(record) {
+      await control.append?.();
+      records.set(record.id, structuredClone(record));
+    },
+    async appendDelivery(_projectId, id, recipient, event) {
+      await control.appendDelivery?.();
+      const entry = records
+        .get(id)
+        ?.deliveries.find(item => item.sessionId === recipient);
+      if (!entry) return;
+      entry.history.push(event);
+      entry.delivery = event;
+    },
+    async read() {
+      return { ok: true, records: structuredClone([...records.values()]) };
+    },
+  };
+  return { store, control };
+}
+
+/** A door whose every hand-over stays open until the test answers it. */
+function gatedDoor(kind: string) {
+  const open: Array<(result: DeliveryResult) => void> = [];
+  const handed: string[] = [];
+  const transport: BusTransport = {
+    kind,
+    holdWhile: [],
+    deliver: (_envelope, _target, context) =>
+      new Promise(resolve => {
+        handed.push(context.text);
+        open.push(resolve);
+      }),
+  };
+  return { transport, open, handed };
+}
+
+describe('a door or a ledger that does not answer (BUG-357)', () => {
+  afterEach(() => vi.useRealTimers());
+
+  const deadlines = {
+    deliveryMs: 30_000,
+    ledgerMs: 10_000,
+    slowHandoverMs: 2_000,
+  };
+  const send = (dispatcher: BusDispatcher, text: string) =>
+    dispatcher.send({
+      from: codexSender,
+      projectId: '/work/app',
+      to: ['@claude-1'],
+      text,
+    });
+  const historyOf = async (store: BusStore) => {
+    const read = await store.read('/work/app');
+    if (!read.ok) throw new Error(read.reason);
+    return read.records.map(record =>
+      record.deliveries[0].history.map(event => event.state)
+    );
+  };
+
+  it('logs a message, not yet confirmed, before its door is asked', async () => {
+    let loggedAtHandover: unknown = null;
+    const { dispatcher, store } = world(sessions, {
+      claude: {
+        agent: {
+          kind: 'claude-socket',
+          holdWhile: [],
+          async deliver() {
+            const read = await store.read('/work/app');
+            loggedAtHandover =
+              read.ok &&
+              read.records.map(item => item.deliveries[0].delivery.state);
+            return { state: 'delivered', adapter: 'claude-socket' };
+          },
+        },
+        operator: null,
+      },
+    });
+    expect(deliveryOf(await send(dispatcher, 'hi')).state).toBe('delivered');
+    // Had Exawatt died inside the door, this is what the log would say.
+    expect(loggedAtHandover).toEqual(['unknown']);
+  });
+
+  it('reads unknown at the deadline, shows the stuck message meanwhile, and delivers the next one', async () => {
+    vi.useFakeTimers();
+    const door = gatedDoor('codex-queue');
+    const ledger = controlledStore();
+    const { dispatcher, pushed, recorded, turns } = world(
+      sessions,
+      { claude: { agent: door.transport, operator: null } },
+      {},
+      () => ledger.store,
+      undefined,
+      deadlines
+    );
+    const first = send(dispatcher, 'first');
+    const second = send(dispatcher, 'second');
+    await vi.advanceTimersByTimeAsync(deadlines.slowHandoverMs);
+    // The door has the first and has not answered; the second waits its
+    // turn in line. Chatter and the log already show both, unconfirmed.
+    expect(door.handed).toHaveLength(1);
+    expect(pushed.map(record => record.deliveries[0].delivery.state)).toEqual([
+      'unknown',
+      'unknown',
+    ]);
+    expect(await historyOf(ledger.store)).toEqual([['unknown'], ['unknown']]);
+
+    await vi.advanceTimersByTimeAsync(
+      deadlines.deliveryMs - deadlines.slowHandoverMs
+    );
+    const delivery = deliveryOf(await first);
+    // Neither delivered nor refused: Exawatt does not know.
+    expect(delivery.state).toBe('unknown');
+    expect(delivery.reason).toBeTruthy();
+    expect(recorded).toContainEqual([
+      'bus.delivery-timed-out',
+      { adapter: 'codex-queue', harness: 'claude', deadlineMs: 30_000 },
+    ]);
+    // A message that may not have arrived claims no turn.
+    expect(turns).toContain('withdraw pty-2 codex-2');
+
+    // The Agent's line moved on: the second message reached the door.
+    expect(door.handed).toHaveLength(2);
+    door.open[1]({ state: 'delivered', adapter: 'codex-queue' });
+    expect(deliveryOf(await second).state).toBe('delivered');
+  });
+
+  it('logs what a door says after its deadline', async () => {
+    vi.useFakeTimers();
+    const door = gatedDoor('codex-queue');
+    const ledger = controlledStore();
+    const { dispatcher, pushed, recorded } = world(
+      sessions,
+      { claude: { agent: door.transport, operator: null } },
+      {},
+      () => ledger.store,
+      undefined,
+      deadlines
+    );
+    const sent = send(dispatcher, 'slow');
+    await vi.advanceTimersByTimeAsync(deadlines.deliveryMs);
+    expect(deliveryOf(await sent).state).toBe('unknown');
+
+    door.open[0]({ state: 'delivered', adapter: 'codex-queue' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pushed.at(-1)?.deliveries[0].delivery.state).toBe('delivered');
+    expect(await historyOf(ledger.store)).toEqual([
+      ['unknown', 'unknown', 'delivered'],
+    ]);
+    expect(recorded).toContainEqual([
+      'bus.delivery-answered-late',
+      { adapter: 'codex-queue', state: 'delivered' },
+    ]);
+  });
+
+  it('hands nothing to a door when the message cannot be logged, and says why in the diagnostics log', async () => {
+    const door = fixtureDoor('claude-socket');
+    const ledger = controlledStore();
+    const { dispatcher, pushed, recorded } = world(
+      sessions,
+      { claude: { agent: door.transport, operator: null } },
+      {},
+      () => ledger.store
+    );
+    ledger.control.append = async () => {
+      throw Object.assign(
+        new Error("ENOSPC: no space left, open '/private/x'"),
+        {
+          code: 'ENOSPC',
+        }
+      );
+    };
+    expect(refusalOf(await send(dispatcher, 'lost')).reason).toMatch(
+      /could not log/
+    );
+    expect(door.handed).toEqual([]);
+    expect(pushed).toEqual([]);
+    // The reason is the error's code, never its path-bearing message.
+    expect(recorded).toEqual([
+      [
+        'bus.ledger-write-failed',
+        { write: 'message', reason: 'ENOSPC', recipients: 1 },
+      ],
+    ]);
+
+    ledger.control.append = null;
+    expect(deliveryOf(await send(dispatcher, 'kept')).state).toBe('delivered');
+    expect(door.handed).toHaveLength(1);
+  });
+
+  it('refuses a send whose log never answers, at its deadline, and the next send goes through', async () => {
+    vi.useFakeTimers();
+    const door = fixtureDoor('claude-socket');
+    const ledger = controlledStore();
+    const { dispatcher, recorded } = world(
+      sessions,
+      { claude: { agent: door.transport, operator: null } },
+      {},
+      () => ledger.store,
+      undefined,
+      deadlines
+    );
+    ledger.control.append = () => new Promise(() => {});
+    const stuck = send(dispatcher, 'stuck');
+    ledger.control.append = null;
+    const next = send(dispatcher, 'next');
+    await vi.advanceTimersByTimeAsync(deadlines.ledgerMs);
+    expect(refusalOf(await stuck).reason).toMatch(/could not log/);
+    expect(recorded).toContainEqual([
+      'bus.ledger-write-failed',
+      { write: 'message', reason: 'timed-out', recipients: 1 },
+    ]);
+    // Behind it in the same Agent's line, and not held by it.
+    expect(deliveryOf(await next).state).toBe('delivered');
+    expect(door.handed).toHaveLength(1);
+  });
+
+  it('records a delivery change the ledger could not take, and still answers the sender', async () => {
+    const door = fixtureDoor('claude-socket');
+    const ledger = controlledStore();
+    const { dispatcher, pushed, recorded } = world(
+      sessions,
+      { claude: { agent: door.transport, operator: null } },
+      {},
+      () => ledger.store
+    );
+    ledger.control.appendDelivery = async () => {
+      throw Object.assign(new Error('EIO'), { code: 'EIO' });
+    };
+    expect(deliveryOf(await send(dispatcher, 'hi')).state).toBe('delivered');
+    expect(pushed.at(-1)?.deliveries[0].delivery.state).toBe('delivered');
+    expect(recorded).toEqual([
+      [
+        'bus.ledger-write-failed',
+        { write: 'delivery', reason: 'EIO', state: 'delivered' },
+      ],
+    ]);
   });
 });
 

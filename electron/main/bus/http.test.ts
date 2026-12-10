@@ -27,7 +27,10 @@ function session(
  *  `states` overriding one recipient's delivery. */
 function delivered(
   input: BusSendInput,
-  states: Record<string, 'delivered' | 'queued' | 'undeliverable'> = {}
+  states: Record<
+    string,
+    'delivered' | 'queued' | 'undeliverable' | 'unknown'
+  > = {}
 ): BusSendResult {
   const to = input.to.map(handle => ({
     sessionId: `session-${handle}`,
@@ -166,6 +169,33 @@ describe('the bus HTTP verbs', () => {
       'Sent to @codex-2: delivered.',
       'Sent to @gemini-1: queued: its turn is running.',
     ]);
+  });
+
+  // BUG-357: a hand-over Exawatt could not confirm read "Sent to", which
+  // an Agent takes as done.
+  it('tells the sender apart a message that reached, one that did not, and one nobody can confirm', async () => {
+    const { handle } = handler(input =>
+      delivered(input, {
+        '@gemini-1': 'unknown',
+        '@claude-9': 'undeliverable',
+      })
+    );
+    const answer = await handle(
+      'pty-1',
+      'send',
+      '@codex-2 @gemini-1 @claude-9\ncompare notes'
+    );
+    const [reached, unconfirmed, refused] = answer.text.split('\n');
+    const opening = (line: string) => line.slice(0, line.indexOf('@'));
+    expect(reached).toContain('@codex-2');
+    expect(unconfirmed).toContain('@gemini-1');
+    expect(refused).toContain('@claude-9');
+    // Three different answers, and only the first says it was sent.
+    expect(
+      new Set([opening(reached), opening(unconfirmed), opening(refused)]).size
+    ).toBe(3);
+    expect(opening(unconfirmed)).not.toBe(opening(reached));
+    expect(unconfirmed).toContain('unknown');
   });
 
   it('shows my inbox and only my inbox, naming who else each message reached', async () => {

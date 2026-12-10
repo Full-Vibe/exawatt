@@ -14,6 +14,7 @@ import {
   type AgentHarness,
   type BusSender,
 } from '@exawatt/core';
+import type { DiagnosticRecorder } from '../diagnostics-log';
 import { handleBounded } from '../ipc-arguments';
 import { broadcastToWindows } from '../window-broadcast';
 import { harnessEventChannel } from '../harness-events/channel';
@@ -52,7 +53,10 @@ function harnessLabel(harness: AgentHarness | typeof BUS_OPERATOR_ID): string {
     : harnessDescriptor(harness).source.label;
 }
 
-export function registerBusIPC(userData: string): void {
+export function registerBusIPC(
+  userData: string,
+  record: DiagnosticRecorder
+): void {
   const root = path.join(userData, 'bus');
   const store = new JsonlBusStore(root);
   const directory = new BusDirectory(ptySessions);
@@ -149,8 +153,9 @@ export function registerBusIPC(userData: string): void {
     harnessLabel,
     expectTurn: (ptyId, initiator, midTurn) =>
       attentionMonitor.expectTurn(ptyId, initiator, midTurn),
-    onRecord: record =>
-      broadcastToWindows(BrowserWindow.getAllWindows(), 'bus:message', record),
+    onRecord: message =>
+      broadcastToWindows(BrowserWindow.getAllWindows(), 'bus:message', message),
+    record,
   });
 
   harnessEventChannel.setBusHandler(

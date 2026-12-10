@@ -129,7 +129,14 @@ export function createBusHttpHandler(deps: BusHttpDeps) {
       const lines = record.to.map(endpoint => {
         const delivery = busDeliveryTo(record, endpoint.sessionId)!.delivery;
         const reason = delivery.reason ? `: ${delivery.reason}` : '';
-        return `${delivery.state === 'undeliverable' ? 'Not delivered to' : 'Sent to'} @${busHandle(endpoint.name)}: ${delivery.state}${reason}.`;
+        // `unknown` is neither: the sender must not read it as delivered.
+        const said =
+          delivery.state === 'undeliverable'
+            ? 'Not delivered to'
+            : delivery.state === 'unknown'
+              ? 'Not confirmed for'
+              : 'Sent to';
+        return `${said} @${busHandle(endpoint.name)}: ${delivery.state}${reason}.`;
       });
       const reachedNone = record.deliveries.every(
         entry => entry.delivery.state === 'undeliverable'

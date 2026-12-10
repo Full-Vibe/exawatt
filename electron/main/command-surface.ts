@@ -385,7 +385,8 @@ export async function bootstrapCommandSurface(
     // ENG-029 C4: the agent-to-agent bus, after the sessions it addresses.
     {
       id: 'bus',
-      register: () => modules.busIpc.registerBusIPC(userDataPath()),
+      register: () =>
+        modules.busIpc.registerBusIPC(userDataPath(), deps.mainDiagnostics),
     },
     { id: 'roadmap', register: () => modules.roadmapIpc.registerRoadmapIPC() },
     { id: 'projects', register: () => modules.projectIpc.registerProjectIPC() },

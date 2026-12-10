@@ -16,6 +16,19 @@
  * or loop detector. Holding is not policing: a message is held only where
  * typing would land in a running turn or an open dialog, and it is typed the
  * moment that ends. Messages to one Session go through its doors in order.
+ *
+ * Two bounds keep one stuck door from becoming a stuck bus (BUG-357):
+ *
+ * - **The ledger comes first.** A message is logged, each recipient's
+ *   delivery reading `unknown` (accepted, not yet confirmed), BEFORE it is
+ *   handed to any door, and each door's answer is logged as that recipient's
+ *   next delivery. A hand-over that hangs, or an app that dies mid-delivery,
+ *   leaves a record that says exactly that. Nothing is handed to a door from
+ *   outside the ledger.
+ * - **A door has a deadline.** One that has not answered by it reads
+ *   `unknown` (never `delivered`, never `undeliverable`: Exawatt does not
+ *   know), the recipient's line moves on to its next message, and the
+ *   failure is recorded. An answer that comes later is still logged.
  */
 import {
   BUS_MAX_RECIPIENTS,
@@ -31,6 +44,7 @@ import {
   type RecipientDelivery,
   type TurnInitiator,
 } from '@exawatt/core';
+import type { DiagnosticRecorder } from '../diagnostics-log';
 import type { BusAddressee, BusDirectory } from './directory';
 import type { BusStore } from './ledger';
 import type { RecipientStateSource } from './recipient-state';
@@ -48,6 +62,54 @@ import type {
   RecipientState,
 } from './transports/types';
 import { undeliverableTransport } from './transports/undeliverable';
+
+/**
+ * How long a door has to say what happened to a message. Every door bounds
+ * itself well inside this (a source command by 20 s, a socket by 5 s, a
+ * terminal by its echo bound); this is the bound on a door that does not.
+ */
+const DELIVERY_DEADLINE_MS = 30_000;
+/** How long the ledger has to take a line before a send stops waiting. */
+const LEDGER_DEADLINE_MS = 10_000;
+/** A hand-over still unanswered after this long is shown as it stands,
+ *  instead of every message flashing "not confirmed" on its way through. */
+const SLOW_HANDOVER_MS = 2_000;
+
+type Settled<T> =
+  | { status: 'fulfilled'; value: T }
+  | { status: 'rejected'; reason: unknown }
+  | { status: 'timed-out' };
+
+/** A promise's outcome, or `timed-out` at the deadline: never a hold. */
+function settledWithin<T>(
+  promise: Promise<T>,
+  ms: number
+): Promise<Settled<T>> {
+  return new Promise(resolve => {
+    const timer = setTimeout(() => resolve({ status: 'timed-out' }), ms);
+    timer.unref?.();
+    promise.then(
+      value => {
+        clearTimeout(timer);
+        resolve({ status: 'fulfilled', value });
+      },
+      (reason: unknown) => {
+        clearTimeout(timer);
+        resolve({ status: 'rejected', reason });
+      }
+    );
+  });
+}
+
+/** Why a ledger write failed, without the path the error message carries. */
+function writeFailure(outcome: Settled<void>): string {
+  if (outcome.status === 'timed-out') return 'timed-out';
+  const code =
+    outcome.status === 'rejected'
+      ? (outcome.reason as NodeJS.ErrnoException | null)?.code
+      : undefined;
+  return typeof code === 'string' ? code : 'error';
+}
 
 /** The two doors a harness declares (its descriptor's `messaging`). */
 export interface BusDoors {
@@ -97,6 +159,15 @@ interface BusDispatchDeps {
   ): () => void;
   /** Every new record and every delivery change. */
   onRecord?(record: MessageRecord): void;
+  /** `logs/main.jsonl`: a door past its deadline, a ledger write that
+   *  failed. Never the message text or a name. */
+  record: DiagnosticRecorder;
+  /** The bounds above, for a test that drives them. */
+  deadlines?: Partial<{
+    deliveryMs: number;
+    ledgerMs: number;
+    slowHandoverMs: number;
+  }>;
   now?: () => number;
 }
 
@@ -183,9 +254,15 @@ export class BusDispatcher {
   private awaitingTurn = new Map<string, AwaitingTurn[]>();
   private readonly now: () => number;
   private readonly unsubscribe: () => void;
+  private readonly deliveryMs: number;
+  private readonly ledgerMs: number;
+  private readonly slowHandoverMs: number;
 
   constructor(private readonly deps: BusDispatchDeps) {
     this.now = deps.now ?? Date.now;
+    this.deliveryMs = deps.deadlines?.deliveryMs ?? DELIVERY_DEADLINE_MS;
+    this.ledgerMs = deps.deadlines?.ledgerMs ?? LEDGER_DEADLINE_MS;
+    this.slowHandoverMs = deps.deadlines?.slowHandoverMs ?? SLOW_HANDOVER_MS;
     this.unsubscribe = deps.recipients.subscribe((ptyId, change) => {
       if (change === 'turn-start') this.settleAwaiting(ptyId, true);
       else {
@@ -249,9 +326,17 @@ export class BusDispatcher {
     // Held recipients take their place in their queues, and the rest their
     // place in their door's order, with no await in between: two concurrent
     // sends reach every shared recipient in the order they were accepted.
+    // No door is used until the message is in the ledger (`logged`).
     const record: MessageRecord = { ...envelope, deliveries: [] };
     const held: HeldMessage[] = [];
-    const handed: Promise<DeliveryResult>[] = [];
+    const handed: Promise<void>[] = [];
+    let ledgerAnswered!: (logged: boolean) => void;
+    const logged = new Promise<boolean>(resolve => {
+      ledgerAnswered = resolve;
+    });
+    /** Whether Chatter has this record yet: a delivery change is pushed
+     *  only once it has. */
+    let announced = false;
     for (const recipient of recipients) {
       const { target, transport } = recipient;
       const state = this.deps.recipients.state(target.ptyId);
@@ -259,78 +344,125 @@ export class BusDispatcher {
         transport.holdWhile.length > 0 &&
         (!!this.held.get(target.ptyId)?.length ||
           (transport.holdWhile as readonly string[]).includes(state));
+      let first: DeliveryResult;
       if (mustHold) {
         const message: HeldMessage = { record, recipient, logged: false };
         this.heldQueue(target.ptyId).push(message);
         held.push(message);
+        first = {
+          state: 'queued',
+          reason: holdReason(recipient.handle, state),
+          adapter: transport.kind,
+        };
+      } else {
+        // Accepted, not yet confirmed: what the ledger says if the door
+        // never answers or Exawatt dies while it is asked.
+        first = {
+          state: 'unknown',
+          reason: `Handing it to @${recipient.handle}`,
+          adapter: transport.kind,
+        };
         handed.push(
-          Promise.resolve({
-            state: 'queued',
-            reason: holdReason(recipient.handle, state),
-            adapter: transport.kind,
+          this.inOrder(target.ptyId, async () => {
+            if (!(await logged)) return null;
+            // The state is read again once this message's turn in line
+            // comes: a recipient that ended meanwhile is never handed to a
+            // door, which could not tell (a queue to an ended thread is
+            // accepted and never read).
+            return this.deps.recipients.state(target.ptyId) === 'ended'
+              ? ({
+                  state: 'undeliverable',
+                  reason: `@${recipient.handle} ended before it could read this`,
+                  adapter: transport.kind,
+                } satisfies DeliveryResult)
+              : this.deliver(record, recipient);
+          }).then(async result => {
+            // Null: the message was never logged, so never handed over.
+            if (!result) return;
+            await this.update(record, target.sessionId, result, announced);
+            this.awaitTurnIfQueued(recipient, record);
           })
         );
-        continue;
       }
-      // The state is read again once this message's turn in line comes: a
-      // recipient that ended meanwhile is never handed to a door, which
-      // could not tell (a queue to an ended thread is accepted and never
-      // read).
-      handed.push(
-        this.inOrder(target.ptyId, () =>
-          this.deps.recipients.state(target.ptyId) === 'ended'
-            ? Promise.resolve<DeliveryResult>({
-                state: 'undeliverable',
-                reason: `@${recipient.handle} ended before it could read this`,
-                adapter: transport.kind,
-              })
-            : this.deliver(record, recipient)
-        )
-      );
-    }
-    const results = await Promise.all(handed);
-    record.deliveries = recipients.map((recipient, index) => {
-      const event: DeliveryEvent = { ...results[index], at: this.now() };
-      return {
-        sessionId: recipient.target.sessionId,
+      const event: DeliveryEvent = { ...first, at: this.now() };
+      record.deliveries.push({
+        sessionId: target.sessionId,
         delivery: event,
         history: [event],
-      };
-    });
+      });
+    }
 
-    try {
-      await this.deps.store.append(record);
-    } catch (error) {
-      // A held message is never typed from outside the ledger; what waited
-      // behind it may go now.
+    const append = this.deps.store.append(record);
+    const write = await settledWithin(append, this.ledgerMs);
+    if (write.status !== 'fulfilled') {
+      // Nothing was handed to a door, and nothing will be: what waited
+      // behind this message in each recipient's line may go now.
+      ledgerAnswered(false);
       for (const message of held) {
         this.unhold(message.recipient.target.ptyId, message);
-        const entry = entryOf(record, message.recipient.target.sessionId);
-        entry.delivery = {
-          state: 'undeliverable',
-          reason: `Exawatt could not log the message (${String(error)})`,
-          adapter: 'bus',
-          at: this.now(),
-        };
-        entry.history = [entry.delivery];
         this.release(message.recipient.target.ptyId);
       }
-      if (held.length === recipients.length)
-        return refused(`Exawatt could not log the message (${String(error)})`);
-      console.error('[bus] a delivered message could not be logged', error);
+      await Promise.all(handed);
+      this.deps.record('bus.ledger-write-failed', {
+        write: 'message',
+        reason: writeFailure(write),
+        recipients: recipients.length,
+      });
+      if (write.status === 'timed-out') this.retractIfLogged(record, append);
+      return refused(
+        `Exawatt could not log the message (${
+          write.status === 'timed-out'
+            ? 'its message log did not answer'
+            : String(write.reason)
+        })`
+      );
     }
     for (const message of held) {
       if (!this.held.get(message.recipient.target.ptyId)?.includes(message))
         continue;
       message.logged = true;
     }
-    for (const recipient of recipients)
-      if (!held.some(message => message.recipient === recipient))
-        this.awaitTurnIfQueued(recipient, record);
-    this.deps.onRecord?.(this.copy(record));
+    ledgerAnswered(true);
+    const announce = () => {
+      announced = true;
+      this.deps.onRecord?.(this.copy(record));
+    };
+    const slow = setTimeout(announce, this.slowHandoverMs);
+    slow.unref?.();
+    // Each is bounded by its door's deadline, so this is too.
+    await Promise.all(handed);
+    clearTimeout(slow);
+    announce();
     // A state may already allow a held message (a change raced this send).
     for (const message of held) this.release(message.recipient.target.ptyId);
     return { ok: true, record: this.copy(record) };
+  }
+
+  /**
+   * A message refused because its log did not answer in time may still land
+   * in the ledger later. It was never handed to a door; its record must not
+   * go on reading "not confirmed".
+   */
+  private retractIfLogged(record: MessageRecord, append: Promise<void>): void {
+    void append.then(
+      () =>
+        Promise.all(
+          record.deliveries.map(entry =>
+            this.update(
+              record,
+              entry.sessionId,
+              {
+                state: 'undeliverable',
+                reason:
+                  'Exawatt did not send it: its message log was not answering',
+                adapter: 'bus',
+              },
+              false
+            )
+          )
+        ),
+      () => {}
+    );
   }
 
   /** Where one addressee's copy goes, through which door, as what text. */
@@ -379,9 +511,13 @@ export class BusDispatcher {
     };
   }
 
-  /** A transport that throws has failed to deliver; it never breaks a send. */
+  /**
+   * Hand one message to its door and answer by the deadline. A transport
+   * that throws has failed to deliver; one that never answers has not been
+   * heard from. Neither breaks a send or holds the recipient's line.
+   */
   private async deliver(
-    envelope: MessageEnvelope,
+    record: MessageRecord,
     recipient: Recipient
   ): Promise<DeliveryResult> {
     const { transport, target, text } = recipient;
@@ -389,27 +525,58 @@ export class BusDispatcher {
     // (a terminal's Enter), and that turn is the sender's, not the operator's.
     const withdraw = this.deps.expectTurn?.(
       target.ptyId,
-      busTurnInitiator(envelope.from),
+      busTurnInitiator(record.from),
       transport.midTurn ?? 'joins'
     );
-    let result: DeliveryResult;
-    try {
-      result = await transport.deliver(envelope, target, {
+    const door: Promise<DeliveryResult> = (async () =>
+      transport.deliver(record, target, {
         ...this.deps.contextFor(target),
         text,
-      });
-    } catch (error) {
-      result = {
+      }))().catch(
+      (error: unknown): DeliveryResult => ({
         state: 'unknown',
         reason: `The ${transport.kind} door failed: ${error instanceof Error ? error.message : String(error)}`,
         adapter: transport.kind,
+      })
+    );
+    const answer = await settledWithin(door, this.deliveryMs);
+    let result: DeliveryResult;
+    if (answer.status === 'fulfilled') {
+      result = answer.value;
+    } else {
+      // Not delivered and not refused: Exawatt does not know.
+      result = {
+        state: 'unknown',
+        reason: `@${recipient.handle} did not confirm it within ${Math.round(this.deliveryMs / 1000)} s. Check its tab before sending again.`,
+        adapter: transport.kind,
       };
+      this.deps.record('bus.delivery-timed-out', {
+        adapter: transport.kind,
+        harness: target.harness,
+        deadlineMs: this.deliveryMs,
+      });
+      // The door may still answer. What it says then is what happened.
+      void door.then(late => this.answeredLate(record, recipient, late));
     }
     // A message that never arrived (or may not have) opens no turn: its
     // claim dies with it rather than waiting for some later, unrelated turn.
     if (result.state === 'undeliverable' || result.state === 'unknown')
       withdraw?.();
     return result;
+  }
+
+  /** A door's answer after its deadline: the recipient's next delivery. */
+  private async answeredLate(
+    record: MessageRecord,
+    recipient: Recipient,
+    result: DeliveryResult
+  ): Promise<void> {
+    this.deps.record('bus.delivery-answered-late', {
+      adapter: recipient.transport.kind,
+      state: result.state,
+    });
+    await this.update(record, recipient.target.sessionId, result);
+    this.awaitTurnIfQueued(recipient, record);
   }
 
   private inOrder<T>(ptyId: string, work: () => Promise<T>): Promise<T> {
@@ -426,26 +593,38 @@ export class BusDispatcher {
     return next;
   }
 
+  /**
+   * One recipient's delivery moved: in the record now, in the ledger within
+   * its deadline, and in Chatter when `announce` says the record is there.
+   */
   private async update(
     record: MessageRecord,
     sessionId: string,
-    result: DeliveryResult
+    result: DeliveryResult,
+    announce = true
   ): Promise<void> {
     const event: DeliveryEvent = { ...result, at: this.now() };
     const entry = entryOf(record, sessionId);
     entry.history.push(event);
     entry.delivery = event;
-    try {
-      await this.deps.store.appendDelivery(
+    const write = await settledWithin(
+      this.deps.store.appendDelivery(
         record.projectId,
         record.id,
         sessionId,
         event
-      );
-    } catch (error) {
-      console.error('[bus] a delivery change could not be logged', error);
+      ),
+      this.ledgerMs
+    );
+    if (write.status !== 'fulfilled') {
+      // Chatter still shows the change; the ledger on disk is behind it.
+      this.deps.record('bus.ledger-write-failed', {
+        write: 'delivery',
+        reason: writeFailure(write),
+        state: event.state,
+      });
     }
-    this.deps.onRecord?.(this.copy(record));
+    if (announce) this.deps.onRecord?.(this.copy(record));
   }
 
   private awaitTurnIfQueued(recipient: Recipient, record: MessageRecord): void {
