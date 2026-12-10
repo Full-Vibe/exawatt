@@ -130,6 +130,36 @@ describe('claude-socket', () => {
     expect(result.reason).toMatch(/registry could not be read/);
   });
 
+  it.skipIf(process.getuid?.() === 0)(
+    'names a registry directory it cannot list, and no registry at all as no socket (BUG-364)',
+    async () => {
+      const dir = scratch();
+      const sessions = path.join(dir, 'sessions');
+      await claudeSession(dir, sessionId);
+      fs.chmodSync(sessions, 0o000);
+      try {
+        expect(await findClaudeSocket(sessions, sessionId, () => true)).toEqual(
+          { socket: null, unreadable: 1 }
+        );
+        const result = await claudeSocketTransport({
+          alive: () => true,
+        }).deliver(
+          envelope,
+          target(),
+          context({ sourceEnvironment: claudeHome(dir) })
+        );
+        expect(result.state).toBe('undeliverable');
+        expect(result.reason).toMatch(/registry could not be read/);
+      } finally {
+        fs.chmodSync(sessions, 0o700);
+      }
+      // A registry that is not there is the only "no socket".
+      expect(
+        await findClaudeSocket(path.join(dir, 'absent'), sessionId, () => true)
+      ).toEqual({ socket: null, unreadable: 0 });
+    }
+  );
+
   it('reads undeliverable before Claude Code has named its conversation', async () => {
     const result = await claudeSocketTransport().deliver(
       envelope,

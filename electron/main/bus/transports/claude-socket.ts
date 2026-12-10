@@ -14,11 +14,14 @@
  * found by that id, never by recency or cwd, in the config directory the
  * Session's own environment names.
  */
-import fs from 'fs';
 import net from 'net';
 import path from 'path';
 import type { DeliveryResult } from '@exawatt/core';
-import { readConfigFile, type ConfigFileGrammar } from '@exawatt/core/server';
+import {
+  listDirectory,
+  readConfigFile,
+  type ConfigFileGrammar,
+} from '@exawatt/core/server';
 import { claudeConfigDir } from '../../pty/harness-homes';
 import type { BusTransport } from './types';
 
@@ -46,8 +49,10 @@ const REGISTRY_ENTRY: ConfigFileGrammar<ClaudeRegistryEntry> = {
   },
 };
 
-/** The live socket for a Session, or why none was found: a registry entry
- *  that could not be read may have been this Session's. */
+/** The live socket for a Session, or why none was found. `unreadable`
+ *  counts what could not be read and may have been this Session's: a
+ *  registry entry, or the registry directory itself (BUG-364). Zero is the
+ *  only count that means there is no socket. */
 type ClaudeSocketLookup =
   | { socket: string }
   | { socket: null; unreadable: number };
@@ -67,12 +72,12 @@ export async function findClaudeSocket(
   sessionId: string,
   alive: (pid: number) => boolean = processAlive
 ): Promise<ClaudeSocketLookup> {
-  let names: string[];
-  try {
-    names = await fs.promises.readdir(sessionsDir);
-  } catch {
-    return { socket: null, unreadable: 0 };
-  }
+  const listed = await listDirectory(sessionsDir);
+  // No registry at all: Claude Code never ran here, or predates the door.
+  if (listed.status === 'missing') return { socket: null, unreadable: 0 };
+  // A registry that is there and cannot be listed is not an empty one.
+  if (listed.status === 'unreadable') return { socket: null, unreadable: 1 };
+  const names = listed.value.map(entry => entry.name);
   const matches: { socket: string; updatedAt: number }[] = [];
   let unreadable = 0;
   await Promise.all(

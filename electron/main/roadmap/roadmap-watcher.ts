@@ -11,6 +11,13 @@ import { broadcastToWindows } from '../window-broadcast';
  * broadcasts a debounced `roadmap:file-changed` so the renderer reparses.
  * When no roadmap exists yet, the project root is watched so adopting the
  * convention lights the lens up without a restart.
+ *
+ * An event about the watched directory ITSELF (deleted, replaced, a child
+ * added or removed) is not dropped: the roadmap may have gone with it or
+ * moved to another candidate, so discovery runs again and the watch moves
+ * if the answer changed (BUG-364). Before, a watch whose directory was
+ * deleted stayed on the dead path and never saw the roadmap come back
+ * anywhere else.
  */
 const DEBOUNCE_MS = 250;
 const MAX_WATCHERS = 32;
@@ -35,6 +42,16 @@ function broadcast(projectDir: string): void {
   });
 }
 
+/**
+ * The path a Project's watch hangs on: its roadmap, or a candidate that
+ * exists and could not be looked at (it may be the roadmap). Null when the
+ * Project has none.
+ */
+async function anchorOf(key: string): Promise<string | null> {
+  const discovery = await discoverRoadmapPath(key);
+  return discovery.status === 'none' ? null : discovery.path;
+}
+
 export async function watchRoadmap(projectDir: string): Promise<void> {
   const key = path.resolve(projectDir);
   if (watchers.has(key)) return;
@@ -47,7 +64,7 @@ export async function watchRoadmap(projectDir: string): Promise<void> {
   const current = () => watchers.get(key) === entry;
   let file: string | null;
   try {
-    file = await discoverRoadmapPath(key);
+    file = await anchorOf(key);
   } catch {
     if (current()) watchers.delete(key);
     return;
@@ -58,6 +75,7 @@ export async function watchRoadmap(projectDir: string): Promise<void> {
   const relevant = file
     ? new Set([path.basename(file).toLowerCase()])
     : ROOT_BASENAMES;
+  const own = path.basename(dir).toLowerCase();
   let watcher: fs.FSWatcher;
   try {
     watcher = fs.watch(dir, { persistent: false });
@@ -66,18 +84,38 @@ export async function watchRoadmap(projectDir: string): Promise<void> {
     return; // directory vanished; focus-refresh remains the fallback
   }
   entry.watcher = watcher;
+  /** A roadmap file changed since the timer was armed, not only the
+   *  directory around it. */
+  let roadmapTouched = false;
+  const reanchor = () => {
+    unwatchRoadmap(key);
+    void watchRoadmap(key);
+  };
   watcher.on('change', (_event, filename) => {
     const name = filename?.toString().toLowerCase();
-    if (name && !relevant.has(name)) return;
+    const aboutRoadmap = !name || relevant.has(name);
+    if (!aboutRoadmap && name !== own) return;
+    if (aboutRoadmap) roadmapTouched = true;
     if (entry.timer) clearTimeout(entry.timer);
     entry.timer = setTimeout(() => {
       entry.timer = null;
-      broadcast(key);
-      // the discovered file may have appeared/disappeared — re-anchor
-      if (!file || !fs.existsSync(file)) {
-        unwatchRoadmap(key);
-        void watchRoadmap(key);
+      if (roadmapTouched) {
+        roadmapTouched = false;
+        broadcast(key);
+        // the discovered file may have appeared/disappeared — re-anchor
+        if (!file || !fs.existsSync(file)) reanchor();
+        return;
       }
+      // Only the directory itself changed. That says something about the
+      // roadmap only if discovery now answers differently.
+      void anchorOf(key).then(
+        now => {
+          if (!current() || now === file) return;
+          broadcast(key);
+          reanchor();
+        },
+        () => undefined
+      );
     }, DEBOUNCE_MS);
   });
   watcher.on('error', () => {

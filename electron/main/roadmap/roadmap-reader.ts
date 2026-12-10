@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import type { RoadmapReadResult } from '@exawatt/core/desktop-bridge';
+import { statPath } from '@exawatt/core/server';
 
 /**
  * Roadmap file discovery + read for the roadmap lens (ENG-017).
@@ -40,36 +41,60 @@ function assertValidProjectDir(projectDir: string): void {
   }
 }
 
-/** First discovery candidate that exists as a file, as an absolute path. */
-export async function discoverRoadmapPath(projectDir: string): Promise<string | null> {
+/**
+ * Where a Project's roadmap is. A candidate that exists and cannot be looked
+ * at is its own answer (BUG-364): it may be the roadmap, so it is never
+ * skipped in favour of a later candidate, and never "this Project has none".
+ */
+export type RoadmapDiscovery =
+  | { status: 'found'; path: string }
+  | { status: 'none' }
+  | { status: 'unreadable'; path: string; candidate: string; code: string };
+
+/** The first discovery candidate that is a file, or that cannot be read. */
+export async function discoverRoadmapPath(
+  projectDir: string
+): Promise<RoadmapDiscovery> {
   assertValidProjectDir(projectDir);
   const root = path.resolve(projectDir);
   for (const candidate of ROADMAP_DISCOVERY_ORDER) {
     const resolved = path.resolve(root, candidate);
     if (!resolved.startsWith(root + path.sep)) continue;
-    try {
-      if ((await fs.promises.stat(resolved)).isFile()) return resolved;
-    } catch {
-      continue;
+    const stat = await statPath(resolved);
+    if (stat.status === 'missing') continue;
+    if (stat.status === 'unreadable') {
+      return {
+        status: 'unreadable',
+        path: resolved,
+        candidate,
+        code: stat.code,
+      };
     }
+    if (stat.value.isFile) return { status: 'found', path: resolved };
   }
-  return null;
+  return { status: 'none' };
 }
 
-export async function readRoadmap(projectDir: string): Promise<RoadmapReadResult> {
+export async function readRoadmap(
+  projectDir: string
+): Promise<RoadmapReadResult> {
   assertValidProjectDir(projectDir);
   const root = path.resolve(projectDir);
   for (const candidate of ROADMAP_DISCOVERY_ORDER) {
     const resolved = path.resolve(root, candidate);
     if (!resolved.startsWith(root + path.sep)) continue;
-    let stat: fs.Stats;
-    try {
-      stat = await fs.promises.stat(resolved);
-    } catch {
-      continue;
+    const stat = await statPath(resolved);
+    if (stat.status === 'missing') continue;
+    if (stat.status === 'unreadable') {
+      // A failed read, never "no roadmap": the lens must not go quiet over a
+      // file that is there.
+      return {
+        status: 'error',
+        error: `${candidate} could not be read (${stat.code})`,
+      };
     }
-    if (!stat.isFile()) continue;
-    if (stat.size > MAX_ROADMAP_BYTES) {
+    if (!stat.value.isFile) continue;
+    if (stat.value.size > MAX_ROADMAP_BYTES) {
       return {
         status: 'error',
         error: `${candidate} exceeds the ${MAX_ROADMAP_BYTES / (1024 * 1024)} MiB roadmap limit`,
@@ -77,7 +102,12 @@ export async function readRoadmap(projectDir: string): Promise<RoadmapReadResult
     }
     try {
       const text = await fs.promises.readFile(resolved, 'utf8');
-      return { status: 'ok', file: candidate, text, mtimeMs: stat.mtimeMs };
+      return {
+        status: 'ok',
+        file: candidate,
+        text,
+        mtimeMs: stat.value.mtimeMs,
+      };
     } catch (err) {
       return {
         status: 'error',
