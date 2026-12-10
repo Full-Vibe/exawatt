@@ -1,10 +1,9 @@
-import { execFile } from 'child_process';
 import fs from 'fs';
 import http from 'http';
 import path from 'path';
-import { promisify } from 'util';
 import type { DiagnosticRecorder } from './diagnostics-log';
 import type { RendererPortPolicy } from './renderer-port';
+import { commandOutput } from './unattended-command';
 
 /**
  * The packaged renderer server: the Next standalone payload, unpacked into a
@@ -75,6 +74,9 @@ export const RENDERER_SERVER_SERVICE = 'Renderer Server';
 
 /** How long a stop waits for the exit, past Chromium's own forced end. */
 const STOP_DEADLINE_MS = 5_000;
+/** Unpacking the renderer takes seconds; a `ditto` still running after this
+ *  long is stuck, and the start fails instead of waiting on it for good. */
+const EXTRACT_TIMEOUT_MS = 120_000;
 
 interface RendererServerClock {
   now(): number;
@@ -241,12 +243,15 @@ export function createRendererServer(
   const extractArchive =
     deps.extractArchive ??
     (async (archive: string, destination: string) => {
-      await promisify(execFile)('/usr/bin/ditto', [
-        '-x',
-        '-k',
-        archive,
-        destination,
-      ]);
+      await commandOutput(
+        '/usr/bin/ditto',
+        ['-x', '-k', archive, destination],
+        {
+          label: 'renderer.extract',
+          timeoutMs: EXTRACT_TIMEOUT_MS,
+          maxBuffer: 64 * 1024,
+        }
+      );
     });
   const clock = deps.clock ?? realClock;
   const writeStdout =

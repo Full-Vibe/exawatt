@@ -7,6 +7,7 @@ import * as path from 'path';
 import { stopChildProcess } from '../child-process-lifecycle';
 import {
   configureLoginShellScratchDir,
+  createDefaultShellResolver,
   loginShellFamily,
   loginShellScratchDir,
   observedShellStartupArtifacts,
@@ -291,5 +292,87 @@ describe('a shell whose startup writes into its working directory', () => {
     expect(stdout.trim()).toBe(project);
     expect(await fs.promises.readdir(project)).toEqual([]);
     expect(await fs.promises.readdir(scratch)).toEqual(['-l']);
+  });
+});
+
+describe('the default shell (BUG-357)', () => {
+  /** Directory services under the test's control: each read stays open
+   *  until the test answers it. */
+  function resolver(environmentShell = '/bin/bash') {
+    const reads: Array<(shell: string | null) => void> = [];
+    let now = 0;
+    const defaultShell = createDefaultShellResolver({
+      directoryShell: () =>
+        new Promise(resolve => {
+          reads.push(resolve);
+        }),
+      environmentShell: () => environmentShell,
+      isExecutable: async file => file !== '/gone/fish',
+      now: () => now,
+      retryMs: 30_000,
+    });
+    return {
+      defaultShell,
+      reads,
+      advance: (ms: number) => {
+        now += ms;
+      },
+    };
+  }
+
+  it('asks directory services once for every caller waiting on it', async () => {
+    const { defaultShell, reads } = resolver();
+    const callers = [defaultShell(), defaultShell(), defaultShell()];
+    expect(reads).toHaveLength(1);
+    reads[0]('/opt/homebrew/bin/fish');
+    expect(await Promise.all(callers)).toEqual([
+      '/opt/homebrew/bin/fish',
+      '/opt/homebrew/bin/fish',
+      '/opt/homebrew/bin/fish',
+    ]);
+    // The answer is kept: no later call asks again.
+    expect(await defaultShell()).toBe('/opt/homebrew/bin/fish');
+    expect(reads).toHaveLength(1);
+  });
+
+  it('falls through to $SHELL when directory services gives no answer, without keeping that as the answer', async () => {
+    const { defaultShell, reads, advance } = resolver('/bin/bash');
+    const first = defaultShell();
+    // A read that timed out or failed: no answer.
+    reads[0](null);
+    expect(await first).toBe('/bin/bash');
+
+    // While the failure is fresh, callers get the fallback at once and no
+    // new read is started for each of them.
+    expect(await defaultShell()).toBe('/bin/bash');
+    expect(reads).toHaveLength(1);
+
+    // Later it is asked again, and its answer replaces the fallback.
+    advance(30_000);
+    const later = defaultShell();
+    expect(reads).toHaveLength(2);
+    reads[1]('/opt/homebrew/bin/fish');
+    expect(await later).toBe('/opt/homebrew/bin/fish');
+    expect(await defaultShell()).toBe('/opt/homebrew/bin/fish');
+  });
+
+  it('degrades past a shell that directory services names but that cannot run', async () => {
+    const { defaultShell, reads } = resolver('');
+    const asked = defaultShell();
+    reads[0]('/gone/fish');
+    expect(await asked).toBe('/bin/zsh');
+  });
+
+  it('answers with the fallback when the read itself fails', async () => {
+    const defaultShell = createDefaultShellResolver({
+      directoryShell: async () => {
+        throw new Error('directory services unavailable');
+      },
+      environmentShell: () => '/bin/bash',
+      isExecutable: async () => true,
+      now: () => 0,
+      retryMs: 30_000,
+    });
+    expect(await defaultShell()).toBe('/bin/bash');
   });
 });

@@ -75,27 +75,33 @@ async function readLoginVariables(
   cwd: string,
   timeoutMs: number
 ): Promise<LoginRead> {
-  let result: Awaited<ReturnType<typeof runLoginShell>>;
-  try {
-    result = await runLoginShell(shell, ENVIRONMENT_PROBE, {
-      cwd,
-      timeout: timeoutMs,
-      maxBuffer: PROBE_MAX_BYTES,
-    });
-  } catch {
-    // A shell that could not even be spawned answered nothing.
-    return { ok: false, failure: 'no-answer', exitCode: null };
-  }
-  const failed = (failure: LoginEnvironmentFailure): LoginRead => ({
-    ok: false,
-    failure,
-    exitCode: result.exitCode,
+  const failed = (
+    failure: LoginEnvironmentFailure,
+    exitCode: number | null = null
+  ): LoginRead => ({ ok: false, failure, exitCode });
+  const result = await runLoginShell(shell, ENVIRONMENT_PROBE, {
+    label: 'login-environment',
+    cwd,
+    timeoutMs,
+    maxBuffer: PROBE_MAX_BYTES,
   });
-  if (result.timedOut) return failed('timed-out');
-  if (result.overflowed) return failed('overflowed');
+  switch (result.kind) {
+    case 'timed-out':
+      return failed('timed-out');
+    case 'overflowed':
+      return failed('overflowed');
+    // A shell that never started, or was ended from outside, answered
+    // nothing.
+    case 'not-started':
+    case 'signalled':
+    case 'stopped':
+      return failed('no-answer');
+    case 'exited':
+      break;
+  }
   const variables = parseLoginEnvironment(result.stdout);
-  if (!variables) return failed('no-answer');
-  if (result.exitCode !== 0) return failed('exit-status');
+  if (!variables) return failed('no-answer', result.exitCode);
+  if (result.exitCode !== 0) return failed('exit-status', result.exitCode);
   return { ok: true, variables };
 }
 

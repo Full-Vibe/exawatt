@@ -217,6 +217,7 @@ describe('codex-queue', () => {
       target({ harness: 'codex' }),
       context({
         runSourceCommand: async () => ({
+          kind: 'exited',
           exitCode: 1,
           stdout: '',
           stderr: 'error: unknown thread\nmore',
@@ -228,6 +229,37 @@ describe('codex-queue', () => {
       reason: 'codex queue refused it: error: unknown thread',
       adapter: 'codex-queue',
     });
+  });
+
+  // BUG-357: a `codex queue` cut off at its deadline used to read as the
+  // CLI's refusal. Exawatt does not know whether Codex queued it.
+  it.each([
+    { kind: 'timed-out' as const },
+    { kind: 'signalled' as const, signal: 'SIGKILL' as const },
+    { kind: 'overflowed' as const },
+  ])(
+    'reads unknown, neither queued nor refused, when the queue command $kind',
+    async outcome => {
+      const result = await codexQueueTransport().deliver(
+        envelope,
+        target({ harness: 'codex' }),
+        context({ runSourceCommand: async () => outcome })
+      );
+      expect(result.state).toBe('unknown');
+      expect(result.adapter).toBe('codex-queue');
+      expect(result.reason).toBeTruthy();
+    }
+  );
+
+  it('reads undeliverable when the queue command never started', async () => {
+    const result = await codexQueueTransport().deliver(
+      envelope,
+      target({ harness: 'codex' }),
+      context({
+        runSourceCommand: async () => ({ kind: 'not-started', code: 'ENOENT' }),
+      })
+    );
+    expect(result.state).toBe('undeliverable');
   });
 
   it('reads undeliverable before Codex has named its thread, without running anything', async () => {

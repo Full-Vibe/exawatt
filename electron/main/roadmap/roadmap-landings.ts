@@ -1,7 +1,6 @@
-import { execFile } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
-import { promisify } from 'util';
+import { commandOutput } from '../unattended-command';
 import { normalizeDeliveryRecord } from '@exawatt/core/delivery-vocabulary';
 import type {
   RoadmapDeliveryCandidate,
@@ -21,8 +20,6 @@ import type {
  * lens renders as nothing at all. Zero tickets in a readable queue is a
  * different claim and is reported as such.
  */
-
-const execFileAsync = promisify(execFile);
 
 /** Newest ticket files read per poll. The queue is FIFO, so every ticket
  *  still in flight is among the newest; everything older is history. */
@@ -405,11 +402,11 @@ function assertValidProjectDir(projectDir: string): void {
 }
 
 async function git(projectDir: string, args: string[]): Promise<string> {
-  const { stdout } = await execFileAsync('git', ['-C', projectDir, ...args], {
-    timeout: 5000,
+  return commandOutput('git', ['-C', projectDir, ...args], {
+    label: 'git.landings',
+    timeoutMs: 5000,
     maxBuffer: 512 * 1024,
   });
-  return stdout;
 }
 
 /** Commits are immutable, so a resolved subject never changes; a failed

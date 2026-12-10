@@ -11,15 +11,9 @@
  * process group, and bounded output. Nothing here is a credential: the
  * harness makes the request under its own sign-in.
  */
-import { spawn } from 'node:child_process';
-import {
-  defaultShell,
-  planUnattendedLaunch,
-  shellQuote,
-} from '../pty/login-shell';
+import { defaultShell, runLoginShell, shellQuote } from '../pty/login-shell';
 
 const MAX_STDOUT_BYTES = 1024 * 1024;
-const MAX_STDERR_BYTES = 64 * 1024;
 
 /** What one run of the command produced. */
 export type HarnessCommandRun =
@@ -64,56 +58,33 @@ export function createLoginShellCommandRunner(
   const command = `${options.command} ${options.args.map(shellQuote).join(' ')}`;
   return async timeoutMs => {
     const shell = await resolveShell();
-    const launch = planUnattendedLaunch(shell, { command });
-    return new Promise<HarnessCommandRun>(resolve => {
-      let settled = false;
-      const settle = (run: HarnessCommandRun) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(run);
-      };
-      let child: ReturnType<typeof spawn>;
-      try {
-        child = spawn(launch.file, launch.args, {
-          cwd: launch.cwd,
-          env: { ...process.env, SHELL: shell, ...options.env },
-          stdio: ['ignore', 'pipe', 'pipe'],
-          detached: true,
-        });
-      } catch {
-        resolve({ kind: 'spawn-failed' });
-        return;
-      }
-      const killGroup = () => {
-        if (!child.pid) return;
-        try {
-          process.kill(-child.pid, 'SIGKILL');
-        } catch {
-          child.kill('SIGKILL');
-        }
-      };
-      const timer = setTimeout(() => {
-        killGroup();
-        settle({ kind: 'timed-out' });
-      }, timeoutMs);
-      let stdout = '';
-      let stderr = '';
-      child.stdout?.on('data', (data: Buffer) => {
-        if (stdout.length < MAX_STDOUT_BYTES) stdout += data.toString();
-      });
-      child.stderr?.on('data', (data: Buffer) => {
-        if (stderr.length < MAX_STDERR_BYTES) stderr += data.toString();
-        if (!settled && options.signInPrompt?.test(stderr)) {
-          killGroup();
-          settle({ kind: 'sign-in-required' });
-        }
-      });
-      child.on('error', () => settle({ kind: 'spawn-failed' }));
-      child.on('close', code =>
-        settle({ kind: 'finished', exitCode: code ?? -1, stdout, stderr })
-      );
+    const run = await runLoginShell(shell, command, {
+      label: `plan-read.${options.command}`,
+      env: { ...process.env, SHELL: shell, ...options.env },
+      timeoutMs,
+      maxBuffer: MAX_STDOUT_BYTES,
+      stopOnStderr: options.signInPrompt,
     });
+    switch (run.kind) {
+      case 'exited':
+        return {
+          kind: 'finished',
+          exitCode: run.exitCode,
+          stdout: run.stdout,
+          stderr: run.stderr,
+        };
+      case 'timed-out':
+        return { kind: 'timed-out' };
+      case 'stopped':
+        return { kind: 'sign-in-required' };
+      case 'not-started':
+        return { kind: 'spawn-failed' };
+      // Ended from outside, or more output than a usage read prints: it
+      // finished without an answer anyone can read.
+      case 'signalled':
+      case 'overflowed':
+        return { kind: 'finished', exitCode: -1, stdout: '', stderr: '' };
+    }
   };
 }
 

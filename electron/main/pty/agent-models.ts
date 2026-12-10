@@ -743,11 +743,13 @@ async function readAntigravityModelCatalog(
       ? `${shellQuote(executable)} models`
       : 'agy models';
     const result = await runLoginShell(shell, catalogCommand, {
+      label: 'model-catalog.antigravity',
       cwd,
-      timeout: 20_000,
+      timeoutMs: 20_000,
       maxBuffer: 2 * 1024 * 1024,
     });
-    stdout = result.stdout;
+    // A probe cut off at its deadline printed part of a catalog at most.
+    if (result.kind === 'exited') stdout = result.stdout;
   } catch {
     // A failed probe leaves the catalog source-owned: no row is invented.
   }
@@ -1094,11 +1096,14 @@ async function readClaudeModelOptions(
     `--output-format stream-json --verbose -p`;
   try {
     const result = await runLoginShell(shell, catalogCommand, {
+      label: 'model-catalog.claude',
       cwd,
-      timeout: 20_000,
+      timeoutMs: 20_000,
       maxBuffer: 5 * 1024 * 1024,
     });
-    return result.timedOut ? null : parseClaudeModelCatalog(result.stdout);
+    return result.kind === 'exited'
+      ? parseClaudeModelCatalog(result.stdout)
+      : null;
   } catch {
     // Older CLIs, a failed launch, or a slow cold start leave the catalog
     // unknown; the caller then reports the configured values it can see
@@ -1207,11 +1212,13 @@ async function listCodexModels(
       ? `${shellQuote(executable)} debug models`
       : 'codex debug models';
     const result = await runLoginShell(shell, catalogCommand, {
+      label: 'model-catalog.codex',
       cwd,
-      timeout: 5_000,
+      timeoutMs: 5_000,
       maxBuffer: 5 * 1024 * 1024,
     });
-    stdout = result.stdout;
+    // A probe cut off at its deadline printed part of a catalog at most.
+    if (result.kind === 'exited') stdout = result.stdout;
   } catch {
     // Offline/older CLIs still expose an explicitly configured model.
   }
@@ -1318,11 +1325,13 @@ async function readOpencodeModelCatalog(
       ? `${shellQuote(executable)} models --verbose`
       : 'opencode models --verbose';
     const result = await runLoginShell(shell, catalogCommand, {
+      label: 'model-catalog.opencode',
       cwd,
-      timeout: 20_000,
+      timeoutMs: 20_000,
       maxBuffer: 8 * 1024 * 1024,
     });
-    stdout = result.stdout;
+    // A probe cut off at its deadline printed part of a catalog at most.
+    if (result.kind === 'exited') stdout = result.stdout;
   } catch {
     // A failed catalog probe leaves the source default explicit and adds no
     // invented rows. Provider credentials remain entirely source-owned.
@@ -1362,11 +1371,13 @@ export async function readGrokModelCatalog(
       ? `${shellQuote(executable)} models`
       : 'grok models';
     const result = await runLoginShell(shell, catalogCommand, {
+      label: 'model-catalog.grok',
       cwd,
-      timeout: 20_000,
+      timeoutMs: 20_000,
       maxBuffer: 2 * 1024 * 1024,
     });
-    stdout = result.stdout;
+    // A probe cut off at its deadline printed part of a catalog at most.
+    if (result.kind === 'exited') stdout = result.stdout;
   } catch {
     // A failed probe leaves the catalog explicitly unavailable. No row is
     // invented, and no credential is read to compensate.

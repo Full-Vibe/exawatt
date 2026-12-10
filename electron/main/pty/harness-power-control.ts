@@ -1,16 +1,11 @@
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import path from 'node:path';
 import type { PtyHarness } from '@exawatt/core';
 import type { PtyPowerControl } from '@exawatt/core/desktop-bridge';
 import { harnessDescriptor } from './harness-registry';
-import {
-  loginShellFamily,
-  planUnattendedLaunch,
-  shellQuote,
-} from './login-shell';
+import { loginShellFamily, runLoginShell, shellQuote } from './login-shell';
 
-const execFileAsync = promisify(execFile);
+/** A probe command that did not run to a zero exit status answered nothing. */
+class ProbeUnanswered extends Error {}
 
 interface ProbeRequest {
   harness: PtyHarness;
@@ -47,18 +42,16 @@ export async function probeHarnessPowerControl(
     };
   }
   const run = async (command: string): Promise<string> => {
-    const launch = planUnattendedLaunch(request.shell, {
-      command,
-      directory: request.cwd,
-    });
-    const { stdout } = await execFileAsync(launch.file, launch.args, {
-      cwd: launch.cwd,
+    const result = await runLoginShell(request.shell, command, {
+      label: 'power-control.probe',
+      cwd: request.cwd,
       env: request.env ?? { ...process.env, SHELL: request.shell },
-      timeout: 3_000,
+      timeoutMs: 3_000,
       maxBuffer: 64 * 1024,
-      encoding: 'utf8',
     });
-    return stdout.trim();
+    if (result.kind !== 'exited' || result.exitCode !== 0)
+      throw new ProbeUnanswered(result.kind);
+    return result.stdout.trim();
   };
   let executable: string | undefined;
   let version: string | undefined;

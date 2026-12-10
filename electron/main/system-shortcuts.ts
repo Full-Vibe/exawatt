@@ -1,11 +1,8 @@
-import { execFile } from 'child_process';
-import { promisify } from 'util';
 import { existsSync } from 'fs';
 import { join } from 'path';
 import { homedir } from 'os';
 import { handleTrusted } from './ipc-security';
-
-const execFileAsync = promisify(execFile);
+import { commandOutput } from './unattended-command';
 
 /**
  * macOS system-shortcut truth (ENG-016 D19 amendment): expose the user's
@@ -31,10 +28,14 @@ export function registerSystemShortcutIPC(): void {
     // rather than falling back to "unverified".
     if (!existsSync(plistPath)) return {};
     try {
-      const { stdout } = await execFileAsync(
+      const stdout = await commandOutput(
         '/usr/bin/plutil',
         ['-convert', 'json', '-o', '-', plistPath],
-        { timeout: 4_000, maxBuffer: 4 * 1024 * 1024 }
+        {
+          label: 'system-shortcuts.plutil',
+          timeoutMs: 4_000,
+          maxBuffer: 4 * 1024 * 1024,
+        }
       );
       return JSON.parse(stdout) as unknown;
     } catch {

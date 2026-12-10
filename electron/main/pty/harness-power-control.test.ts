@@ -1,12 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { probeHarnessPowerControl } from './harness-power-control';
 
+// The boundary is the command owner: it resolves a `CommandRun` and never
+// rejects, so neither does this double.
 const run = vi.hoisted(() => vi.fn());
-vi.mock('node:child_process', () => ({
-  execFile: Object.assign(vi.fn(), {
-    [Symbol.for('nodejs.util.promisify.custom')]: run,
-  }),
-}));
+vi.mock('../unattended-command', () => ({ runCommand: run }));
+
+const answered = (stdout: string) => ({
+  kind: 'exited' as const,
+  exitCode: 0,
+  stdout,
+  stderr: '',
+});
 
 const request = {
   harness: 'codex' as const,
@@ -22,11 +27,11 @@ afterEach(() => vi.unstubAllGlobals());
 describe('per-launch source sleep control probe', () => {
   it('pins only the executable whose version and override were recognized', async () => {
     run
-      .mockResolvedValueOnce({ stdout: '/opt/codex\n' })
-      .mockResolvedValueOnce({ stdout: 'codex-cli 0.156.1\n' })
-      .mockResolvedValueOnce({
-        stdout: 'other stable true\nprevent_idle_sleep experimental false\n',
-      });
+      .mockResolvedValueOnce(answered('/opt/codex\n'))
+      .mockResolvedValueOnce(answered('codex-cli 0.156.1\n'))
+      .mockResolvedValueOnce(
+        answered('other stable true\nprevent_idle_sleep experimental false\n')
+      );
     const env = {
       ...process.env,
       PATH: '/fixture/bin',
@@ -45,7 +50,7 @@ describe('per-launch source sleep control probe', () => {
       expect(args.at(-1)).toContain("cd -- '/tmp/power project'");
       expect(options.cwd).not.toBe(request.cwd);
       expect(options.env).toBe(env);
-      expect(options.timeout).toBeGreaterThan(0);
+      expect(options.timeoutMs).toBeGreaterThan(0);
     }
     expect(run.mock.calls[2][1].at(-1)).toContain(
       "'/opt/codex' --disable prevent_idle_sleep features list"
@@ -55,7 +60,7 @@ describe('per-launch source sleep control probe', () => {
   it.each(['0.155.0', '0.156.2', '9.9.9-fixture'])(
     'does not force a feature on unverified version %s',
     async version => {
-      run.mockResolvedValue({ stdout: `codex-cli ${version}` });
+      run.mockResolvedValue(answered(`codex-cli ${version}`));
       expect(
         await probeHarnessPowerControl({ ...request, executable: '/opt/codex' })
       ).toMatchObject({ state: 'unknown', version });
@@ -69,27 +74,39 @@ describe('per-launch source sleep control probe', () => {
     'prevent_idle_sleep experimental false\nprevent_idle_sleep experimental false',
   ])('requires an unambiguous disabled feature: %s', async stdout => {
     run
-      .mockResolvedValueOnce({ stdout: 'codex-cli 0.156.1' })
-      .mockResolvedValueOnce({ stdout });
+      .mockResolvedValueOnce(answered('codex-cli 0.156.1'))
+      .mockResolvedValueOnce(answered(stdout));
     expect(
       await probeHarnessPowerControl({ ...request, executable: '/opt/codex' })
     ).toMatchObject({ state: 'unknown' });
   });
 
-  it('degrades timeouts/errors to unknown without exposing process output', async () => {
-    run.mockRejectedValue(new Error('private stderr'));
-    const result = await probeHarnessPowerControl(request);
-    expect(result).toMatchObject({
-      state: 'unknown',
-      reason: 'Control probe failed',
-    });
-    expect(JSON.stringify(result)).not.toContain('private');
-  });
+  it.each([
+    { kind: 'timed-out' as const },
+    { kind: 'not-started' as const, code: 'EAGAIN' },
+    {
+      kind: 'exited' as const,
+      exitCode: 1,
+      stdout: '',
+      stderr: 'private stderr',
+    },
+  ])(
+    'degrades a probe that $kind to unknown without exposing process output',
+    async outcome => {
+      run.mockResolvedValue(outcome);
+      const result = await probeHarnessPowerControl(request);
+      expect(result).toMatchObject({
+        state: 'unknown',
+        reason: 'Control probe failed',
+      });
+      expect(JSON.stringify(result)).not.toContain('private');
+    }
+  );
 
   it.each(['codex is a function', '/opt/codex\nstartup output'])(
     'preserves ambiguous shell resolution as unknown',
     async stdout => {
-      run.mockResolvedValue({ stdout });
+      run.mockResolvedValue(answered(stdout));
       expect(await probeHarnessPowerControl(request)).toMatchObject({
         state: 'unknown',
       });
@@ -98,7 +115,7 @@ describe('per-launch source sleep control probe', () => {
   );
 
   it('preserves a Fish function instead of bypassing it for the PATH binary', async () => {
-    run.mockResolvedValueOnce({ stdout: 'function\n' });
+    run.mockResolvedValueOnce(answered('function\n'));
     expect(
       await probeHarnessPowerControl({
         ...request,
@@ -111,12 +128,12 @@ describe('per-launch source sleep control probe', () => {
 
   it('verifies a plain Fish executable after resolving invocation precedence', async () => {
     run
-      .mockResolvedValueOnce({ stdout: 'file\n' })
-      .mockResolvedValueOnce({ stdout: '/opt/codex\n' })
-      .mockResolvedValueOnce({ stdout: 'codex-cli 0.156.1\n' })
-      .mockResolvedValueOnce({
-        stdout: 'prevent_idle_sleep experimental false\n',
-      });
+      .mockResolvedValueOnce(answered('file\n'))
+      .mockResolvedValueOnce(answered('/opt/codex\n'))
+      .mockResolvedValueOnce(answered('codex-cli 0.156.1\n'))
+      .mockResolvedValueOnce(
+        answered('prevent_idle_sleep experimental false\n')
+      );
     expect(
       await probeHarnessPowerControl({
         ...request,

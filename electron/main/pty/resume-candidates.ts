@@ -1,14 +1,12 @@
 import path from 'path';
 import fs from 'fs';
-import { execFile } from 'child_process';
-import { promisify } from 'util';
 import type { AgentHarness, PtyHarness } from './session-manager';
 import {
   RecentConversationCatalog,
   nativeHistoryAdapter,
   parseOpencodeSessionList,
 } from './conversation-catalog';
-import { defaultShell, planUnattendedLaunch, shellQuote } from './login-shell';
+import { defaultShell, runLoginShell, shellQuote } from './login-shell';
 import type {
   HarnessResumeCandidate,
   ReconciledResumeIdentity,
@@ -16,8 +14,6 @@ import type {
 } from '@exawatt/core/desktop-bridge';
 
 export { parseOpencodeSessionList } from './conversation-catalog';
-
-const execFileAsync = promisify(execFile);
 
 const catalogs = new Map<string, RecentConversationCatalog>();
 
@@ -33,22 +29,20 @@ async function listOpencodeResumeCandidates(
       ? path.join(process.env.EXAWATT_TEST_HARNESS_BIN, 'opencode')
       : null;
   const invocation = testExecutable ? shellQuote(testExecutable) : 'opencode';
-  let stdout = '';
-  try {
-    const launch = planUnattendedLaunch(shell, {
-      command: `${invocation} --pure session list --format json --max-count 200`,
-      directory: cwd,
-    });
-    const result = await execFileAsync(launch.file, launch.args, {
-      cwd: launch.cwd,
-      timeout: Math.max(1, Math.min(15_000, timeoutMs)),
+  const run = await runLoginShell(
+    shell,
+    `${invocation} --pure session list --format json --max-count 200`,
+    {
+      label: 'opencode.session-list',
+      cwd,
+      timeoutMs: Math.max(1, Math.min(15_000, timeoutMs)),
       maxBuffer: 2 * 1024 * 1024,
-      encoding: 'utf8',
-    });
-    stdout = result.stdout;
-  } catch {
+    }
+  );
+  if (run.kind !== 'exited' || run.exitCode !== 0) {
     throw new Error('OpenCode session catalog command failed');
   }
+  const stdout = run.stdout;
   try {
     if (!Array.isArray(JSON.parse(stdout) as unknown)) {
       throw new Error('not an array');
@@ -101,22 +95,20 @@ export async function opencodeSessionAgent(
       ? path.join(process.env.EXAWATT_TEST_HARNESS_BIN, 'opencode')
       : null;
   const invocation = testExecutable ? shellQuote(testExecutable) : 'opencode';
-  let stdout = '';
-  try {
-    const launch = planUnattendedLaunch(shell, {
-      command: `${invocation} --pure export ${shellQuote(sessionId)}`,
-      directory: cwd,
-    });
-    const result = await execFileAsync(launch.file, launch.args, {
-      cwd: launch.cwd,
-      timeout: Math.max(1, Math.min(15_000, timeoutMs)),
+  const run = await runLoginShell(
+    shell,
+    `${invocation} --pure export ${shellQuote(sessionId)}`,
+    {
+      label: 'opencode.session-export',
+      cwd,
+      timeoutMs: Math.max(1, Math.min(15_000, timeoutMs)),
       maxBuffer: 2 * 1024 * 1024,
-      encoding: 'utf8',
-    });
-    stdout = result.stdout;
-  } catch {
+    }
+  );
+  if (run.kind !== 'exited' || run.exitCode !== 0) {
     throw new Error('OpenCode session export command failed');
   }
+  const stdout = run.stdout;
   let parsed: unknown;
   try {
     parsed = JSON.parse(stdout) as unknown;

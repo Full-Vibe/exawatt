@@ -25,6 +25,7 @@ import {
   configureLoginEnvironmentDiagnostics,
   warmHarnessEnvironment,
 } from './pty/harness-homes';
+import { configureCommandDiagnostics } from './unattended-command';
 import {
   UnhandledRejectionTrace,
   installUnhandledRejectionTrace,
@@ -110,6 +111,7 @@ export function installMainInstrumentation(
   power: { on(event: 'suspend' | 'resume', listener: () => void): unknown }
 ): void {
   configureJsonStoreDiagnostics(record);
+  configureCommandDiagnostics(record);
   // Standing main-thread instrumentation: the next beachball records itself.
   // Started before the window so a stall during startup is captured too.
   const stallTrace = installMainThreadStallTrace(

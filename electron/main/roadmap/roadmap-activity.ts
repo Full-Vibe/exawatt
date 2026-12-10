@@ -1,9 +1,6 @@
-import { execFile } from 'child_process';
-import { promisify } from 'util';
 import * as path from 'path';
 import type { RoadmapProjectChange } from '@exawatt/core/desktop-bridge';
-
-const execFileAsync = promisify(execFile);
+import { commandOutput } from '../unattended-command';
 
 export async function readRoadmapActivity(
   projectDir: string
@@ -12,10 +9,10 @@ export async function readRoadmapActivity(
     throw new Error('Invalid Project directory');
   }
   try {
-    const { stdout } = await execFileAsync(
+    const stdout = await commandOutput(
       'git',
       ['-C', projectDir, 'log', '-30', '--pretty=%H%x00%ct%x00%s'],
-      { timeout: 5000, maxBuffer: 512 * 1024 }
+      { label: 'git.log', timeoutMs: 5000, maxBuffer: 512 * 1024 }
     );
     return stdout
       .split('\n')

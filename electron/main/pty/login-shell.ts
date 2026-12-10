@@ -1,8 +1,11 @@
 import * as os from 'os';
 import * as path from 'path';
 import * as fs from 'fs';
-import { execFile, spawn } from 'child_process';
-import { promisify } from 'util';
+import {
+  runCommand,
+  type CommandOptions,
+  type CommandRun,
+} from '../unattended-command';
 
 /**
  * ONE owner for "run something through the operator's LOGIN shell".
@@ -45,14 +48,39 @@ import { promisify } from 'util';
  */
 
 /**
- * The USER'S default (login) shell — fish/zsh/bash/... — not a hardcoded one.
+ * The USER'S default (login) shell (fish/zsh/bash/...), not a hardcoded one.
  * Directory services is the source of truth (the SHELL env var lies whenever
  * the app was launched from a different shell or a harness), but every
- * candidate is VALIDATED for executability — a stale UserShell (uninstalled
+ * candidate is VALIDATED for executability: a stale UserShell (uninstalled
  * brew shell, Intel-path leftover) must degrade to the next candidate, not
  * brick every launch. Async: no subprocess/fs waits on the main event loop.
+ *
+ * Every launch, probe, bus door and plan read asks this first, so it must
+ * never hold them (BUG-357):
+ *
+ * - Directory services is asked with a deadline, by one probe at a time that
+ *   every concurrent caller joins. Before, each caller started its own
+ *   `dscl` and waited on it with no bound.
+ * - Only what directory services said is kept for the run. When it cannot
+ *   answer, callers get the fallback (`$SHELL`, then zsh, then sh) for that
+ *   call only, and it is asked again after `retryMs`. Before, the fallback
+ *   was kept for the life of the process: one failed `dscl` meant every
+ *   later launch used `$SHELL`, which names the wrong shell whenever Exawatt
+ *   was started from another one.
  */
-let cachedShell: string | null = null;
+interface DefaultShellSources {
+  /** What directory services names, or null when it gave no answer. */
+  directoryShell(): Promise<string | null>;
+  environmentShell(): string;
+  isExecutable(file: string): Promise<boolean>;
+  now(): number;
+  /** How long after a failed read directory services is asked again. */
+  retryMs: number;
+}
+
+const DIRECTORY_SHELL_TIMEOUT_MS = 2_000;
+const DIRECTORY_SHELL_RETRY_MS = 30_000;
+
 async function isExecutable(p: string): Promise<boolean> {
   try {
     await fs.promises.access(p, fs.constants.X_OK);
@@ -61,32 +89,74 @@ async function isExecutable(p: string): Promise<boolean> {
     return false;
   }
 }
-export async function defaultShell(): Promise<string> {
-  if (cachedShell) return cachedShell;
-  const candidates: string[] = [];
-  if (process.platform === 'darwin') {
-    try {
-      const { stdout } = await promisify(execFile)('/usr/bin/dscl', [
-        '.',
-        '-read',
-        path.posix.join('/Users', os.userInfo().username),
-        'UserShell',
-      ]);
-      candidates.push(stdout.replace('UserShell:', '').trim());
-    } catch {
-      // directory services unavailable — fall through to env
+
+async function readDirectoryShell(): Promise<string | null> {
+  if (process.platform !== 'darwin') return null;
+  const run = await runCommand(
+    '/usr/bin/dscl',
+    [
+      '.',
+      '-read',
+      path.posix.join('/Users', os.userInfo().username),
+      'UserShell',
+    ],
+    {
+      label: 'default-shell',
+      timeoutMs: DIRECTORY_SHELL_TIMEOUT_MS,
+      maxBuffer: 16 * 1024,
     }
-  }
-  candidates.push((process.env.SHELL || '').trim(), '/bin/zsh');
-  for (const c of candidates) {
-    if (c && (await isExecutable(c))) {
-      cachedShell = c;
-      return c;
-    }
-  }
-  cachedShell = '/bin/sh';
-  return cachedShell;
+  );
+  if (run.kind !== 'exited' || run.exitCode !== 0) return null;
+  return run.stdout.replace('UserShell:', '').trim() || null;
 }
+
+export function createDefaultShellResolver(
+  sources: DefaultShellSources
+): () => Promise<string> {
+  let known: string | null = null;
+  let probe: Promise<string | null> | null = null;
+  let failedAt: number | null = null;
+
+  const askDirectory = (): Promise<string | null> => {
+    probe ??= sources
+      .directoryShell()
+      .catch(() => null)
+      .then(async named => {
+        const usable =
+          named && (await sources.isExecutable(named)) ? named : null;
+        if (usable) known = usable;
+        failedAt = usable ? null : sources.now();
+        return usable;
+      })
+      .finally(() => {
+        probe = null;
+      });
+    return probe;
+  };
+
+  return async () => {
+    if (known) return known;
+    const waiting =
+      failedAt !== null && sources.now() - failedAt < sources.retryMs;
+    if (!waiting) {
+      const named = await askDirectory();
+      if (named) return named;
+    }
+    for (const candidate of [sources.environmentShell(), '/bin/zsh']) {
+      if (candidate && (await sources.isExecutable(candidate)))
+        return candidate;
+    }
+    return '/bin/sh';
+  };
+}
+
+export const defaultShell = createDefaultShellResolver({
+  directoryShell: readDirectoryShell,
+  environmentShell: () => (process.env.SHELL || '').trim(),
+  isExecutable,
+  now: Date.now,
+  retryMs: DIRECTORY_SHELL_RETRY_MS,
+});
 
 /** Families differ in how a login shell is asked to run one command. */
 export type LoginShellFamily = 'fish' | 'csh' | 'powershell' | 'posix';
@@ -337,86 +407,21 @@ export async function observedShellStartupArtifacts(): Promise<string[]> {
 }
 
 /**
- * `execFile`'s own `timeout` is not a deadline (ENG-016 D49).
- *
- * It sends SIGTERM to the process it spawned — the LOGIN SHELL — and then
- * keeps waiting for stdio EOF. A grandchild like `claude` or `opencode`
- * inherits those pipes, survives its parent's SIGTERM, and holds stdout open,
- * so the promise never settles. Upstream, `pty:listAgentModels` never
- * answered, the composer's `modelCatalog` stayed null, and the effort control
- * span "Detecting…" for the rest of the session (operator, 2026-08-04).
- *
- * This wrapper spawns a detached process GROUP and, at the deadline, kills the
- * whole group and resolves with whatever was read. A probe that misses its
- * deadline is a probe that failed: callers already degrade to configured
- * values with honest provenance.
+ * Run one command through the operator's login shell, unattended: planned by
+ * `planUnattendedLaunch` (the sandbox of decision 0054, startup outside the
+ * Project) and run by `runCommand`, which answers by the deadline whatever
+ * the shell or anything it started does (ENG-016 D49). A probe that misses
+ * its deadline is `timed-out`, never an empty answer.
  */
-interface LoginShellRun {
-  stdout: string;
-  /** The deadline passed and the process group was killed. */
-  timedOut: boolean;
-  /** The shell's exit status; null when it was killed, timed out or never
-   *  started. */
-  exitCode: number | null;
-  /** Output passed `maxBuffer` and was cut: what was read is incomplete. */
-  overflowed: boolean;
-}
-
 export async function runLoginShell(
   shell: string,
   command: string,
-  options: { cwd: string; timeout: number; maxBuffer: number }
-): Promise<LoginShellRun> {
-  const launch = planUnattendedLaunch(shell, {
-    command,
-    directory: options.cwd,
-  });
-  const child = spawn(launch.file, launch.args, {
-    cwd: launch.cwd,
-    detached: true,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  let stdout = '';
-  let overflowed = false;
-  child.stdout.setEncoding('utf8');
-  child.stdout.on('data', chunk => {
-    if (overflowed) return;
-    stdout += String(chunk);
-    if (stdout.length > options.maxBuffer) {
-      overflowed = true;
-      stdout = stdout.slice(0, options.maxBuffer);
-    }
-  });
-  // stderr is drained but discarded: an unread pipe fills and blocks the child.
-  child.stderr.resume();
-
-  const killGroup = () => {
-    if (child.pid === undefined) return;
-    try {
-      // Negative pid targets the whole detached group, so a grandchild that
-      // outlives its shell cannot keep the pipes — or this promise — open.
-      process.kill(-child.pid, 'SIGKILL');
-    } catch {
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        // Already gone.
-      }
-    }
-  };
-
-  return new Promise(resolve => {
-    let settled = false;
-    const finish = (timedOut: boolean, exitCode: number | null) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (timedOut) killGroup();
-      resolve({ stdout, timedOut, exitCode, overflowed });
-    };
-    const timer = setTimeout(() => finish(true, null), options.timeout);
-    timer.unref?.();
-    child.on('close', code => finish(false, code));
-    child.on('error', () => finish(false, null));
-  });
+  options: Omit<CommandOptions, 'cwd'> & {
+    /** Directory the command works in; startup files never run there. */
+    cwd?: string | null;
+  }
+): Promise<CommandRun> {
+  const { cwd, ...run } = options;
+  const launch = planUnattendedLaunch(shell, { command, directory: cwd });
+  return runCommand(launch.file, launch.args, { ...run, cwd: launch.cwd });
 }

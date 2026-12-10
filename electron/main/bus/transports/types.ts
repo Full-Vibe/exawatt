@@ -8,6 +8,7 @@
  * from the descriptor and calls `deliver`; it never branches on a harness id.
  */
 import type { AgentHarness, MessagingTransport } from '@exawatt/core';
+import type { CommandRun } from '../../unattended-command';
 
 /** The live Session a message is for. */
 export interface BusTarget {
@@ -43,11 +44,10 @@ export interface TerminalDoor {
  *  quoting rules (fish reads `\\` inside single quotes) can alter it. */
 export type SourceCommandArg = string | { env: string; value: string };
 
-export interface SourceCommandResult {
-  exitCode: number | null;
-  stdout: string;
-  stderr: string;
-}
+/** How a source command ended. Only `exited` has an exit status and output;
+ *  a run cut off at its deadline says so, and a door must not read that as
+ *  the CLI's refusal. */
+export type SourceCommandResult = CommandRun;
 
 export interface BusDeliveryContext {
   /** Exactly what the recipient receives: the stamped text for a peer

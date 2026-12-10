@@ -7,13 +7,8 @@
  * Literal arguments are shell-quoted; free text travels in the environment
  * and is referenced as `"$NAME"`, so no shell's quoting rules can alter it.
  */
-import { execFile } from 'child_process';
 import path from 'path';
-import {
-  defaultShell,
-  planUnattendedLaunch,
-  shellQuote,
-} from '../pty/login-shell';
+import { defaultShell, runLoginShell, shellQuote } from '../pty/login-shell';
 import type { SourceCommandArg, SourceCommandResult } from './transports/types';
 
 const SOURCE_COMMAND_TIMEOUT_MS = 20_000;
@@ -45,6 +40,11 @@ export function sourceCommandLine(
   return { command: words.join(' '), env };
 }
 
+/**
+ * Answers by `SOURCE_COMMAND_TIMEOUT_MS`, whatever the CLI or anything it
+ * started does. A run that did not reach its own exit status is its own
+ * outcome, so a door cannot read a hung `codex queue` as a refusal.
+ */
 export async function runSourceCommand(
   cwd: string,
   launchEnvironment: Record<string, string | undefined>,
@@ -53,30 +53,11 @@ export async function runSourceCommand(
 ): Promise<SourceCommandResult> {
   const shell = await defaultShell();
   const { command, env } = sourceCommandLine(executable, args);
-  const launch = planUnattendedLaunch(shell, { command, directory: cwd });
-  return new Promise(resolve => {
-    execFile(
-      launch.file,
-      launch.args,
-      {
-        cwd: launch.cwd,
-        env: { ...launchEnvironment, ...env },
-        timeout: SOURCE_COMMAND_TIMEOUT_MS,
-        maxBuffer: 256 * 1024,
-      },
-      (error, stdout, stderr) => {
-        const code =
-          error && typeof (error as NodeJS.ErrnoException).code === 'number'
-            ? (error as unknown as { code: number }).code
-            : error
-              ? null
-              : 0;
-        resolve({
-          exitCode: code,
-          stdout: String(stdout),
-          stderr: String(stderr),
-        });
-      }
-    );
+  return runLoginShell(shell, command, {
+    label: 'bus.source-command',
+    cwd,
+    env: { ...launchEnvironment, ...env },
+    timeoutMs: SOURCE_COMMAND_TIMEOUT_MS,
+    maxBuffer: 256 * 1024,
   });
 }

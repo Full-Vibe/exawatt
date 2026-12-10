@@ -46,6 +46,25 @@ export function codexQueueTransport(executable = 'codex'): BusTransport {
         '--message',
         { env: 'EXAWATT_BUS_MESSAGE', value: context.text },
       ]);
+      if (result.kind === 'not-started') {
+        return {
+          state: 'undeliverable',
+          reason: `codex queue could not be started (${result.code})`,
+          adapter: ADAPTER,
+        };
+      }
+      // Cut off before its own exit status: Codex may have queued it or may
+      // not. Neither a delivery nor a refusal.
+      if (result.kind !== 'exited') {
+        return {
+          state: 'unknown',
+          reason:
+            result.kind === 'timed-out'
+              ? 'codex queue did not answer in time; the message may not have been queued'
+              : 'codex queue ended without an answer; the message may not have been queued',
+          adapter: ADAPTER,
+        };
+      }
       if (result.exitCode === 0) {
         return {
           state: 'queued',

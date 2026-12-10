@@ -1,8 +1,7 @@
-import { spawn } from 'child_process';
 import { EventEmitter } from 'events';
 import { createHash } from 'crypto';
 import type { PtySessionManager } from './session-manager';
-import { defaultShell, planUnattendedLaunch } from './login-shell';
+import { defaultShell, runLoginShell } from './login-shell';
 import {
   recordHostedCallHttpFailure,
   recordHostedCallTransportFailure,
@@ -34,6 +33,8 @@ const MAX_RECENT_INSTRUCTIONS = 8;
 const MAX_RECAP_INPUT_CHARS = 6_000;
 const MAX_RECAP_CHARS = 240;
 const RECAP_CALL_TIMEOUT_MS = 45_000;
+/** A recap is one line; this is only the bound on a model that rambles. */
+const RECAP_MAX_OUTPUT_CHARS = 256 * 1024;
 const RETRY_BASE_MS = 30_000;
 const RETRY_MAX_MS = 10 * 60_000;
 const MAX_GOAL_VISUAL_DATA_URL_CHARS = 2 * 1024 * 1024;
@@ -1154,47 +1155,24 @@ export class ContextSummarizer extends EventEmitter<ContextSummarizerEvents> {
     maxChars: number
   ): Promise<string | null> {
     const shell = await defaultShell();
-    const launch = planUnattendedLaunch(shell, { command: this.recapCommand });
-    return new Promise((resolve, reject) => {
-      const proc = spawn(launch.file, launch.args, {
-        cwd: launch.cwd,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        detached: true,
-      });
-      let out = '';
-      let errorText = '';
-      const timeout = setTimeout(() => {
-        if (proc.pid) {
-          try {
-            process.kill(-proc.pid, 'SIGKILL');
-          } catch {
-            proc.kill('SIGKILL');
-          }
-        }
-        reject(new Error('recap timed out'));
-      }, RECAP_CALL_TIMEOUT_MS);
-      proc.stdout.on('data', (data: Buffer) => (out += data.toString()));
-      proc.stderr.on('data', (data: Buffer) => (errorText += data.toString()));
-      proc.stdin.on('error', () => {});
-      proc.on('error', error => {
-        clearTimeout(timeout);
-        reject(error);
-      });
-      proc.on('close', code => {
-        clearTimeout(timeout);
-        if (code !== 0) {
-          reject(new Error(`recap exited ${code}: ${errorText.slice(0, 200)}`));
-          return;
-        }
-        const line = out
-          .trim()
-          .split('\n')[0]
-          ?.replace(/\p{Cc}/gu, '')
-          .trim();
-        resolve(line ? truncateAtWord(line, maxChars) : null);
-      });
-      proc.stdin.write(input);
-      proc.stdin.end();
+    const run = await runLoginShell(shell, this.recapCommand, {
+      label: 'recap',
+      timeoutMs: RECAP_CALL_TIMEOUT_MS,
+      maxBuffer: RECAP_MAX_OUTPUT_CHARS,
+      stdin: input,
     });
+    if (run.kind === 'timed-out') throw new Error('recap timed out');
+    if (run.kind !== 'exited') throw new Error(`recap ${run.kind}`);
+    if (run.exitCode !== 0) {
+      throw new Error(
+        `recap exited ${run.exitCode}: ${run.stderr.slice(0, 200)}`
+      );
+    }
+    const line = run.stdout
+      .trim()
+      .split('\n')[0]
+      ?.replace(/\p{Cc}/gu, '')
+      .trim();
+    return line ? truncateAtWord(line, maxChars) : null;
   }
 }

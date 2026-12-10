@@ -1,9 +1,9 @@
-import { execFile } from 'child_process';
-import { promisify } from 'util';
 import * as os from 'os';
 import * as path from 'path';
+import { commandOutput } from '../unattended-command';
 
-const execFileAsync = promisify(execFile);
+/** `git` answers in well under a megabyte for every read here. */
+const GIT_MAX_OUTPUT = 1024 * 1024;
 
 /** `~` and `~/x` are how operators type paths — expand before any fs use */
 export function expandTilde(p: string): string {
@@ -54,7 +54,7 @@ export async function joinProjectFolder(
   { foldWorktrees = FOLD_WORKTREES }: { foldWorktrees?: boolean } = {}
 ): Promise<ProjectFolder> {
   try {
-    const { stdout } = await execFileAsync(
+    const stdout = await commandOutput(
       'git',
       // Folding asks only for the common directory, exactly as the join
       // always has; `--show-toplevel` fails inside a bare repository.
@@ -65,7 +65,7 @@ export async function joinProjectFolder(
         '--git-common-dir',
         ...(foldWorktrees ? [] : ['--show-toplevel']),
       ],
-      { timeout: 5000 }
+      { label: 'git.rev-parse', timeoutMs: 5000, maxBuffer: GIT_MAX_OUTPUT }
     );
     const [common = '', toplevel = ''] = stdout
       .split('\n')
@@ -104,10 +104,10 @@ export async function listProjectWorktrees(
   projectDir: string
 ): Promise<string[]> {
   try {
-    const { stdout } = await execFileAsync(
+    const stdout = await commandOutput(
       'git',
       ['-C', projectDir, 'worktree', 'list', '--porcelain', '-z'],
-      { timeout: 5000 }
+      { label: 'git.worktree-list', timeoutMs: 5000, maxBuffer: GIT_MAX_OUTPUT }
     );
     const directories = stdout
       .split('\0')
@@ -135,10 +135,10 @@ export async function createWorktree(
   // branch names may contain slashes (agent/foo); flatten for the dir name
   const dirName = branch.replace(/\//g, '-').replace(/[^\w.-]+/g, '-');
   const dest = path.join(container, dirName);
-  await execFileAsync(
+  await commandOutput(
     'git',
     ['-C', repoDir, 'worktree', 'add', dest, '-b', branch],
-    { timeout: 30000 }
+    { label: 'git.worktree-add', timeoutMs: 30000, maxBuffer: GIT_MAX_OUTPUT }
   );
   return dest;
 }

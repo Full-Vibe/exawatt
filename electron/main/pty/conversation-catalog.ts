@@ -1,8 +1,6 @@
 import fs from 'fs';
 import path from 'path';
 import { randomUUID } from 'crypto';
-import { execFile } from 'child_process';
-import { promisify } from 'util';
 import type { PtyHarness } from './session-manager';
 import { listProjectWorktrees } from './project-resolve';
 import {
@@ -35,7 +33,7 @@ import {
   antigravitySummariesFile,
   readAntigravityConversationSummaries,
 } from './antigravity-source';
-import { defaultShell, planUnattendedLaunch, shellQuote } from './login-shell';
+import { defaultShell, runLoginShell, shellQuote } from './login-shell';
 import {
   claudeProjectsRoot,
   codexHome,
@@ -48,8 +46,6 @@ import type {
   ClosedSessionEntry,
   RecentConversation,
 } from '@exawatt/core/desktop-bridge';
-
-const execFileAsync = promisify(execFile);
 
 export type ConversationHarness = Exclude<PtyHarness, 'shell'>;
 
@@ -1058,16 +1054,20 @@ export class OpenCodeConversationAdapter implements ConversationCatalogAdapter {
         ? path.join(process.env.EXAWATT_TEST_HARNESS_BIN, 'opencode')
         : null;
     const invocation = testExecutable ? shellQuote(testExecutable) : 'opencode';
-    const launch = planUnattendedLaunch(shell, {
-      command: `${invocation} --pure session list --format json --max-count 200`,
-      directory: projectDir,
-    });
-    const result = await execFileAsync(launch.file, launch.args, {
-      cwd: launch.cwd,
-      timeout: 15_000,
-      maxBuffer: 2 * 1024 * 1024,
-      encoding: 'utf8',
-    });
+    const result = await runLoginShell(
+      shell,
+      `${invocation} --pure session list --format json --max-count 200`,
+      {
+        label: 'opencode.session-list',
+        cwd: projectDir,
+        timeoutMs: 15_000,
+        maxBuffer: 2 * 1024 * 1024,
+      }
+    );
+    // A list that timed out or failed is not an empty history.
+    if (result.kind !== 'exited' || result.exitCode !== 0) {
+      throw new Error('OpenCode session catalog command failed');
+    }
     const parsed = JSON.parse(result.stdout) as unknown;
     if (!Array.isArray(parsed)) {
       throw new Error('OpenCode session catalog returned invalid JSON');

@@ -1,4 +1,3 @@
-import { execFile, type ExecFileException } from 'child_process';
 import os from 'os';
 import {
   isSafetyControlEnabled,
@@ -7,6 +6,7 @@ import {
 } from '@exawatt/core';
 import type { DiagnosticRecorder } from '../diagnostics-log';
 import type { HarnessGuard } from '../harness-events/channel';
+import { runCommand, type CommandRun } from '../unattended-command';
 import {
   ListingFailure,
   processKillGuardVerdict,
@@ -33,34 +33,34 @@ const LISTING_PATHS: Record<ListingTool, string> = {
  * (pgrep's "no match" is 1) and resolves; a listing that timed out, could
  * not start, or overflowed rejects, because it answered nothing.
  */
-export function runListing(
+export async function runListing(
   tool: ListingTool,
   args: readonly string[]
 ): Promise<Listing> {
-  return new Promise((resolve, reject) => {
-    execFile(
-      LISTING_PATHS[tool],
-      [...args],
-      { timeout: LISTING_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 },
-      (error: ExecFileException | null, stdout, stderr) => {
-        const out = typeof stdout === 'string' ? stdout : '';
-        const err = typeof stderr === 'string' ? stderr : '';
-        if (!error) return resolve({ stdout: out, stderr: err, exitCode: 0 });
-        if (typeof error.code === 'number' && !error.killed && !error.signal) {
-          return resolve({ stdout: out, stderr: err, exitCode: error.code });
-        }
-        reject(new ListingFailure(listingFailureCause(tool, error)));
-      }
-    );
+  const run = await runCommand(LISTING_PATHS[tool], args, {
+    label: `safety.${tool}`,
+    timeoutMs: LISTING_TIMEOUT_MS,
+    maxBuffer: 8 * 1024 * 1024,
   });
+  if (run.kind !== 'exited') {
+    throw new ListingFailure(listingFailureCause(tool, run));
+  }
+  return { stdout: run.stdout, stderr: run.stderr, exitCode: run.exitCode };
 }
 
-function listingFailureCause(tool: ListingTool, error: ExecFileException) {
-  if (error.killed || error.signal) {
+function listingFailureCause(
+  tool: ListingTool,
+  run: Exclude<CommandRun, { kind: 'exited' }>
+) {
+  if (run.kind === 'timed-out') {
     return `${tool} did not answer within ${LISTING_TIMEOUT_MS / 1000}s`;
   }
-  if (error.code === 'ENOENT') return `${tool} is missing`;
-  return `${tool} failed (${String(error.code ?? error.message)})`;
+  if (run.kind === 'not-started') {
+    return run.code === 'ENOENT'
+      ? `${tool} is missing`
+      : `${tool} failed (${run.code})`;
+  }
+  return `${tool} failed (${run.kind})`;
 }
 
 function bashCommandOf(payload: unknown): string | null {

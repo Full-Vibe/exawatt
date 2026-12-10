@@ -1,5 +1,3 @@
-import { execFile } from 'child_process';
-import { promisify } from 'util';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -39,7 +37,7 @@ import {
   parseAntigravityModelRows,
   parseAntigravityVersion,
 } from './antigravity-source';
-import { planUnattendedLaunch, shellQuote } from './login-shell';
+import { runLoginShell, shellQuote } from './login-shell';
 import {
   parseGrokAuthBanner,
   parseGrokModelCatalog,
@@ -51,8 +49,6 @@ import {
 } from './generated-agent-source-declarations';
 
 import { delegationObservations } from '../harness-events/delegation-observation';
-
-const execFileAsync = promisify(execFile);
 
 /** Every snapshot this module produces is observed by THIS process. */
 const LIVE_OBSERVATION: AgentSourceObservation = { origin: 'live' };
@@ -99,7 +95,6 @@ async function loginShellCommand(
   timeout = 3_000,
   directory: string | null = null
 ): Promise<CommandResult> {
-  const launch = planUnattendedLaunch(shell, { command, directory });
   // Test-only telemetry: the one chokepoint every registry probe passes
   // through, so a probe can count login shells per gesture instead of
   // guessing (BUG-062's second number).
@@ -116,38 +111,30 @@ async function loginShellCommand(
       // Telemetry never changes the probe.
     }
   }
-  try {
-    const result = await execFileAsync(launch.file, launch.args, {
-      cwd: launch.cwd,
-      timeout,
-      maxBuffer: 256 * 1024,
-      encoding: 'utf8',
-    });
-    return {
-      answered: true,
-      ok: true,
-      stdout: result.stdout.trim(),
-      stderr: result.stderr.trim(),
-    };
-  } catch (error) {
-    const failed = error as {
-      stdout?: string;
-      stderr?: string;
-      code?: number | string;
-    };
-    // Node reports a real exit status as a NUMBER on `code`. A deadline kill
-    // (`killed: true, signal: 'SIGTERM', code: null`), an external signal and
-    // a spawn failure (`code: 'ENOENT'`) all leave no status behind. Output
-    // that overran maxBuffer did answer, just too loudly.
-    const answered =
-      typeof failed.code === 'number' ||
-      failed.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
-    return {
-      answered,
-      ok: false,
-      stdout: failed.stdout?.trim() ?? '',
-      stderr: failed.stderr?.trim() ?? '',
-    };
+  const run = await runLoginShell(shell, command, {
+    label: 'source.probe',
+    cwd: directory,
+    timeoutMs: timeout,
+    maxBuffer: 256 * 1024,
+  });
+  switch (run.kind) {
+    case 'exited':
+      return {
+        answered: true,
+        ok: run.exitCode === 0,
+        stdout: run.stdout.trim(),
+        stderr: run.stderr.trim(),
+      };
+    // Output that overran the buffer did answer, just too loudly.
+    case 'overflowed':
+      return { answered: true, ok: false, stdout: '', stderr: '' };
+    // A deadline kill, an outside signal and a shell that never started
+    // leave no exit status behind: Exawatt learned nothing.
+    case 'timed-out':
+    case 'signalled':
+    case 'stopped':
+    case 'not-started':
+      return { answered: false, ok: false, stdout: '', stderr: '' };
   }
 }
 

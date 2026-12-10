@@ -81,7 +81,7 @@ export function context(
       args
     ): Promise<SourceCommandResult> => {
       commands.push({ executable, args });
-      return { exitCode: 0, stdout: '', stderr: '' };
+      return { kind: 'exited', exitCode: 0, stdout: '', stderr: '' };
     },
     // A Session whose environment names nothing: the door falls back.
     sourceEnvironment: async () => ({}),
