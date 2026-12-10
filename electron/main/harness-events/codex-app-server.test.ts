@@ -233,17 +233,33 @@ describe('Codex 0.147 protocol shape', () => {
   });
 });
 
-function fakeAppServer() {
-  const process = Object.assign(new EventEmitter(), {
+/**
+ * The stdio and lifecycle surface of a spawned child, as far as the client
+ * uses it: it is running until a signal it honours ends it, and it says so
+ * with `exit`, as a real child does. `ignores` scripts one that does not.
+ */
+function fakeChild(ignores: NodeJS.Signals[] = []) {
+  return Object.assign(new EventEmitter(), {
     stdin: new PassThrough(),
     stdout: new PassThrough(),
     stderr: new PassThrough(),
+    exitCode: null as number | null,
+    signalCode: null as NodeJS.Signals | null,
     killed: false,
-    kill() {
+    signals: [] as NodeJS.Signals[],
+    kill(signal: NodeJS.Signals = 'SIGTERM') {
       this.killed = true;
+      this.signals.push(signal);
+      if (ignores.includes(signal) || this.signalCode) return true;
+      this.signalCode = signal;
+      queueMicrotask(() => this.emit('exit', null, signal));
       return true;
     },
   });
+}
+
+function fakeAppServer(ignores: NodeJS.Signals[] = []) {
+  const process = fakeChild(ignores);
   process.stdin.on('data', bytes => {
     const request = JSON.parse(String(bytes));
     if (request.id === undefined) return;
@@ -257,7 +273,9 @@ function fakeAppServer() {
       }) + '\n'
     );
   });
-  return process as unknown as ChildProcessWithoutNullStreams;
+  return process as unknown as ChildProcessWithoutNullStreams & {
+    signals: NodeJS.Signals[];
+  };
 }
 
 describe('Codex app-server connection custody', () => {
@@ -350,6 +368,68 @@ describe('Codex app-server connection custody', () => {
   });
 });
 
+describe('an app-server that dies or will not stop (BUG-357)', () => {
+  afterEach(() => vi.useRealTimers());
+
+  // A write to a child that has gone fails after `write` returns, as an
+  // `error` event on stdin. With no listener that event is an uncaught
+  // exception in the main process.
+  it('fails the connection, not the app, when a write meets a dead app-server', async () => {
+    const first = fakeAppServer();
+    const second = fakeAppServer();
+    const processes = [first, second];
+    const client = new CodexAppServerClient(async () => processes.shift()!);
+    await client.connect();
+    // The app-server is gone but its exit has not been seen yet: the next
+    // request is written into a pipe nobody reads.
+    first.stdin.removeAllListeners('data');
+    const read = client.listDescendants(ROOT);
+    const broken = Object.assign(new Error('write EPIPE'), { code: 'EPIPE' });
+    // Emitting with no listener throws, exactly as it would crash main.
+    expect(() => first.stdin.emit('error', broken)).not.toThrow();
+    await expect(read).rejects.toBe(broken);
+    expect(first.signals).toEqual(['SIGTERM']);
+    // The next poll starts a fresh one.
+    await client.connect();
+    expect(await client.listDescendants(ROOT)).toEqual([]);
+    client.close();
+  });
+
+  it('kills an app-server that ignores the request to stop', async () => {
+    vi.useFakeTimers();
+    const child = fakeAppServer(['SIGTERM']);
+    const recorded: string[] = [];
+    const client = new CodexAppServerClient(
+      async () => child,
+      event => recorded.push(event)
+    );
+    await client.connect();
+    client.close();
+    expect(child.signals).toEqual(['SIGTERM']);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(child.signals).toEqual(['SIGTERM', 'SIGKILL']);
+    await vi.advanceTimersByTimeAsync(60_000);
+    // It exited: nothing to report.
+    expect(recorded).toEqual([]);
+  });
+
+  it('records an app-server whose exit was never confirmed', async () => {
+    vi.useFakeTimers();
+    const child = fakeAppServer(['SIGTERM', 'SIGKILL']);
+    const recorded: Array<[string, Record<string, unknown> | undefined]> = [];
+    const client = new CodexAppServerClient(
+      async () => child,
+      (event, fields) => recorded.push([event, fields])
+    );
+    await client.connect();
+    client.close();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(recorded).toEqual([
+      ['codex-app-server.stop-failed', { version: '0.147.0' }],
+    ]);
+  });
+});
+
 /**
  * An app-server whose answers the test scripts per method. Everything else is
  * the same stdio shape `fakeAppServer` presents.
@@ -359,16 +439,7 @@ function fakeAppServerAnswering(
   frame: (id: number, result: unknown) => string = (id, result) =>
     JSON.stringify({ id, result })
 ) {
-  const process = Object.assign(new EventEmitter(), {
-    stdin: new PassThrough(),
-    stdout: new PassThrough(),
-    stderr: new PassThrough(),
-    killed: false,
-    kill() {
-      this.killed = true;
-      return true;
-    },
-  });
+  const process = fakeChild();
   process.stdin.on('data', bytes => {
     const request = JSON.parse(String(bytes));
     if (request.id === undefined) return;

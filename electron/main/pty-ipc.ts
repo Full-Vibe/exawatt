@@ -403,6 +403,7 @@ export function registerPtyIPC(
       record: diagnostics,
     })
   );
+  codexDelegationObserver.configureDiagnostics(diagnostics);
   codexDelegationObserver.attach(ptySessions, delegationMonitor);
   // Reported truth and inferred truth correct each other through ONE wiring
   // (D4/D7), shared with the turn-truth pipeline contract so what is tested is

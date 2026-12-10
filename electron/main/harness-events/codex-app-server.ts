@@ -6,21 +6,20 @@
  * protocol for thread lineage and lifecycle. It never reads rollout files,
  * process trees, worktrees, or terminal text.
  */
-import {
-  execFile,
-  spawn,
-  type ChildProcessWithoutNullStreams,
-} from 'child_process';
+import type { ChildProcessWithoutNullStreams } from 'child_process';
 import { EventEmitter } from 'events';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { promisify } from 'util';
+import { stopChildProcess } from '../child-process-lifecycle';
+import type { DiagnosticRecorder } from '../diagnostics-log';
 import {
   defaultShell,
   planUnattendedLaunch,
+  runLoginShell,
   shellQuote,
 } from '../pty/login-shell';
+import { startCommand } from '../unattended-command';
 import type { HarnessEvent } from './delegation-state';
 import type { DelegationReportSink } from './delegation-monitor';
 import {
@@ -41,6 +40,11 @@ const MAX_FRAME_BYTES = 2 * 1024 * 1024;
 /** How much of an oversize frame's head and tail is kept to find its id. */
 const FRAME_EDGE_CHARS = 64;
 const REQUEST_TIMEOUT_MS = 4_000;
+/** How long a closed app-server has to exit on SIGTERM before its process
+ *  group is killed, and how long until a stop that still has not seen the
+ *  exit is recorded as failed. */
+const STOP_FORCE_MS = 2_000;
+const STOP_FAIL_MS = 5_000;
 const POLL_INTERVAL_MS = 1_000;
 const MAX_BACKOFF_MS = 30_000;
 const MAX_ROOT_READS = 4;
@@ -371,10 +375,11 @@ async function launchCodexAppServer(): Promise<ChildProcessWithoutNullStreams> {
     command: `${codexInvocation()} app-server --stdio`,
     directory: os.homedir(),
   });
-  return spawn(launch.file, launch.args, {
+  // Its own process group: the login shell is only a wrapper (fish does not
+  // `exec` its last command), and a stop has to reach the app-server itself.
+  return startCommand(launch.file, launch.args, {
     cwd: launch.cwd,
     env: { ...process.env, SHELL: shell },
-    stdio: ['pipe', 'pipe', 'pipe'],
   });
 }
 
@@ -405,8 +410,6 @@ function oversizeFrameId(frame: { head: string; tail: string }): number | null {
   return match ? Number(match[1]) : null;
 }
 
-const execFileAsync = promisify(execFile);
-
 /**
  * Where the operator's login shell finds `codex`. One shell spawn, made once
  * when a permanent verdict is recorded, so the verdict can be keyed to the
@@ -415,21 +418,14 @@ const execFileAsync = promisify(execFile);
  */
 async function resolveCodexBinary(): Promise<string | null> {
   const shell = await defaultShell();
-  const launch = planUnattendedLaunch(shell, {
-    command: `command -v ${codexInvocation()}`,
+  const run = await runLoginShell(shell, `command -v ${codexInvocation()}`, {
+    label: 'codex.resolve-binary',
+    timeoutMs: 8_000,
+    maxBuffer: 64 * 1024,
   });
-  try {
-    const result = await execFileAsync(launch.file, launch.args, {
-      cwd: launch.cwd,
-      timeout: 8_000,
-      maxBuffer: 64 * 1024,
-      encoding: 'utf8',
-    });
-    const resolved = result.stdout.split('\n')[0]?.trim();
-    return resolved && path.isAbsolute(resolved) ? resolved : null;
-  } catch {
-    return null;
-  }
+  if (run.kind !== 'exited' || run.exitCode !== 0) return null;
+  const resolved = run.stdout.split('\n')[0]?.trim();
+  return resolved && path.isAbsolute(resolved) ? resolved : null;
 }
 
 /**
@@ -474,7 +470,8 @@ export class CodexAppServerClient implements CodexDelegationProtocol {
   private connecting: Promise<void> | null = null;
 
   constructor(
-    private readonly launch: () => Promise<ChildProcessWithoutNullStreams> = launchCodexAppServer
+    private readonly launch: () => Promise<ChildProcessWithoutNullStreams> = launchCodexAppServer,
+    private readonly record: DiagnosticRecorder = () => {}
   ) {}
 
   async connect(): Promise<void> {
@@ -492,10 +489,18 @@ export class CodexAppServerClient implements CodexDelegationProtocol {
   private async open(generation: number): Promise<void> {
     const child = await this.launch();
     if (this.generation !== generation) {
-      child.kill();
+      this.stop(child);
       throw new Error('Codex app-server connection superseded');
     }
     this.process = child;
+    // A write to an app-server that died between polls fails after `write`
+    // returns, as an `error` event on stdin (EPIPE); `stdin.writable` is still
+    // true until the exit is seen. Unheard, that event is an uncaught
+    // exception in main (verified 2026-12-09: a write to a child that closed
+    // its stdin, guarded the way `write` guards it, raised one).
+    child.stdin.on('error', error => {
+      if (this.process === child) this.fail(error);
+    });
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', chunk => {
       if (this.process === child) this.acceptOutput(String(chunk));
@@ -558,8 +563,28 @@ export class CodexAppServerClient implements CodexDelegationProtocol {
     this.stdoutBuffer = '';
     this.stdoutBufferBytes = 0;
     this.oversize = null;
-    if (child && !child.killed) child.kill();
+    if (child) this.stop(child);
     this.rejectPending(new Error('Codex app-server connection closed'));
+  }
+
+  /**
+   * End an app-server this client no longer reads. One SIGTERM to the
+   * wrapper shell used to be the whole shutdown: under fish the app-server
+   * itself never got it, and a hung one outlived every reconnect. The whole
+   * process group is signalled, killed if it has not exited in time, and a
+   * stop that never sees the exit is recorded, not assumed.
+   */
+  private stop(child: ChildProcessWithoutNullStreams): void {
+    void stopChildProcess(child, {
+      group: true,
+      forceAfterMs: STOP_FORCE_MS,
+      failAfterMs: STOP_FAIL_MS,
+      failureMessage: 'Codex app-server did not exit',
+    }).catch(() => {
+      this.record('codex-app-server.stop-failed', {
+        version: this.version,
+      });
+    });
   }
 
   async listDescendants(ancestorThreadId: string): Promise<CodexChildThread[]> {
@@ -879,7 +904,7 @@ export class CodexAppServerClient implements CodexDelegationProtocol {
     this.stdoutBuffer = '';
     this.stdoutBufferBytes = 0;
     this.oversize = null;
-    if (child && !child.killed) child.kill();
+    if (child) this.stop(child);
     this.rejectPending(error);
   }
 
@@ -999,6 +1024,7 @@ export class CodexDelegationObserver {
   private readonly resolveBinary: () => Promise<string | null>;
   private readonly fingerprintBinary: (binaryPath: string) => string | null;
   private client: CodexDelegationProtocol | null = null;
+  private record: DiagnosticRecorder = () => {};
   private sink: DelegationReportSink | null = null;
   private timer: NodeJS.Timeout | null = null;
   private polling = false;
@@ -1024,7 +1050,11 @@ export class CodexDelegationObserver {
 
   constructor(options: CodexDelegationObserverOptions = {}) {
     this.clientFactory =
-      options.clientFactory ?? (() => new CodexAppServerClient());
+      options.clientFactory ??
+      (() =>
+        new CodexAppServerClient(undefined, (event, fields) =>
+          this.record(event, fields)
+        ));
     this.pollIntervalMs = options.pollIntervalMs ?? POLL_INTERVAL_MS;
     this.autoPoll = options.autoPoll ?? true;
     this.observations = options.observations ?? delegationObservations;
@@ -1032,6 +1062,11 @@ export class CodexDelegationObserver {
     this.resolveBinary = options.resolveBinary ?? resolveCodexBinary;
     this.fingerprintBinary =
       options.fingerprintBinary ?? fingerprintCodexBinary;
+  }
+
+  /** Send the app-server's own failures to `logs/main.jsonl`. */
+  configureDiagnostics(record: DiagnosticRecorder): void {
+    this.record = record;
   }
 
   /** The permanent verdict this observer is holding, if any. */
