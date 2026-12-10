@@ -277,6 +277,9 @@ export async function bootstrapCommandSurface(
   const ptySessions = modules.sessionManager.ptySessions;
   runtime.ptySessions = ptySessions;
   ptySessions.setProductName(deps.build.identity.productName);
+  // Before persistence is configured: reading a Session's saved history is
+  // the first thing that can fail and has to be recorded (BUG-358).
+  ptySessions.setDiagnostics(deps.mainDiagnostics);
   runtime.disposePty = modules.ptyIpc.disposePty;
   runtime.disposeConnectedSources =
     modules.connectedSourcesIpc.disposeConnectedSources;

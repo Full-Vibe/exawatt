@@ -117,6 +117,7 @@ function fakeModules() {
     sessionManager: {
       ptySessions: {
         setProductName: (name: string) => log.push(`sessions:named:${name}`),
+        setDiagnostics: () => log.push('sessions:recorded'),
         configurePersistence: async () => void log.push('sessions:restored'),
         list: () => [{ exited: false }, { exited: true }],
         listProviderIdentities: () => [],
@@ -277,6 +278,8 @@ describe('bootstrapCommandSurface', () => {
     const after = (first: string, second: string) =>
       expect(world.log.indexOf(first)).toBeLessThan(world.log.indexOf(second));
     after('trust:http://127.0.0.1:23456', 'ipc:agent-sources');
+    // A Session's failures have somewhere to go before its history is read.
+    after('sessions:recorded', 'sessions:restored');
     after('sessions:restored', 'ipc:agent-sources');
     after('ipc:analytics', 'shutdown:coordinator');
     after('shutdown:coordinator', 'menu:rebuild');

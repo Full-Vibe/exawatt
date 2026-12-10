@@ -24,9 +24,11 @@ import {
 } from '@exawatt/core';
 import { AgentNameStore } from './agent-name-store';
 import {
+  SessionHistoryFlushError,
   SessionHistoryStore,
-  type SessionHistorySnapshot,
+  type SessionHistoryRead,
 } from './session-history-store';
+import type { DiagnosticRecorder } from '../diagnostics-log';
 import { stopProcessGroups } from './process-groups';
 import {
   invalidateResumeCandidates,
@@ -61,6 +63,80 @@ import type {
 const OPENCODE_IDENTITY_TIMEOUT_MS = 20_000;
 
 /**
+ * How long a start may spend asking whether its source can launch, and then
+ * preparing the launch, before it gives up and releases what it holds
+ * (BUG-358). The second is shorter than the 30 s a quit waits for starts to
+ * settle (`agents-starting` in `shutdown-coordinator.ts`), so a start that
+ * hangs has left `creating` before a quit would refuse over it.
+ */
+const LAUNCH_READINESS_DEADLINE_MS = 30_000;
+const LAUNCH_PREPARATION_DEADLINE_MS = 25_000;
+/** One small write. Past this the process is not kept waiting on it. */
+const IDENTITY_CHECKPOINT_DEADLINE_MS = 10_000;
+/** How long typed input is held for the catalog read that precedes it. */
+const IDENTITY_BASELINE_DEADLINE_MS = 15_000;
+
+/** What a start was awaiting, named in `session.start-timed-out`. */
+type StartStep =
+  | 'launch-readiness'
+  | 'working-directory'
+  | 'login-shell'
+  | 'project'
+  | 'identity-baseline'
+  | 'terminal-history'
+  | 'agent-name'
+  | 'launch-environment'
+  | 'power-control'
+  | 'mcp-declaration'
+  | 'event-channel';
+
+/**
+ * One start, from the ask to a running process or an honest refusal. The
+ * deadline reads `step` to say what hung, and sets `abandoned` so that work
+ * which resumes after it stops before it can spawn anything.
+ */
+interface StartAttempt {
+  readonly durableSessionId: string;
+  readonly harness: PtyHarness;
+  step: StartStep;
+  abandoned: boolean;
+  /** The PTY id the launch's wiring is registered under, once allocated. */
+  ptyId: string | null;
+  /** The process exists: the start can no longer be abandoned. */
+  spawned: boolean;
+}
+
+/** Unwinds a start whose deadline already passed. Nobody waits for it. */
+class StartAbandoned extends Error {}
+
+type Settled<T> = { timedOut: false; value: T } | { timedOut: true };
+
+/**
+ * `work`, or the fact that `ms` passed first. The work is not cancelled (a
+ * `stat` on a dead mount cannot be); it is no longer waited for, and a
+ * timeout is its own answer the caller has to handle.
+ */
+function settledWithin<T>(work: Promise<T>, ms: number): Promise<Settled<T>> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => resolve({ timedOut: true }), ms);
+    work.then(
+      value => {
+        clearTimeout(timer);
+        resolve({ timedOut: false, value });
+      },
+      error => {
+        clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
  * PTY session manager — the terminal-hosting boundary (decision 0005).
  *
  * Owns one real pseudo-terminal per session in the Electron main process.
@@ -68,7 +144,7 @@ const OPENCODE_IDENTITY_TIMEOUT_MS = 20_000;
  * that resolves to spawning the harness CLI through the user's login shell
  * (GUI apps get a minimal PATH — the login shell restores brew/nvm/etc.).
  *
- * This interface (ensureRunning/write/resize/kill/list/serialize) is
+ * This interface (ensureRunning/write/resize/stop/list/serialize) is
  * deliberately the ONLY surface the UI sees, so a detachable backend
  * (tmux-style or a standalone daemon) can replace the in-process owner later
  * without UI changes.
@@ -122,10 +198,12 @@ interface Session {
    *  (D18): the operator's own words are the best statement of the goal. */
   initialTask?: string;
   /**
-   * Exawatt itself asked this process to end (Pause, a model change, Close,
+   * Exawatt itself is ending this process (Pause, a model change, Close,
    * quit). Only main knows that: the signal `stopProcessGroups` sends
    * (SIGHUP, escalating to SIGKILL) arrives in the exit event exactly as a
    * foreign kill would, so the exit record must be told which one it is.
+   * Set by `stopProcesses` alone, and cleared by it when the stop fails: a
+   * process that outlived a failed stop and dies later did not stop cleanly.
    */
   stopRequested?: boolean;
 }
@@ -186,6 +264,14 @@ export class PtySessionManager extends EventEmitter {
   private safetyControls: () => SafetyControlSettings = () => ({});
   private launchEnvironmentProvider: LaunchEnvironmentProvider | null = null;
   private launchEnvironmentReleases = new Map<string, () => void>();
+  /** `logs/main.jsonl`. A no-op until main wires it, and in tests. */
+  private record: DiagnosticRecorder = () => {};
+
+  /** Where a Session's failures are recorded (BUG-358): the packaged app
+   *  keeps no console. */
+  setDiagnostics(record: DiagnosticRecorder): void {
+    this.record = record;
+  }
 
   /** Install the one provider every later launch's environment consults. */
   setLaunchEnvironmentProvider(
@@ -214,10 +300,12 @@ export class PtySessionManager extends EventEmitter {
       if (extension) this.launchEnvironmentReleases.set(id, extension.release);
       return extension;
     } catch (error) {
-      console.warn(
-        `[session-manager] ${harness} launches without its environment extension:`,
-        error instanceof Error ? error.message : error
-      );
+      this.record('session.launch-degraded', {
+        sessionId: durableSessionId,
+        harness,
+        without: 'environment-extension',
+        error: messageOf(error),
+      });
       return null;
     }
   }
@@ -244,7 +332,9 @@ export class PtySessionManager extends EventEmitter {
   }
 
   async configurePersistence(root: string): Promise<void> {
-    this.history = new SessionHistoryStore(root);
+    this.history = new SessionHistoryStore(root, undefined, (event, fields) =>
+      this.record(event, fields)
+    );
     this.identities = new SessionIdentityStore(
       path.join(path.dirname(root), 'session-identities.json')
     );
@@ -312,10 +402,12 @@ export class PtySessionManager extends EventEmitter {
         { permissionMode }
       );
     } catch (error) {
-      console.warn(
-        `[session-manager] ${harness} launches without its event channel:`,
-        error instanceof Error ? error.message : error
-      );
+      this.record('session.launch-degraded', {
+        ptyId: id,
+        harness,
+        without: 'event-channel',
+        error: messageOf(error),
+      });
       harnessEventChannel.release(id);
       return {};
     }
@@ -377,10 +469,12 @@ export class PtySessionManager extends EventEmitter {
           : await this.hookSettings.write(id, document, 'mcp');
       return documentPath ? { server, documentPath } : undefined;
     } catch (error) {
-      console.warn(
-        `[session-manager] ${harness} launches without its MCP server:`,
-        error instanceof Error ? error.message : error
-      );
+      this.record('session.launch-degraded', {
+        ptyId: id,
+        harness,
+        without: 'mcp-server',
+        error: messageOf(error),
+      });
       return undefined;
     }
   }
@@ -449,86 +543,169 @@ export class PtySessionManager extends EventEmitter {
   }
 
   /**
-   * The one start path. Registered synchronously, before its first await,
-   * so every later ask for this durable Session finds it and joins it; a
-   * second process for one Session cannot begin.
+   * The one start path, and the one owner of what a start holds (BUG-358).
+   *
+   * Registered synchronously, before its first await, so every later ask for
+   * this durable Session finds it and joins it; a second process for one
+   * Session cannot begin. That `starts` entry also makes pause, close and a
+   * model change wait, and the start's place in `creating` makes a quit
+   * wait. Both are released in one place, the `finally` below, which runs
+   * when the start settles or when a phase passes its deadline, whichever
+   * comes first. Neither depends on anything the start awaits returning.
    */
   private start(
     options: PtyCreateOptions,
     durableSessionId: string,
     prepare?: () => Promise<void>
   ): Promise<PtySessionRecord> {
+    const attempt: StartAttempt = {
+      durableSessionId,
+      harness: options.harness,
+      step: 'launch-readiness',
+      abandoned: false,
+      ptyId: null,
+      spawned: false,
+    };
+    let creating = false;
     const started: Promise<PtySessionRecord> = (async () => {
-      await prepare?.();
-      return this.createCounted(options, durableSessionId);
+      await this.withinStartDeadline(
+        attempt,
+        LAUNCH_READINESS_DEADLINE_MS,
+        async () => {
+          await prepare?.();
+        }
+      );
+      if (!this.acceptingCreates) {
+        throw new Error(`${this.productName} is stopping Sessions`);
+      }
+      this.creating += 1;
+      creating = true;
+      return await this.withinStartDeadline(
+        attempt,
+        LAUNCH_PREPARATION_DEADLINE_MS,
+        () => this.createUnlocked(options, durableSessionId, attempt)
+      );
     })().finally(() => {
       if (this.starts.get(durableSessionId) === started)
         this.starts.delete(durableSessionId);
-    });
-    this.starts.set(durableSessionId, started);
-    return started;
-  }
-
-  private async createCounted(
-    options: PtyCreateOptions,
-    durableSessionId: string
-  ): Promise<PtySessionRecord> {
-    if (!this.acceptingCreates) {
-      throw new Error(`${this.productName} is stopping Sessions`);
-    }
-    this.creating += 1;
-    try {
-      return await this.createUnlocked(options, durableSessionId);
-    } finally {
+      if (!creating) return;
       this.creating -= 1;
       if (this.creating === 0) {
         const waiting = Array.from(this.startsSettled);
         this.startsSettled.clear();
         for (const settled of waiting) settled();
       }
-    }
+    });
+    this.starts.set(durableSessionId, started);
+    return started;
+  }
+
+  /**
+   * One phase of a start, with its deadline. Past it the start is abandoned:
+   * what it registered for the launch is released, the step it was awaiting
+   * is recorded, and the caller is told. The Session is exactly as it was
+   * before the ask (paused, or not yet started), so asking again starts it.
+   *
+   * A process that already exists is never abandoned. What follows the
+   * spawn is bounded on its own, and the start answers with the record.
+   */
+  private async withinStartDeadline<T>(
+    attempt: StartAttempt,
+    deadlineMs: number,
+    work: () => Promise<T>
+  ): Promise<T> {
+    const running = work().catch((error: unknown) => {
+      this.releaseUnspawned(attempt);
+      throw error;
+    });
+    const outcome = await settledWithin(running, deadlineMs);
+    if (!outcome.timedOut) return outcome.value;
+    if (attempt.spawned) return running;
+    attempt.abandoned = true;
+    this.releaseUnspawned(attempt);
+    this.record('session.start-timed-out', {
+      sessionId: attempt.durableSessionId,
+      harness: attempt.harness,
+      step: attempt.step,
+      deadlineMs,
+    });
+    throw new Error(
+      attempt.step === 'working-directory'
+        ? 'The working directory is not responding. Check that the folder is reachable, then start the agent again.'
+        : 'The agent took too long to start. Start it again.'
+    );
+  }
+
+  /** A launch that will not happen gives back what it registered: its event
+   *  channel, its settings files, its environment extension. */
+  private releaseUnspawned(attempt: StartAttempt): void {
+    if (attempt.ptyId && !attempt.spawned)
+      this.cleanupHarnessWiring(attempt.ptyId);
   }
 
   // async: cwd validation and shell resolution do I/O — a stat on a dead
   // network mount must hang a threadpool worker, never the main event loop
   private async createUnlocked(
     options: PtyCreateOptions,
-    durableSessionId: string
+    durableSessionId: string,
+    attempt: StartAttempt
   ): Promise<PtySessionRecord> {
+    // Every await before the spawn goes through here. It names the step for
+    // the deadline's record, and it stops a start whose deadline passed
+    // while the step was awaited: the caller already has its answer and the
+    // holds are released, so nothing after this point may happen.
+    const step = async <T>(
+      name: StartStep,
+      work: () => Promise<T>
+    ): Promise<T> => {
+      attempt.step = name;
+      const value = await work();
+      if (attempt.abandoned) throw new StartAbandoned();
+      return value;
+    };
     const cwd = expandTilde((options.cwd || '').trim()) || os.homedir();
     // fail loudly BEFORE spawning: node-pty with a bad cwd dies instantly
     // with no output, which reads as "the harness is broken"
     let stat: fs.Stats;
     try {
-      stat = await fs.promises.stat(cwd);
-    } catch {
+      stat = await step('working-directory', () => fs.promises.stat(cwd));
+    } catch (error) {
+      if (error instanceof StartAbandoned) throw error;
       throw new Error(`Working directory does not exist: ${cwd}`);
     }
     if (!stat.isDirectory()) {
       throw new Error(`Not a directory: ${cwd}`);
     }
-    const canonicalCwd = await fs.promises
-      .realpath(cwd)
-      .catch(() => path.resolve(cwd));
+    const canonicalCwd = await step('working-directory', () =>
+      fs.promises.realpath(cwd).catch(() => path.resolve(cwd))
+    );
     const cols = options.cols ?? 80;
     const rows = options.rows ?? 24;
     // Resolved once: the launch command, the event channel, the environment
     // and the Session's own record all carry the same mode (BUG-331).
     const permissionMode =
       options.permissionMode ?? DEFAULT_AGENT_PERMISSION_MODE;
-    const shell = await defaultShell();
-    const project = await resolveProject(cwd);
+    const shell = await step('login-shell', () => defaultShell());
+    const project = await step('project', () => resolveProject(cwd));
     let codexIdentityBaseline: Set<string> | null = null;
     if (options.harness === 'codex' && !options.resumeSessionId) {
       try {
         invalidateResumeCandidates('codex', cwd);
         codexIdentityBaseline = new Set(
-          (await listResumeCandidates('codex', cwd)).map(
-            candidate => candidate.id
-          )
+          (
+            await step('identity-baseline', () =>
+              listResumeCandidates('codex', cwd)
+            )
+          ).map(candidate => candidate.id)
         );
       } catch (error) {
-        console.warn('Codex pre-launch identity baseline unavailable', error);
+        if (error instanceof StartAbandoned) throw error;
+        this.record('session.launch-degraded', {
+          sessionId: durableSessionId,
+          harness: options.harness,
+          without: 'identity-baseline',
+          error: messageOf(error),
+        });
         // The launch-time and nearest-owner constraints below still provide a
         // conservative boundary if the preflight scan was temporarily
         // unavailable. An empty baseline is safer than abandoning identity
@@ -544,34 +721,40 @@ export class PtySessionManager extends EventEmitter {
     ) {
       try {
         opencodeIdentityBaseline = new Set(
-          (await listResumeCandidates('opencode', cwd, undefined, shell)).map(
-            candidate => candidate.id
-          )
+          (
+            await step('identity-baseline', () =>
+              listResumeCandidates('opencode', cwd, undefined, shell)
+            )
+          ).map(candidate => candidate.id)
         );
       } catch (error) {
+        if (error instanceof StartAbandoned) throw error;
         // A transient pre-spawn catalog read (e.g. shell startup noise ahead
         // of the JSON on stdout) must not abort the whole launch. Leaving
         // this `null` defers the snapshot to `beginOpencodeIdentityCapture`,
         // which already retries it post-spawn and degrades gracefully -
         // discarding the buffered turn with an inline "try again" notice -
         // instead of losing the PTY session outright.
-        console.warn(
-          'OpenCode pre-launch identity baseline unavailable',
-          error
-        );
+        this.record('session.launch-degraded', {
+          sessionId: durableSessionId,
+          harness: options.harness,
+          without: 'identity-baseline',
+          error: messageOf(error),
+        });
       }
     }
     const id = `pty-${this.nextId++}`;
-    // Only an ended record can be here: `start` admits one start per durable
-    // Session and `ensureRunning` answers a live one before starting.
-    const ended = Array.from(this.sessions.entries()).find(
-      ([, session]) => session.info.durableSessionId === durableSessionId
-    );
-    if (ended) this.sessions.delete(ended[0]);
-    const retained = this.history
-      ? await this.history.load(durableSessionId)
-      : { text: '', cursor: 0, updatedAt: 0, corrupt: false };
-    this.scrollback.seed(durableSessionId, retained.text, retained.cursor);
+    attempt.ptyId = id;
+    // A Session that already ran in this process keeps its scrollback in
+    // memory, and memory is ahead of disk by whatever the last flush had not
+    // reached (BUG-358: a resume used to read disk back over it and lose
+    // that tail). Disk is read only when there is nothing in memory.
+    const retained: SessionHistoryRead | null =
+      this.scrollback.window(durableSessionId) || !this.history
+        ? null
+        : await step('terminal-history', () =>
+            this.history!.load(durableSessionId)
+          );
     const harnessSessionId =
       options.harness !== 'shell' &&
       harnessDescriptor(options.harness).allocatesFreshSessionId
@@ -580,10 +763,12 @@ export class PtySessionManager extends EventEmitter {
     // The Agent's name (ENG-029 C4): dealt at its first launch and the same
     // on every relaunch and resume, because it is keyed by the durable
     // Session. Known before spawn, so the launch can carry it.
-    const agentName = await this.nameAgent(
-      { durableSessionId, harness: options.harness },
-      options.projectKey?.trim() || null,
-      project.projectDir
+    const agentName = await step('agent-name', () =>
+      this.nameAgent(
+        { durableSessionId, harness: options.harness },
+        options.projectKey?.trim() || null,
+        project.projectDir
+      )
     );
     const testHarnessExecutable =
       process.env.EXAWATT_TEST === '1' &&
@@ -599,11 +784,13 @@ export class PtySessionManager extends EventEmitter {
           )
         : undefined;
 
-    const extension = await this.extendLaunchEnvironment(
-      id,
-      durableSessionId,
-      options.harness,
-      permissionMode
+    const extension = await step('launch-environment', () =>
+      this.extendLaunchEnvironment(
+        id,
+        durableSessionId,
+        options.harness,
+        permissionMode
+      )
     );
     const launchEnvironment = {
       ...process.env,
@@ -618,13 +805,15 @@ export class PtySessionManager extends EventEmitter {
       SHELL: shell,
       TERM_PROGRAM: this.productName,
     };
-    const powerCandidate = await probeHarnessPowerControl({
-      harness: options.harness,
-      shell,
-      cwd,
-      executable: testHarnessExecutable,
-      env: launchEnvironment,
-    });
+    const powerCandidate = await step('power-control', () =>
+      probeHarnessPowerControl({
+        harness: options.harness,
+        shell,
+        cwd,
+        executable: testHarnessExecutable,
+        env: launchEnvironment,
+      })
+    );
     const launchExecutable =
       powerCandidate.state === 'applied-at-launch'
         ? powerCandidate.executable
@@ -638,25 +827,27 @@ export class PtySessionManager extends EventEmitter {
     // observable; a channel joined after launch would miss it.
     const opencodeLaunchAgentName =
       options.harness === 'opencode' ? `exawatt-${randomUUID()}` : null;
-    const mcp = await this.declareLaunchMcp(
-      id,
-      options.harness,
-      extension?.mcpServer
+    const mcp = await step('mcp-declaration', () =>
+      this.declareLaunchMcp(id, options.harness, extension?.mcpServer)
     );
     try {
       extension?.declared?.({ mcpServer: !!mcp });
     } catch (error) {
-      console.warn(
-        '[session-manager] launch extension declared() threw',
-        error
-      );
+      this.record('session.launch-degraded', {
+        sessionId: durableSessionId,
+        harness: options.harness,
+        without: 'environment-extension-declaration',
+        error: messageOf(error),
+      });
     }
     const wiring = {
-      ...(await this.subscribeToEventChannel(
-        id,
-        options.harness,
-        harnessSessionId,
-        permissionMode
+      ...(await step('event-channel', () =>
+        this.subscribeToEventChannel(
+          id,
+          options.harness,
+          harnessSessionId,
+          permissionMode
+        )
       )),
       ...(mcp ? { mcp } : {}),
       ...(opencodeLaunchAgentName
@@ -726,6 +917,9 @@ export class PtySessionManager extends EventEmitter {
       this.cleanupHarnessWiring(id);
       throw error;
     }
+    // From here the start cannot be abandoned: a process exists, and the
+    // rest of this function runs without awaiting anything unbounded.
+    attempt.spawned = true;
 
     const info: PtySessionRecord = {
       id,
@@ -755,6 +949,16 @@ export class PtySessionManager extends EventEmitter {
 
     const statedTask =
       options.initialPrompt?.trim() || options.statedTask?.trim();
+    // Only an ended record can be here: `start` admits one start per durable
+    // Session and `ensureRunning` answers a live one before starting. It is
+    // replaced only now, so a start that failed or timed out left it alone.
+    const ended = Array.from(this.sessions.entries()).find(
+      ([, session]) => session.info.durableSessionId === durableSessionId
+    );
+    if (ended) this.sessions.delete(ended[0]);
+    if (retained?.status === 'ok') {
+      this.scrollback.seed(durableSessionId, retained.text, retained.cursor);
+    }
     this.sessions.set(id, {
       launchOptions: { ...options },
       proc,
@@ -778,6 +982,15 @@ export class PtySessionManager extends EventEmitter {
     // any source observer or PTY callback can publish new evidence.
     this.emit('created', { ...info });
 
+    if (retained?.status === 'unreadable') {
+      // An empty terminal would say this tab never printed anything. The
+      // store has recorded the cause and keeps the bytes it could not read.
+      this.appendBuffer(
+        id,
+        '\x1b[38;5;244m[exawatt] Earlier output for this tab could not be ' +
+          'read. The file was kept.\x1b[0m\r\n\r\n'
+      );
+    }
     if (options.resumeSessionId && options.harness !== 'shell') {
       this.appendBuffer(
         id,
@@ -798,10 +1011,9 @@ export class PtySessionManager extends EventEmitter {
       this.deliver(id, data, 'process');
     });
     proc.onExit(({ exitCode, signal }) => {
-      // kill() may have already removed the session (process death is
-      // asynchronous) — never resurrect a deleted buffer or re-broadcast
-      // exit state for a session the UI already closed; and `stopAll`
-      // records its own stops before this arrives
+      // `stopAll` records its own stops and drops the records before this
+      // arrives (process death is asynchronous): never resurrect a dropped
+      // buffer or record one end twice
       const owner = this.sessions.get(id);
       if (!owner || owner.info.exited) return;
       // Bytes the power-launch reader held back as a possible marker, released
@@ -893,18 +1105,34 @@ export class PtySessionManager extends EventEmitter {
 
   private async rememberIdentity(info: PtySessionRecord): Promise<void> {
     if (info.harness === 'shell' || !info.harnessSessionId) return;
+    if (!this.identities) return;
     try {
-      await this.identities?.remember({
-        durableSessionId: info.durableSessionId,
-        harness: info.harness,
-        harnessSessionId: info.harnessSessionId,
-        cwd: info.cwd,
-      });
+      const saved = await settledWithin(
+        this.identities.remember({
+          durableSessionId: info.durableSessionId,
+          harness: info.harness,
+          harnessSessionId: info.harnessSessionId,
+          cwd: info.cwd,
+        }),
+        IDENTITY_CHECKPOINT_DEADLINE_MS
+      );
+      if (saved.timedOut) {
+        // The process is live and a start may be waiting on this write.
+        this.record('session.identity-checkpoint-timed-out', {
+          sessionId: info.durableSessionId,
+          harness: info.harness,
+          deadlineMs: IDENTITY_CHECKPOINT_DEADLINE_MS,
+        });
+      }
     } catch (error) {
       // The provider process is already live. Do not turn a transient disk
       // error into a false launch failure (and an orphaned, invisible Agent);
       // the identity store remains dirty and the shutdown checkpoint retries.
-      console.error('Session identity checkpoint failed', error);
+      this.record('session.identity-checkpoint-failed', {
+        sessionId: info.durableSessionId,
+        harness: info.harness,
+        error: messageOf(error),
+      });
     }
   }
 
@@ -993,8 +1221,7 @@ export class PtySessionManager extends EventEmitter {
       }
       s.codexIdentityStarted = true;
       s.codexIdentityBoundaryAt = Date.now();
-      s.codexInput.begin(data);
-      this.beginCodexIdentityCapture(s);
+      this.beginCodexIdentityCapture(s, data);
       return true;
     }
     if (
@@ -1005,30 +1232,69 @@ export class PtySessionManager extends EventEmitter {
     ) {
       s.opencodeIdentityStarted = true;
       s.opencodeIdentityBoundaryAt = Date.now();
-      s.opencodeInput.begin(data);
-      this.beginOpencodeIdentityCapture(s);
+      this.beginOpencodeIdentityCapture(s, data);
       return true;
     }
     s.proc.write(data);
     return true;
   }
 
-  private beginCodexIdentityCapture(session: Session): void {
+  /** Why an identity capture went without something, for the log. */
+  private identityCaptureFailed(
+    session: Session,
+    stage: 'baseline' | 'capture' | 'setup',
+    error: unknown
+  ): void {
+    this.record('session.identity-capture-failed', {
+      sessionId: session.info.durableSessionId,
+      harness: session.info.harness,
+      stage,
+      error: messageOf(error),
+    });
+  }
+
+  /** The catalog read an input hold waits on passed its deadline: the hold
+   *  is released by its owner, and this is the record of what hung. */
+  private inputHoldTimedOut(session: Session): void {
+    this.record('session.start-timed-out', {
+      sessionId: session.info.durableSessionId,
+      harness: session.info.harness,
+      step: 'identity-baseline' satisfies StartStep,
+      deadlineMs: IDENTITY_BASELINE_DEADLINE_MS,
+      holding: 'typed-input',
+    });
+  }
+
+  /**
+   * `firstInput` is the submit that starts the conversation. It is held here,
+   * with everything typed after it, until the catalog has been read, and
+   * released here: when the read returns, fails, or passes its deadline
+   * (BUG-358). The hold never depends on the read coming back.
+   */
+  private beginCodexIdentityCapture(
+    session: Session,
+    firstInput?: string
+  ): void {
+    if (firstInput !== undefined) session.codexInput.begin(firstInput);
     let task!: Promise<void>;
     task = (async () => {
       let before = session.codexIdentityBaseline;
       try {
         if (!before) {
           invalidateResumeCandidates('codex', session.info.cwd);
-          before = new Set(
-            (await listResumeCandidates('codex', session.info.cwd)).map(
-              candidate => candidate.id
-            )
+          const listed = await settledWithin(
+            listResumeCandidates('codex', session.info.cwd),
+            IDENTITY_BASELINE_DEADLINE_MS
           );
-          session.codexIdentityBaseline = before;
+          if (listed.timedOut) {
+            this.inputHoldTimedOut(session);
+          } else {
+            before = new Set(listed.value.map(candidate => candidate.id));
+            session.codexIdentityBaseline = before;
+          }
         }
       } catch (error) {
-        console.warn('Codex identity baseline unavailable', error);
+        this.identityCaptureFailed(session, 'baseline', error);
       } finally {
         session.codexInput.release(data => {
           if (!session.info.exited && this.sessions.has(session.info.id)) {
@@ -1049,14 +1315,14 @@ export class PtySessionManager extends EventEmitter {
           session.codexIdentityBoundaryAt
         );
       } catch (error) {
-        console.warn('Codex identity capture failed', error);
+        this.identityCaptureFailed(session, 'capture', error);
       }
       if (!session.info.harnessSessionId) session.codexIdentityStarted = false;
     })()
       .catch(error => {
         // Never let catalog I/O turn a terminal write into an unhandled rejection.
         session.codexIdentityStarted = false;
-        console.error('Codex submission setup failed', error);
+        this.identityCaptureFailed(session, 'setup', error);
       })
       .finally(() => {
         this.pendingProviderIdentities.delete(task);
@@ -1147,7 +1413,17 @@ export class PtySessionManager extends EventEmitter {
     return this.sessions.has(info.id) ? 'timeout' : 'session-gone';
   }
 
-  private beginOpencodeIdentityCapture(session: Session): void {
+  /**
+   * As `beginCodexIdentityCapture`: the hold on `firstInput` is taken and
+   * released here. OpenCode's submit is discarded, with a notice, when the
+   * catalog cannot be read in time: its identity is proven against that
+   * read, and a turn sent without it could never be resumed exactly.
+   */
+  private beginOpencodeIdentityCapture(
+    session: Session,
+    firstInput?: string
+  ): void {
+    if (firstInput !== undefined) session.opencodeInput.begin(firstInput);
     let task!: Promise<void>;
     task = (async () => {
       const deadline = Date.now() + OPENCODE_IDENTITY_TIMEOUT_MS;
@@ -1156,21 +1432,25 @@ export class PtySessionManager extends EventEmitter {
         if (!before) {
           const remainingMs = deadline - Date.now();
           if (remainingMs <= 0) throw new Error('snapshot deadline elapsed');
-          before = new Set(
-            (
-              await listResumeCandidates(
-                'opencode',
-                session.info.cwd,
-                undefined,
-                session.identityShell,
-                remainingMs
-              )
-            ).map(candidate => candidate.id)
+          const listed = await settledWithin(
+            listResumeCandidates(
+              'opencode',
+              session.info.cwd,
+              undefined,
+              session.identityShell,
+              remainingMs
+            ),
+            Math.min(remainingMs, IDENTITY_BASELINE_DEADLINE_MS)
           );
+          if (listed.timedOut) {
+            this.inputHoldTimedOut(session);
+            throw new Error('snapshot deadline elapsed');
+          }
+          before = new Set(listed.value.map(candidate => candidate.id));
           session.opencodeIdentityBaseline = before;
         }
       } catch (error) {
-        console.warn('OpenCode identity baseline unavailable', error);
+        this.identityCaptureFailed(session, 'baseline', error);
         session.opencodeInput.discard();
         session.opencodeIdentityStarted = false;
         const marker =
@@ -1212,7 +1492,7 @@ export class PtySessionManager extends EventEmitter {
           this.deliver(session.info.id, marker, 'exawatt');
         }
       } catch (error) {
-        console.warn('OpenCode identity capture failed', error);
+        this.identityCaptureFailed(session, 'capture', error);
         if (this.sessions.has(session.info.id)) {
           const marker =
             '\r\n\x1b[38;5;214m[exawatt] OpenCode identity verification failed. ' +
@@ -1223,7 +1503,7 @@ export class PtySessionManager extends EventEmitter {
     })()
       .catch(error => {
         session.opencodeIdentityStarted = false;
-        console.error('OpenCode submission setup failed', error);
+        this.identityCaptureFailed(session, 'setup', error);
       })
       .finally(() => {
         this.pendingProviderIdentities.delete(task);
@@ -1270,7 +1550,10 @@ export class PtySessionManager extends EventEmitter {
       this.applyAgentNames(changed);
       return { records, skipped };
     } catch (error) {
-      console.warn('[session-manager] Agents could not be named:', error);
+      this.record('session.agent-names-unavailable', {
+        requested: requests.length,
+        error: messageOf(error),
+      });
       return skipAll(
         error instanceof Error && error.message
           ? error.message
@@ -1374,7 +1657,12 @@ export class PtySessionManager extends EventEmitter {
       return record?.name ?? null;
     } catch (error) {
       // A Session must never fail to start because it could not be named.
-      console.warn('[session-manager] Agent launches unnamed:', error);
+      this.record('session.launch-degraded', {
+        sessionId: session.durableSessionId,
+        harness: session.harness,
+        without: 'agent-name',
+        error: messageOf(error),
+      });
       return null;
     }
   }
@@ -1452,6 +1740,39 @@ export class PtySessionManager extends EventEmitter {
     }
   }
 
+  /**
+   * The one way Exawatt ends a process (BUG-358): pause, close, a model
+   * change, `kill` and quit all come through here.
+   *
+   * `stopRequested` is what lets `recordExit` call the death a clean stop,
+   * so it is set here, before the signal (the exit can be reported while
+   * the stop is still verifying), and it is taken back here when the stop
+   * fails. A process that outlived a failed stop and crashes an hour later
+   * is recorded as the crash it is.
+   */
+  private async stopProcesses(targets: readonly Session[]): Promise<void> {
+    const stopping = targets.filter(session => !session.info.exited);
+    if (stopping.length === 0) return;
+    for (const session of stopping) session.stopRequested = true;
+    try {
+      await stopProcessGroups(
+        stopping.map(session => session.proc.pid),
+        (pid, signal) => {
+          stopping.find(session => session.proc.pid === pid)?.proc.kill(signal);
+        }
+      );
+    } catch (error) {
+      const running = stopping.filter(session => !session.info.exited);
+      for (const session of running) session.stopRequested = false;
+      this.record('session.stop-failed', {
+        asked: stopping.length,
+        stillRunning: running.length,
+        error: messageOf(error),
+      });
+      throw error;
+    }
+  }
+
   /** Stop the process but RETAIN scrollback and history (D23 park) — the
    *  single-session form of stopAll(). The normal onExit path marks the
    *  session exited and appends the exit marker, so adopters and the tab
@@ -1459,11 +1780,15 @@ export class PtySessionManager extends EventEmitter {
   async stop(id: string): Promise<void> {
     const s = this.sessions.get(id);
     if (!s || s.info.exited) return;
-    s.stopRequested = true;
-    await stopProcessGroups([s.proc.pid], (_pid, signal) =>
-      s.proc.kill(signal)
-    );
-    await this.flushHistory();
+    await this.stopProcesses([s]);
+    try {
+      await this.flushHistory();
+    } catch (error) {
+      // The process stopped; that is what was asked. Output the store could
+      // not save stays queued there, recorded and retried, and a quit still
+      // refuses over it.
+      if (!(error instanceof SessionHistoryFlushError)) throw error;
+    }
   }
 
   private acquireSessionOperation(identity: string): () => void {
@@ -1491,17 +1816,43 @@ export class PtySessionManager extends EventEmitter {
   }
 
   async closeSession(durableSessionId: string, discard = false): Promise<void> {
+    await this.stopAndForget(durableSessionId, {
+      discard,
+      settleIdentity: true,
+    });
+  }
+
+  /**
+   * Stop a process and discard its Session. The same path a discarded close
+   * takes (stop, the exit recorded, the record forgotten, the data purged),
+   * without waiting on an identity nobody will resume. `pty:kill` is how the
+   * Electron evals clean up what they launched.
+   */
+  async kill(id: string): Promise<void> {
+    const session = this.sessions.get(id);
+    if (!session) return;
+    await this.stopAndForget(session.info.durableSessionId, {
+      discard: true,
+      settleIdentity: false,
+    });
+  }
+
+  private async stopAndForget(
+    durableSessionId: string,
+    { discard, settleIdentity }: { discard: boolean; settleIdentity: boolean }
+  ): Promise<void> {
     const release = this.acquireSessionOperation(durableSessionId);
     try {
       const session = [...this.sessions.values()].find(
         item => item.info.durableSessionId === durableSessionId
       );
       if (session && !session.info.exited) {
-        await this.settleProviderIdentity(session.info.id);
+        if (settleIdentity) await this.settleProviderIdentity(session.info.id);
         await this.stopAndConfirmExit(session.info.id);
       }
       this.forgetExited(durableSessionId);
-      if (discard) await this.purgeHistory(durableSessionId);
+      // Forgotten once, just above; a discard then deletes what was retained.
+      if (discard) await this.deleteRetained(durableSessionId);
     } finally {
       release();
     }
@@ -1593,8 +1944,8 @@ export class PtySessionManager extends EventEmitter {
    * A PTY exit is NOT a Session ending: a Session outlives many PTY processes
    * and can be forgotten long after its last one died. `exit` therefore cannot
    * bound anything keyed by the durable Session id, and for a long time nothing
-   * else could either — `deleteSession`/`purgeHistory` deleted history and
-   * identity and told no other subscriber. Every Session-keyed store in main
+   * else could either — a purge deleted history and identity and told no
+   * other subscriber. Every Session-keyed store in main
    * (labels, goal visuals, instruction evidence, retry state) grew for the
    * process lifetime as a result.
    *
@@ -1642,43 +1993,12 @@ export class PtySessionManager extends EventEmitter {
     if (live) return;
     this.scrollback.delete(durableSessionId);
     this.forgetSession(durableSessionId);
-    await Promise.all([
-      this.history?.delete(durableSessionId),
-      this.identities?.delete(durableSessionId),
-      this.releaseAgentName(durableSessionId),
-    ]);
+    await this.deleteRetained(durableSessionId);
   }
 
-  async kill(id: string): Promise<void> {
-    const s = this.sessions.get(id);
-    if (!s) return;
-    if (!s.info.exited) {
-      s.stopRequested = true;
-      await stopProcessGroups([s.proc.pid], (_pid, signal) =>
-        s.proc.kill(signal)
-      );
-    }
-    this.sessions.delete(id);
-    this.cleanupHarnessWiring(id);
-    this.scrollback.delete(s.info.durableSessionId);
-    this.forgetSession(s.info.durableSessionId);
-    await Promise.all([
-      this.history?.delete(s.info.durableSessionId),
-      this.identities?.delete(s.info.durableSessionId),
-      this.releaseAgentName(s.info.durableSessionId),
-    ]);
-  }
-
-  async deleteSession(durableSessionId: string): Promise<void> {
-    const runtime = Array.from(this.sessions.entries()).find(
-      ([, session]) => session.info.durableSessionId === durableSessionId
-    );
-    if (runtime) {
-      await this.kill(runtime[0]);
-      return;
-    }
-    this.scrollback.delete(durableSessionId);
-    this.forgetSession(durableSessionId);
+  /** What a purge deletes: terminal history, the provider identity and the
+   *  Agent's name. Its callers have already established nothing is running. */
+  private async deleteRetained(durableSessionId: string): Promise<void> {
     await Promise.all([
       this.history?.delete(durableSessionId),
       this.identities?.delete(durableSessionId),
@@ -1808,32 +2128,28 @@ export class PtySessionManager extends EventEmitter {
     maxLines = 2_000
   ): Promise<{ lines: string[]; truncated: number; corrupt: boolean }> {
     const history = await this.retainedHistory(durableSessionId);
-    const rendered = transcriptLines(history.text, { maxLines });
-    return { ...rendered, corrupt: history.corrupt };
+    const rendered = transcriptLines(
+      history.status === 'ok' ? history.text : '',
+      { maxLines }
+    );
+    // `corrupt` is the bridge's word for the third answer: history is there
+    // and could not be read, which the pane must not show as "no output".
+    return { ...rendered, corrupt: history.status === 'unreadable' };
   }
 
-  async retainedHistory(
-    durableSessionId: string
-  ): Promise<SessionHistorySnapshot> {
+  async retainedHistory(durableSessionId: string): Promise<SessionHistoryRead> {
     const runtime = Array.from(this.sessions.values()).find(
       session => session.info.durableSessionId === durableSessionId
     );
     if (runtime) {
       return {
+        status: 'ok',
         text: this.scrollback.text(durableSessionId),
         cursor: this.scrollback.cursor(durableSessionId),
         updatedAt: runtime.info.lastDataAt,
-        corrupt: false,
       };
     }
-    return (
-      this.history?.load(durableSessionId) ?? {
-        text: '',
-        cursor: 0,
-        updatedAt: 0,
-        corrupt: false,
-      }
-    );
+    return this.history?.load(durableSessionId) ?? { status: 'absent' };
   }
 
   async flushHistory(): Promise<void> {
@@ -1869,7 +2185,12 @@ export class PtySessionManager extends EventEmitter {
         // The repaired identity is still returned to the renderer and its
         // normal workspace checkpoint. Keep the main-owned copy dirty for the
         // coordinated shutdown retry rather than losing a valid repair.
-        console.error('Reconciled Session identity checkpoint failed', error);
+        this.record('session.identity-checkpoint-failed', {
+          sessionId: identity.durableSessionId,
+          harness: identity.harness,
+          reconciled: true,
+          error: messageOf(error),
+        });
       }
     }
     return repaired;
@@ -1942,34 +2263,33 @@ export class PtySessionManager extends EventEmitter {
     });
   }
 
+  /**
+   * Stop every running Session (quit, restart, update). `signal` is the
+   * caller's wait: once it aborts, nothing more is stopped and nothing is
+   * dropped.
+   *
+   * Only the records this call stopped are dropped (BUG-358). A stop that
+   * outlived its caller's wait used to finish later and drop every record,
+   * including Sessions started after creates had resumed. Now the processes
+   * it stopped are recorded as stopped, their records stay for the tabs
+   * still on screen, and the caller is told the wait ended.
+   */
   async stopAll(signal?: AbortSignal): Promise<void> {
     this.pauseCreates();
     await this.settleStarts(signal);
+    signal?.throwIfAborted();
     const active = Array.from(this.sessions.entries()).filter(
       ([, session]) => !session.info.exited
     );
-    for (const [, session] of active) session.stopRequested = true;
-    await stopProcessGroups(
-      active.map(([, session]) => session.proc.pid),
-      (pid, signal) => {
-        const target = active.find(([, session]) => session.proc.pid === pid);
-        target?.[1].proc.kill(signal);
-      }
-    );
+    await this.stopProcesses(active.map(([, session]) => session));
     // Every group is dead. Their exit events come on a later turn, after the
     // records below are gone, so each end is recorded now.
     for (const [id, session] of active) {
       if (!session.info.exited) this.recordExit(id, session, 0, undefined);
     }
-    for (const id of Array.from(this.sessions.keys())) {
-      this.cleanupHarnessWiring(id);
-      this.sessions.delete(id);
-    }
+    signal?.throwIfAborted();
+    for (const [id] of active) this.sessions.delete(id);
     await this.flushHistory();
-  }
-
-  async killAll(): Promise<void> {
-    for (const id of Array.from(this.sessions.keys())) await this.kill(id);
   }
 }
 

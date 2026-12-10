@@ -112,11 +112,11 @@ describe('PtySessionManager announces a forgotten Session', () => {
     expect(ids).toEqual(['session-reaped']);
   });
 
-  it('announces an outright delete of a Session with no runtime record', async () => {
+  it('announces a discarded close once, even with no runtime record', async () => {
     const manager = new PtySessionManager();
     const ids = forgotten(manager);
-    await manager.deleteSession('session-deleted');
-    expect(ids).toEqual(['session-deleted']);
+    await manager.closeSession('session-discarded', true);
+    expect(ids).toEqual(['session-discarded']);
   });
 
   it('never announces a Session whose process is still running', async () => {
@@ -145,6 +145,30 @@ describe('PtySessionManager announces a forgotten Session', () => {
     await manager.kill(session.id);
     expect(ids).toEqual(['session-killed']);
     expect(manager.list()).toEqual([]);
+  });
+
+  it('records the exit of a killed process before forgetting it (BUG-358)', async () => {
+    // `kill` used to drop the record first, so the exit found no owner: no
+    // `exit` event fired, and every observer keyed by the PTY id (the
+    // delegation ledger, liveness, the Codex observer) kept its state.
+    const manager = new PtySessionManager();
+    const { session } = await manager.ensureRunning({
+      harness: 'shell',
+      cwd,
+      durableSessionId: 'session-killed',
+    });
+    const order: string[] = [];
+    manager.on('exit', (id: string, _code: number, durable: string) =>
+      order.push(`exit ${id} ${durable}`)
+    );
+    manager.on('session-forgotten', (durable: string) =>
+      order.push(`forgotten ${durable}`)
+    );
+    await manager.kill(session.id);
+    expect(order).toEqual([
+      `exit ${session.id} session-killed`,
+      'forgotten session-killed',
+    ]);
   });
 });
 
@@ -202,13 +226,16 @@ describe('closing a Session frees its main-process context', () => {
       await manager.flushHistory();
 
       manager.forgetExited('session-parked');
-      const afterClose = await manager.retainedHistory('session-parked');
-      expect(afterClose.text).toContain('work the operator will want back');
+      expect(await manager.retainedHistory('session-parked')).toMatchObject({
+        status: 'ok',
+        text: expect.stringContaining('work the operator will want back'),
+      });
 
       // Only the reap destroys it.
       await manager.purgeHistory('session-parked');
-      const afterReap = await manager.retainedHistory('session-parked');
-      expect(afterReap.text).toBe('');
+      expect(await manager.retainedHistory('session-parked')).toEqual({
+        status: 'absent',
+      });
     } finally {
       fs.rmSync(store, { recursive: true, force: true });
     }

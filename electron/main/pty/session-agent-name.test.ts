@@ -247,13 +247,17 @@ describe('Agent names at launch', () => {
       'codex-1',
     ]);
 
-    // A live Session deleted: killed, and its name freed everywhere.
-    await owner.deleteSession('session-a');
+    // A live Session closed and discarded: stopped, and its name freed
+    // everywhere.
+    const closing = owner.closeSession('session-a', true);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    processes[0].exit();
+    await closing;
     expect(owner.list().some(row => row.id === live.id)).toBe(false);
     expect([...mirror.keys()].sort()).toEqual(['session-b', 'session-c']);
 
-    // A Session with no process deleted.
-    await owner.deleteSession('session-c');
+    // A Session with no process purged.
+    await owner.purgeHistory('session-c');
     expect([...mirror.keys()]).toEqual(['session-b']);
 
     // An exited Session's history purged: its row, too, wears no name.
@@ -269,7 +273,7 @@ describe('Agent names at launch', () => {
 
     // Freeing a name no Session had tells no one.
     const before = pushes;
-    await owner.deleteSession('session-never-named');
+    await owner.purgeHistory('session-never-named');
     expect(pushes).toBe(before);
   });
 
