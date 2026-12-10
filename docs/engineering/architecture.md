@@ -1196,7 +1196,14 @@ A message is one delivery to named recipients (2026-11-04, BUG-329): the
 envelope's `to` lists every recipient, the ledger logs it once with each
 recipient's delivery history, and each recipient's text names the others by
 address (a peer's stamp line, or one line ahead of an operator message that
-is not a `/` command). An addressing failure refuses the whole send. As the
+is not a `/` command). An addressing failure refuses the whole send. The
+message is logged before any door is asked (BUG-357), each direct recipient
+as `unknown` until its door answers, so a hand-over Exawatt did not survive
+is in the ledger as unconfirmed, not missing; a message the ledger cannot
+take is refused and handed to nobody. A door has 30 s to answer: past that
+the delivery reads `unknown`, the recipient's line moves on to the next
+message, and what the door says later is logged as the next delivery change.
+Ledger and deadline failures are `bus.*` lines in `logs/main.jsonl`. As the
 core hands a message to a door it tells the attention monitor whose turn the
 message opens (`expectTurn`: the operator for an operator message, the peer
 for a peer's note) and what a message delivered into a running turn becomes,
@@ -1535,6 +1542,27 @@ Built:
   the shell starts in an app-owned scratch directory and enters the Project
   only afterwards, so a side effect of the operator's dotfiles cannot land in
   his repository (incident `0006`);
+- one owner for every command the app runs unattended
+  (`electron/main/unattended-command.ts`, BUG-357). Node's
+  `execFile(…, { timeout })` is not a deadline: it signals the one process it
+  spawned and then waits for the pipes to close, so a grandchild holding them
+  (fish's child, a `git` hook) kept the callback from ever firing, and
+  whatever awaited it was held for the rest of the run. The owner starts each
+  command in its own process group, answers at the deadline whatever the
+  process or its children do, kills the group, and returns one of six
+  outcomes (`exited` is the only one that carries output), so a timeout or a
+  command that never started cannot be read as an empty answer. `runCommand`
+  and `commandOutput` run fixed tools (`git`, `plutil`, `dscl`, `ditto`);
+  `runLoginShell` in `pty/login-shell.ts` is the same run planned through
+  `planUnattendedLaunch` (decision `0054`); `startCommand` starts the one
+  long-lived child (the Codex app-server), which `stopChildProcess` ends by
+  group and confirms by its exit. A failed run leaves a `command.failed`
+  line in `logs/main.jsonl`, by label, never the command line.
+  `unattended-command.ratchet.test.ts` fails on any other main-process file
+  that imports `child_process` and on any spawn or exec call that passes
+  Node's `timeout`; the SSH tunnel and its remote exec are the two listed
+  exceptions. Stopping a Session's process groups starts no process at all:
+  it signals the group first and verifies with `kill(-pgid, 0)`;
 - standing main-thread stall instrumentation
   (`electron/main/main-thread-stall-trace.ts`). A beachball is a main process
   not servicing its run loop, and it freezes every window and every IPC reply.
