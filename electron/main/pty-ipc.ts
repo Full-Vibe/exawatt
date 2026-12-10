@@ -51,7 +51,10 @@ import {
 } from './harness-events/harness-event-log';
 import { attachSessionLiveness, livenessTuning } from './pty/session-liveness';
 import { awakeClock, feedAwakeClock } from './pty/awake-clock';
-import { ClosedSessionLedger } from './pty/closed-session-ledger';
+import {
+  ClosedSessionLedger,
+  layoutSessionIds,
+} from './pty/closed-session-ledger';
 import { createWorktree, expandTilde } from './pty/project-resolve';
 import {
   loadWorkspace,
@@ -221,7 +224,13 @@ export function registerPtyIPC(
   });
   const closedLedger = new ClosedSessionLedger(
     path.join(app.getPath('userData'), 'closed-sessions.json'),
-    durableSessionId => ptySessions.purgeHistory(durableSessionId)
+    durableSessionId => ptySessions.purgeHistory(durableSessionId),
+    undefined,
+    undefined,
+    {
+      openSessionIds: async () => layoutSessionIds(await loadWorkspace()),
+      record: diagnostics,
+    }
   );
   const publishClosedSessionCount = () =>
     broadcast('pty:closed-sessions-changed', closedLedger.list().length);

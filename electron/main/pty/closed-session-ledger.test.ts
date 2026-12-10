@@ -1,24 +1,34 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { ClosedSessionLedger } from './closed-session-ledger';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ClosedSessionLedger, layoutSessionIds } from './closed-session-ledger';
 
 describe('ClosedSessionLedger (D23)', () => {
   let dir: string;
   let file: string;
   let purged: string[];
   let clock: number;
+  /** The saved workspace layout, as `workspace:load` answers it. */
+  let layout: () => Promise<unknown>;
+  let recorded: Array<{ event: string; fields?: Record<string, unknown> }>;
+  let purge: (id: string) => Promise<void>;
 
   const make = (retentionMs = 1000) =>
     new ClosedSessionLedger(
       file,
-      async id => {
-        purged.push(id);
-      },
+      id => purge(id),
       () => clock,
-      retentionMs
+      retentionMs,
+      {
+        openSessionIds: async () => layoutSessionIds(await layout()),
+        record: (event, fields) => recorded.push({ event, fields }),
+      }
     );
+
+  const tabs = (...ids: string[]) => ({
+    projects: [{ tabs: ids.map(durableSessionId => ({ durableSessionId })) }],
+  });
 
   const entry = (id: string) => ({
     durableSessionId: id,
@@ -38,6 +48,11 @@ describe('ClosedSessionLedger (D23)', () => {
     file = path.join(dir, 'closed-sessions.json');
     purged = [];
     clock = 100_000;
+    layout = async () => null;
+    recorded = [];
+    purge = async id => {
+      purged.push(id);
+    };
   });
 
   afterEach(() => {
@@ -89,6 +104,84 @@ describe('ClosedSessionLedger (D23)', () => {
 
     // idempotent: nothing further to reap
     expect(await ledger.reap()).toBe(0);
+  });
+
+  it('keeps an expired Session that is still a tab in the saved layout (BUG-358)', async () => {
+    // Archived, then a Force Quit before the layout save: the Session is in
+    // the ledger and still an open tab. Its history is not the reap's to take.
+    const ledger = make(1000);
+    ledger.add(entry('still-a-tab'));
+    ledger.add(entry('closed'));
+    clock += 2000;
+    layout = async () => tabs('still-a-tab', 'another');
+
+    expect(await ledger.reap()).toBe(1);
+    expect(purged).toEqual(['closed']);
+    expect(ledger.list().map(e => e.durableSessionId)).toEqual(['still-a-tab']);
+    expect(recorded).toEqual([
+      {
+        event: 'closed-sessions.reap-kept-open-tab',
+        fields: { sessionId: 'still-a-tab' },
+      },
+    ]);
+
+    // Looked at again on the next reap, and reaped once the tab is gone.
+    expect(await ledger.reap()).toBe(0);
+    expect(recorded).toHaveLength(1);
+    layout = async () => tabs('another');
+    expect(await ledger.reap()).toBe(1);
+    expect(purged).toEqual(['closed', 'still-a-tab']);
+  });
+
+  it.each([
+    ['cannot be read', () => Promise.reject(new Error('needs recovery'))],
+    ['is not a layout it knows', async () => ({ version: 9 })],
+    ['has a project without tabs', async () => ({ projects: [{}] })],
+  ])('deletes nothing when the saved layout %s', async (_case, read) => {
+    const ledger = make(1000);
+    ledger.add(entry('old'));
+    clock += 2000;
+    layout = read;
+
+    await expect(ledger.reap()).rejects.toThrow();
+    expect(purged).toEqual([]);
+    expect(ledger.list().map(e => e.durableSessionId)).toEqual(['old']);
+  });
+
+  it('does not reap a Session reopened while the layout was being read', async () => {
+    const ledger = make(1000);
+    ledger.add(entry('reopened'));
+    clock += 2000;
+    let answer!: (value: unknown) => void;
+    layout = () => new Promise(resolve => (answer = resolve));
+
+    const reaping = ledger.reap();
+    await vi.waitFor(() => expect(answer).toBeTypeOf('function'));
+    expect(ledger.take('reopened')).not.toBeNull();
+    answer(null);
+
+    expect(await reaping).toBe(0);
+    expect(purged).toEqual([]);
+  });
+
+  it('records a purge that failed and reaps the rest', async () => {
+    const ledger = make(1000);
+    ledger.add(entry('stuck'));
+    ledger.add(entry('fine'));
+    clock += 2000;
+    purge = async id => {
+      if (id === 'stuck') throw new Error('EBUSY');
+      purged.push(id);
+    };
+
+    expect(await ledger.reap()).toBe(2);
+    expect(purged).toEqual(['fine']);
+    expect(recorded).toEqual([
+      {
+        event: 'closed-sessions.purge-failed',
+        fields: { sessionId: 'stuck', error: 'EBUSY' },
+      },
+    ]);
   });
 
   it('a corrupt ledger refuses reads and writes across reopen', () => {

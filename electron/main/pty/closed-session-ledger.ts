@@ -1,6 +1,7 @@
 import { safeSourceExtensions } from '@exawatt/core/desktop-bridge';
 import { readJsonDocument, writeJsonFileAtomic } from '../atomic-json-file';
 import type { ClosedSessionEntry } from '@exawatt/core/desktop-bridge';
+import type { DiagnosticRecorder } from '../diagnostics-log';
 
 /**
  * Recently-closed Session ledger (ENG-016 D23).
@@ -11,6 +12,11 @@ import type { ClosedSessionEntry } from '@exawatt/core/desktop-bridge';
  * takes the entry back and the tab resurrects whole. Entries past the
  * retention window are reaped — only then is retained history deleted,
  * making the reap the app's ONLY destroyer of session data.
+ *
+ * The reap asks one more question before it destroys anything (BUG-358): is
+ * this Session still a tab in the saved workspace layout? A Force Quit just
+ * after an archive, before the layout save, leaves the Session in both
+ * places. The operator sees an open tab, so its history is kept.
  *
  * Pure Node (no Electron imports) so it unit-tests directly.
  */
@@ -57,15 +63,65 @@ function validLedger(value: unknown): boolean {
   );
 }
 
+/**
+ * The durable Session ids the saved workspace layout shows as tabs. It reads
+ * only the stable identity path (`projects[].tabs[].durableSessionId`), as
+ * `mergeHarnessIdentities` does. `null` is a fact: no workspace was ever
+ * saved, so no tab exists. Any other shape it cannot read is not an answer,
+ * and it throws so the reap deletes nothing.
+ */
+export function layoutSessionIds(layout: unknown): Set<string> {
+  const ids = new Set<string>();
+  if (layout === null) return ids;
+  const projects =
+    typeof layout === 'object'
+      ? (layout as { projects?: unknown }).projects
+      : undefined;
+  if (!Array.isArray(projects)) {
+    throw new Error('The saved workspace layout has no project list');
+  }
+  for (const project of projects) {
+    const tabs =
+      typeof project === 'object' && project !== null
+        ? (project as { tabs?: unknown }).tabs
+        : undefined;
+    if (!Array.isArray(tabs)) {
+      throw new Error('A saved project has no tab list');
+    }
+    for (const tab of tabs) {
+      const id =
+        typeof tab === 'object' && tab !== null
+          ? (tab as { durableSessionId?: unknown }).durableSessionId
+          : undefined;
+      if (typeof id === 'string') ids.add(id);
+    }
+  }
+  return ids;
+}
+
+export interface ClosedSessionReapChecks {
+  /**
+   * The durable Session ids that are still tabs in the saved layout, read
+   * fresh for each reap. A rejection means it cannot tell, and the reap
+   * deletes nothing.
+   */
+  openSessionIds?: () => Promise<ReadonlySet<string>>;
+  /** `logs/main.jsonl`. */
+  record?: DiagnosticRecorder;
+}
+
 export class ClosedSessionLedger {
   private entries: ClosedSessionEntry[] | null = null;
+  /** Kept entries already recorded, so one stays one line per run. */
+  private readonly keptRecorded = new Set<string>();
 
   constructor(
     private readonly file: string,
     /** deletes a session's retained history — called only at reap time */
     private readonly purgeHistory: (durableSessionId: string) => Promise<void>,
     private readonly now: () => number = () => Date.now(),
-    private readonly retentionMs: number = CLOSED_SESSION_RETENTION_MS
+    private readonly retentionMs: number = CLOSED_SESSION_RETENTION_MS,
+    private readonly checks: ClosedSessionReapChecks = {}
   ) {}
 
   private load(): ClosedSessionEntry[] {
@@ -129,21 +185,48 @@ export class ClosedSessionLedger {
     return entry;
   }
 
-  /** delete expired entries AND their retained history */
+  /**
+   * Delete expired entries AND their retained history.
+   *
+   * An expired entry whose Session is still a tab in the saved layout is
+   * kept, entry and history both, and looked at again on the next reap: once
+   * the tab is closed for real it re-enters the ledger with a new date.
+   */
   async reap(): Promise<number> {
     const cutoff = this.now() - this.retentionMs;
     readJsonDocument(this.file, validLedger);
+    if (!this.load().some(entry => entry.closedAt <= cutoff)) return 0;
+    const open = (await this.checks.openSessionIds?.()) ?? new Set<string>();
+    // The layout read was awaited: a Session reopened meanwhile has left the
+    // ledger, and must not be reaped from the list read before it.
+    readJsonDocument(this.file, validLedger);
     const entries = this.load();
-    const expired = entries.filter(entry => entry.closedAt <= cutoff);
+    const expired: ClosedSessionEntry[] = [];
+    for (const entry of entries) {
+      if (entry.closedAt > cutoff) continue;
+      if (!open.has(entry.durableSessionId)) {
+        expired.push(entry);
+        continue;
+      }
+      if (this.keptRecorded.has(entry.durableSessionId)) continue;
+      this.keptRecorded.add(entry.durableSessionId);
+      this.checks.record?.('closed-sessions.reap-kept-open-tab', {
+        sessionId: entry.durableSessionId,
+      });
+    }
     if (expired.length === 0) return 0;
-    this.persist(entries.filter(entry => entry.closedAt > cutoff));
+    this.persist(entries.filter(entry => !expired.includes(entry)));
     for (const entry of expired) {
       try {
         await this.purgeHistory(entry.durableSessionId);
-      } catch {
+      } catch (error) {
         // a failed purge must not resurrect the entry or halt the reap;
         // the orphaned history file is retried implicitly if the session
         // id ever re-enters the ledger
+        this.checks.record?.('closed-sessions.purge-failed', {
+          sessionId: entry.durableSessionId,
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
     }
     return expired.length;
