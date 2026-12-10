@@ -111,6 +111,12 @@ export interface RenderErrorReport {
   source?: string | null;
 }
 
+/**
+ * What the update notice says. Main derives it from the facts below it
+ * (`ready`, the download in flight, the failure it is showing); it is never
+ * a latch of its own. A check nobody asked for is not a phase: it runs
+ * behind whatever the notice already says.
+ */
 type ProductUpdatePhase =
   | 'idle'
   | 'checking'
@@ -120,10 +126,30 @@ type ProductUpdatePhase =
   | 'error';
 
 export type UpdaterDisabledReason =
+  /** The updater has not started in this run yet. Says nothing about the
+   *  build: every other reason does. */
+  | 'not-started'
   | 'unsigned-delivery'
   | 'not-packaged'
   | 'test-run'
   | 'no-feed-config';
+
+/** How a finished update check ended. A check that did not answer inside its
+ *  deadline is `timed-out`, never `up-to-date`. */
+export type ProductUpdateCheckOutcome =
+  | 'up-to-date'
+  | 'update-found'
+  | 'failed'
+  | 'timed-out';
+
+/** What `app:restart-update` did with the version the notice offered. */
+export type ProductUpdateRestartOutcome =
+  /** The restart began; the shutdown status reports it from here. */
+  | 'started'
+  /** No update is downloaded. */
+  | 'not-ready'
+  /** A different version is ready than the one asked for. */
+  | 'superseded';
 
 export interface ProductUpdateStatus {
   phase: ProductUpdatePhase;
@@ -132,8 +158,19 @@ export interface ProductUpdateStatus {
   percent: number | null;
   liveSessions: number;
   error: string | null;
+  /**
+   * The update that is downloaded and can be installed now, by version. Null
+   * when none is. Independent of `phase`: a later check that fails, or a
+   * newer version still downloading, does not clear it. `staged` once macOS
+   * has accepted this version.
+   */
+  ready: { version: string; staged: boolean } | null;
+  /** How the most recent finished check ended, and when (epoch ms). Null
+   *  until one has finished in this run. */
+  lastCheck: { outcome: ProductUpdateCheckOutcome; at: number } | null;
   /** False when this build has no update channel at all (unsigned local
-   *  delivery, or a dev/test run). Only this field says so. */
+   *  delivery, or a dev/test run), or the updater has not started. Only
+   *  `disabledReason` says which. */
   enabled: boolean;
   /** Why the channel is off, when it is. Null while updates are live. */
   disabledReason: UpdaterDisabledReason | null;

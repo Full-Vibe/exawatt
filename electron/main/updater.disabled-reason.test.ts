@@ -10,9 +10,15 @@ const { autoUpdater, handleTrusted, showMessageBox } = vi.hoisted(() => ({
 }));
 
 vi.mock('electron', () => ({
-  app: { name: 'Orbit', getVersion: () => '0.1.9', getPath: () => '/tmp' },
+  app: {
+    name: 'Orbit',
+    isPackaged: false,
+    getVersion: () => '0.1.9',
+    getPath: () => '/tmp',
+  },
   BrowserWindow: { getAllWindows: () => [] },
 }));
+vi.mock('./window-broadcast', () => ({ broadcastToWindows: () => undefined }));
 vi.mock('electron-updater', () => ({ autoUpdater }));
 vi.mock('./ipc-security', () => ({ handleTrusted }));
 vi.mock('./diagnostics-log', () => ({ createDiagnosticsLog: () => vi.fn() }));
@@ -20,6 +26,7 @@ vi.mock('./diagnostics-log', () => ({ createDiagnosticsLog: () => vi.fn() }));
 const {
   checkForUpdatesFromMenu,
   registerProductUpdater,
+  startProductUpdater,
   updaterDisabledReason,
 } = await import('./updater');
 
@@ -70,11 +77,12 @@ describe('updaterDisabledReason', () => {
 
 describe('registerProductUpdater', () => {
   it('binds electron-updater and IPC to the declared distribution feed', () => {
-    registerProductUpdater(
-      'https://updates.example.test/macos',
-      () => 0,
-      async () => true
-    );
+    registerProductUpdater({
+      feedUrl: 'https://updates.example.test/macos',
+      countLiveSessions: () => 0,
+      restartForUpdate: async () => true,
+      isShuttingDown: () => false,
+    });
 
     expect(autoUpdater.setFeedURL).toHaveBeenCalledWith(
       'https://updates.example.test/macos'
@@ -89,6 +97,8 @@ describe('registerProductUpdater', () => {
 
   it('uses the resolved application name in native update copy', async () => {
     showMessageBox.mockClear();
+    // An unsigned delivery, once the updater has read the build.
+    startProductUpdater(false, null);
 
     await checkForUpdatesFromMenu({
       messageBox: (_parent, options) => showMessageBox(options),
@@ -96,7 +106,7 @@ describe('registerProductUpdater', () => {
 
     expect(showMessageBox).toHaveBeenCalledWith(
       expect.objectContaining({
-        detail: expect.stringContaining('This copy of Orbit 0.1.9'),
+        detail: expect.stringContaining('Orbit 0.1.9'),
       })
     );
   });

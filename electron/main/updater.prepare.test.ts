@@ -52,11 +52,12 @@ function native(outcome: (n: EventEmitter) => void) {
 const platform = process.platform;
 beforeAll(() => {
   Object.defineProperty(process, 'platform', { value: 'darwin' });
-  registerProductUpdater(
-    'https://updates.example.test',
-    () => 0,
-    async () => true
-  );
+  registerProductUpdater({
+    feedUrl: 'https://updates.example.test',
+    countLiveSessions: () => 0,
+    restartForUpdate: async () => true,
+    isShuttingDown: () => false,
+  });
   autoUpdater.listeners.get('update-downloaded')?.({ version: '1.1.0' });
 });
 afterAll(() => {
@@ -82,7 +83,7 @@ describe('prepareProductUpdate', () => {
     slow.emit('update-downloaded');
     expect(sent.at(-1)).toMatchObject({
       phase: 'downloaded',
-      availableVersion: '1.1.0',
+      ready: { version: '1.1.0', staged: true },
       error: null,
     });
     await expect(prepareProductUpdate()).resolves.toBeNull();

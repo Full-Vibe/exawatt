@@ -25,9 +25,12 @@ const listeners = (native: EventEmitter) => ({
   error: native.listenerCount('error'),
 });
 
+/** A staging that has been told version 1.1.0 is downloaded. */
 function staging(native: NativeUpdater) {
-  const events = { accepted: vi.fn(), refused: vi.fn() };
-  return { events, staging: createNativeStaging(native, events) };
+  const events = { accepted: vi.fn(), refused: vi.fn(), superseded: vi.fn() };
+  const created = createNativeStaging(native, events);
+  created.downloaded('1.1.0');
+  return { events, staging: created };
 }
 
 describe('native staging', () => {
@@ -35,8 +38,11 @@ describe('native staging', () => {
     const native = nativeDouble(n => n.emit('update-downloaded'));
     const { staging: stage, events } = staging(native);
     await expect(stage.stage()).resolves.toBeNull();
-    expect(stage.staged).toBe(true);
-    expect(events.accepted).toHaveBeenCalledWith({ late: false });
+    expect(stage.stagedVersion).toBe('1.1.0');
+    expect(events.accepted).toHaveBeenCalledWith({
+      version: '1.1.0',
+      late: false,
+    });
     expect(native.checkForUpdates).toHaveBeenCalledOnce();
     expect(listeners(native)).toEqual({ downloaded: 0, error: 0 });
   });
@@ -55,7 +61,7 @@ describe('native staging', () => {
     await expect(stage.stage()).resolves.toBe(
       'Could not locate update bundle for com.exawatt.app'
     );
-    expect(stage.staged).toBe(false);
+    expect(stage.stagedVersion).toBeNull();
     expect(listeners(native)).toEqual({ downloaded: 0, error: 0 });
   });
 
@@ -94,8 +100,11 @@ describe('native staging', () => {
     await expect(waiting).rejects.toThrow('timed out');
 
     native.emit('update-downloaded');
-    expect(stage.staged).toBe(true);
-    expect(events.accepted).toHaveBeenCalledWith({ late: true });
+    expect(stage.stagedVersion).toBe('1.1.0');
+    expect(events.accepted).toHaveBeenCalledWith({
+      version: '1.1.0',
+      late: true,
+    });
     expect(listeners(native)).toEqual({ downloaded: 0, error: 0 });
     await expect(stage.stage()).resolves.toBeNull();
     expect(native.checkForUpdates).toHaveBeenCalledOnce();
@@ -112,7 +121,7 @@ describe('native staging', () => {
     native.emit('error', new Error('Code signature did not pass validation'));
     expect(events.refused).toHaveBeenCalledWith(
       'Code signature did not pass validation',
-      { late: true }
+      { version: '1.1.0', late: true }
     );
     expect(listeners(native)).toEqual({ downloaded: 0, error: 0 });
   });
@@ -121,10 +130,69 @@ describe('native staging', () => {
     const native = nativeDouble(n => n.emit('update-downloaded'));
     const { staging: stage } = staging(native);
     await stage.stage();
-    stage.reset();
-    expect(stage.staged).toBe(false);
+    stage.downloaded('1.1.0');
+    expect(stage.stagedVersion).toBeNull();
     await stage.stage();
     expect(native.checkForUpdates).toHaveBeenCalledTimes(2);
+  });
+
+  it('has nothing to stage before a download', async () => {
+    const native = nativeDouble();
+    const stage = createNativeStaging(native, {
+      accepted: vi.fn(),
+      refused: vi.fn(),
+      superseded: vi.fn(),
+    });
+    await expect(stage.stage()).rejects.toThrow('No downloaded update');
+    expect(native.checkForUpdates).not.toHaveBeenCalled();
+  });
+
+  // BUG-365 (11.5): Squirrel accepting 1.1.0 after 1.2.0 had replaced it
+  // used to mark 1.2.0 staged, so the restart installed what Squirrel held.
+  it('does not count an answer for a replaced download as the new one staged', async () => {
+    const native = nativeDouble();
+    const { staging: stage, events } = staging(native);
+    const controller = new AbortController();
+    const waiting = stage.stage(controller.signal);
+    controller.abort(new Error('timed out'));
+    await expect(waiting).rejects.toThrow('timed out');
+
+    stage.downloaded('1.2.0');
+    native.emit('update-downloaded');
+
+    expect(stage.stagedVersion).toBeNull();
+    expect(events.accepted).not.toHaveBeenCalled();
+    expect(events.superseded).toHaveBeenCalledWith({
+      version: '1.1.0',
+      by: '1.2.0',
+      reason: null,
+    });
+    // Nobody was waiting, so Squirrel is not asked again until someone is.
+    expect(native.checkForUpdates).toHaveBeenCalledOnce();
+    expect(listeners(native)).toEqual({ downloaded: 0, error: 0 });
+  });
+
+  it('asks again for the current download when a caller outlives a replaced check', async () => {
+    const native = nativeDouble();
+    const { staging: stage, events } = staging(native);
+    const first = stage.stage();
+    stage.downloaded('1.2.0');
+    const second = stage.stage();
+    expect(native.checkForUpdates).toHaveBeenCalledOnce();
+
+    native.emit('error', new Error('The update was replaced'));
+    expect(events.refused).not.toHaveBeenCalled();
+    expect(native.checkForUpdates).toHaveBeenCalledTimes(2);
+
+    native.emit('update-downloaded');
+    await expect(first).resolves.toBeNull();
+    await expect(second).resolves.toBeNull();
+    expect(stage.stagedVersion).toBe('1.2.0');
+    expect(events.accepted).toHaveBeenCalledWith({
+      version: '1.2.0',
+      late: false,
+    });
+    expect(listeners(native)).toEqual({ downloaded: 0, error: 0 });
   });
 });
 

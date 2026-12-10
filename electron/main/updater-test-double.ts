@@ -56,6 +56,7 @@ export function createTestUpdaterBoundary(
     )
   );
   return {
+    abortRequests: () => undefined,
     updater: updater as unknown as ProductUpdaterBoundary['updater'],
     native: Object.assign(native, {
       checkForUpdates: () => {

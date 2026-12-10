@@ -403,7 +403,7 @@ const productUpdates: DesktopProductUpdatesApi | undefined =
     ? {
         getStatus: () => invoke('app:get-update-status'),
         check: () => invoke('app:check-for-updates'),
-        restart: () => invoke('app:restart-update'),
+        restart: version => invoke('app:restart-update', version),
         onStatus: subscribe('app:update-status'),
       }
     : undefined;

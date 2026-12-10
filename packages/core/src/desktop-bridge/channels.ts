@@ -50,6 +50,7 @@ import type {
   DevicePowerStatus,
   OperatorStatsPlanRequest,
   OsAppearanceSnapshot,
+  ProductUpdateRestartOutcome,
   ProductUpdateStatus,
   ProjectResolveResult,
   ProjectScanResult,
@@ -213,7 +214,7 @@ interface RequestTable {
   'app:appearance': Call<[], OsAppearanceSnapshot>;
   'app:get-update-status': Call<[], ProductUpdateStatus>;
   'app:check-for-updates': Call<[], ProductUpdateStatus>;
-  'app:restart-update': Call<[], void>;
+  'app:restart-update': Call<[version: string], ProductUpdateRestartOutcome>;
   'app:set-workspace-checkpoint-owner': Call<
     [ownsWorkspaceState: boolean],
     void

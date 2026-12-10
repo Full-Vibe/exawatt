@@ -23,10 +23,19 @@
  * flipped `staged` under a notice that said the update had failed). The
  * check holds one listener pair from `checkForUpdates()` until Squirrel
  * answers or the call throws, and removes it on each. A caller that stops
- * waiting leaves the check running, because Squirrel cannot be called off;
+ * waiting leaves the check running, because Squirrel cannot be called off
+ * (a second `checkForUpdates()` while one runs is answered with an error);
  * a retry joins it rather than asking twice. Squirrel's answer, however
- * late, lands in `staged` and is reported to `events` marked `late` when
- * no caller was still waiting, so the updater can make its status say so.
+ * late, is reported to `events` marked `late` when no caller was still
+ * waiting, so the updater can make its status say so.
+ *
+ * A check belongs to the version it was started for (BUG-365). When a newer
+ * download arrives while Squirrel is still answering for the last one, that
+ * answer is `superseded`: it marks nothing staged, and callers still
+ * waiting are asked again for the download they are waiting on. The check
+ * in flight itself has no deadline here, deliberately: nothing can end it
+ * but Squirrel, every caller's wait is bounded by the lifecycle owner, and
+ * the wait is named on screen and recorded when it runs out.
  */
 
 /** The surface of Electron's native `autoUpdater` this module uses. */
@@ -84,9 +93,16 @@ function abandonable<T>(
 }
 
 interface NativeStagingEvents {
-  /** Squirrel took the update. `late` when no caller was still waiting. */
-  accepted(answer: { late: boolean }): void;
-  refused(reason: string, answer: { late: boolean }): void;
+  /** Squirrel took `version`. `late` when no caller was still waiting. */
+  accepted(answer: { version: string; late: boolean }): void;
+  refused(reason: string, answer: { version: string; late: boolean }): void;
+  /** Squirrel answered for `version` after `by` replaced it. `reason` is
+   *  its refusal, or null when it accepted the replaced download. */
+  superseded(answer: {
+    version: string;
+    by: string;
+    reason: string | null;
+  }): void;
 }
 
 export interface NativeStaging {
@@ -94,63 +110,91 @@ export interface NativeStaging {
    * Asks Squirrel.Mac to fetch, unzip and verify the downloaded update.
    * Resolves null once it has (at once when it already has), or with
    * Squirrel's reason for refusing; rejects with `signal`'s reason if the
-   * caller stops waiting first.
+   * caller stops waiting first, and when nothing has been downloaded.
    */
   stage(signal?: AbortSignal): Promise<string | null>;
-  readonly staged: boolean;
-  /** A new download is one Squirrel has not seen. */
-  reset(): void;
+  /** The version Squirrel has accepted, when it is the downloaded one. */
+  readonly stagedVersion: string | null;
+  /** True while Squirrel is answering a check. */
+  readonly busy: boolean;
+  /** A new download is one Squirrel has not seen, whatever its version. */
+  downloaded(version: string): void;
 }
+
+type StagingCaller = (reason: string | null) => void;
 
 export function createNativeStaging(
   native: NativeUpdater,
   events: NativeStagingEvents
 ): NativeStaging {
-  let staged = false;
-  /** Callers waiting on the check in flight; null when none is. */
-  let waiting: Set<(reason: string | null) => void> | null = null;
+  /** The version of the latest download; null before the first. */
+  let target: string | null = null;
+  let stagedVersion: string | null = null;
+  /** The check Squirrel is answering, and who waits on it; null when none. */
+  let inFlight: { version: string; callers: Set<StagingCaller> } | null = null;
 
+  const begin = (version: string, callers: Set<StagingCaller>) => {
+    inFlight = { version, callers };
+    native.on('update-downloaded', onDownloaded);
+    native.on('error', onError);
+    try {
+      native.checkForUpdates();
+    } catch (error) {
+      answer(reasonOf(error));
+    }
+  };
   const answer = (reason: string | null) => {
-    const callers = waiting ?? new Set();
-    waiting = null;
+    const check = inFlight;
+    if (!check) return;
+    inFlight = null;
     native.removeListener('update-downloaded', onDownloaded);
     native.removeListener('error', onError);
-    const late = callers.size === 0;
-    if (reason === null) {
-      staged = true;
-      events.accepted({ late });
-    } else {
-      events.refused(reason, { late });
+    if (target !== null && check.version !== target) {
+      events.superseded({ version: check.version, by: target, reason });
+      if (check.callers.size > 0) begin(target, check.callers);
+      return;
     }
-    for (const caller of callers) caller(reason);
+    const late = check.callers.size === 0;
+    if (reason === null) {
+      stagedVersion = check.version;
+      events.accepted({ version: check.version, late });
+    } else {
+      events.refused(reason, { version: check.version, late });
+    }
+    for (const caller of [...check.callers]) caller(reason);
   };
   const onDownloaded = () => answer(null);
   const onError = (error: Error) => answer(reasonOf(error));
 
   return {
     stage(signal) {
-      if (staged) return Promise.resolve(null);
+      const version = target;
+      if (version === null) {
+        return Promise.reject(new Error('No downloaded update is ready'));
+      }
+      if (stagedVersion === version) return Promise.resolve(null);
       return abandonable<string | null>(signal, settle => {
-        const first = waiting === null;
-        const callers = (waiting ??= new Set());
-        callers.add(settle);
-        if (first) {
-          native.on('update-downloaded', onDownloaded);
-          native.on('error', onError);
-          try {
-            native.checkForUpdates();
-          } catch (error) {
-            answer(reasonOf(error));
-          }
+        if (inFlight) {
+          const callers = inFlight.callers;
+          callers.add(settle);
+          return () => callers.delete(settle);
         }
+        const callers = new Set<StagingCaller>([settle]);
+        begin(version, callers);
         return () => callers.delete(settle);
       });
     },
-    get staged() {
-      return staged;
+    get stagedVersion() {
+      return stagedVersion !== null && stagedVersion === target
+        ? stagedVersion
+        : null;
     },
-    reset() {
-      staged = false;
+    get busy() {
+      return inFlight !== null;
+    },
+    downloaded(version) {
+      target = version;
+      stagedVersion = null;
     },
   };
 }
