@@ -32,7 +32,7 @@ export type FeedbackDeliveryOutcome =
 
 /** Where a send was when it stopped: before any request existed, before
  *  response headers, or after them. */
-export const FEEDBACK_DELIVERY_STAGES = [
+const FEEDBACK_DELIVERY_STAGES = [
   'preparing',
   'sending',
   'reading',
@@ -41,7 +41,7 @@ export const FEEDBACK_DELIVERY_STAGES = [
 export type FeedbackDeliveryStage = (typeof FEEDBACK_DELIVERY_STAGES)[number];
 
 /** The hosted-call classes, plus what stops a send before it is a call. */
-export const FEEDBACK_DELIVERY_FAILURES = [
+const FEEDBACK_DELIVERY_FAILURES = [
   ...COMPATIBLE_SERVICE_FAILURE_CLASSES,
   'signed-out',
   'not-configured',
@@ -98,7 +98,7 @@ export interface FeedbackDeliveryRecord {
   errorMessage: string | null;
 }
 
-export const FEEDBACK_DELIVERY_ERROR_NAME_MAX = 80;
+const FEEDBACK_DELIVERY_ERROR_NAME_MAX = 80;
 export const FEEDBACK_DELIVERY_ERROR_MESSAGE_MAX = 300;
 
 const UUID =

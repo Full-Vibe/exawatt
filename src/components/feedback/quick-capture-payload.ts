@@ -29,7 +29,7 @@ export function resolveQuickDiagnostics(
 }
 
 /** What became of the app details the user chose to include. */
-export type DiagnosticsFit =
+type DiagnosticsFit =
   /** None were chosen, so the context is the base alone. */
   | 'none'
   | 'included'

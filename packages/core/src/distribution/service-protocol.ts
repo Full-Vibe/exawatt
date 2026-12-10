@@ -36,7 +36,7 @@ export class CompatibleServiceProtocolError extends Error {
 
 /** Where a hosted call was when it stopped: before response headers, or
  *  after them while the body was read and decoded. */
-export type CompatibleServiceCallStage = 'sending' | 'reading';
+type CompatibleServiceCallStage = 'sending' | 'reading';
 
 /** Why no answer could be read: the deadline passed, the caller cancelled,
  *  or the connection failed. */
@@ -457,10 +457,10 @@ export const COMPATIBLE_SERVICE_FAILURE_CLASSES = [
   'unknown',
 ] as const;
 
-export type CompatibleServiceFailureClass =
+type CompatibleServiceFailureClass =
   (typeof COMPATIBLE_SERVICE_FAILURE_CLASSES)[number];
 
-export interface CompatibleServiceFailure {
+interface CompatibleServiceFailure {
   class: CompatibleServiceFailureClass;
   /** Null when the failure did not come from the call itself. */
   stage: CompatibleServiceCallStage | null;

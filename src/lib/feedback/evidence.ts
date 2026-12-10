@@ -8,7 +8,7 @@
  * composer can say the evidence is missing instead of looking as if there
  * was none to collect.
  */
-export type EvidenceRead<T> =
+type EvidenceRead<T> =
   | { status: 'answered'; value: T }
   | { status: 'failed' }
   | { status: 'unanswered' };

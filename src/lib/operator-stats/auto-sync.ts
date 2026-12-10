@@ -129,13 +129,13 @@ export interface OperatorStatsPlanRequest {
  * can never be the same value: a failed lookup used to read as signed out or
  * unlinked, and the panel went on saying "Up to date" (BUG-356).
  */
-export type AccountLookup<T> =
+type AccountLookup<T> =
   | { status: 'found'; value: T }
   | { status: 'absent' }
   | { status: 'failed'; httpStatus: number | null; detail: string | null };
 
 /** The step a sync is on, so one that never ends says where it stopped. */
-export type OperatorStatsSyncStep =
+type OperatorStatsSyncStep =
   | 'preference'
   | 'session'
   | 'identity'
@@ -147,7 +147,7 @@ export type OperatorStatsSyncStep =
 
 /** One run as its executor sees it: `signal` aborts when the executor has
  *  let go, after which the run sends and records nothing more. */
-export interface OperatorStatsSyncRun {
+interface OperatorStatsSyncRun {
   signal: AbortSignal;
   at(step: OperatorStatsSyncStep): void;
 }
