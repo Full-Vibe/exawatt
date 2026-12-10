@@ -90,10 +90,14 @@ bootstrap are separate modules. IPC registration is data: module registrars
 are rows in one ordered table and main's own channels are records keyed by
 channel name, all registered through `handleTrusted`. Native dialogs have one
 owner on each side: `native-dialogs.ts` is main's only caller of `dialog.*`,
-lines up every dialog per window (holding the line until the native call
-settles and while any sheet, Chromium's own included, is up), and settles
-every request within a deadline counted from the request (a macOS sheet that
-never begins is `not-presented`); the renderer asks only through
+lines up every dialog per window (holding the line while any sheet,
+Chromium's own included, is up, and for a native call that has not settled
+only while something is on screen or for a bounded hold), and settles every
+request within a deadline whose clock never pauses (a macOS sheet that never
+begins is `not-presented`). A message box the broker could not show is
+`not-shown`, never a button: a question the operator is waiting on is asked
+app-modal instead, and one main raises on its own is left for its caller to
+retry (BUG-355). The renderer asks only through
 `src/lib/native-dialog`, whose requests never reject, which takes and returns
 focus, and which reports every failure in one notice.
 
@@ -1575,7 +1579,9 @@ Built:
   restarts on its own port, and a restart that dies or hangs while starting
   is killed (freeing the port) and retried; automatic attempts are budgeted
   per minute, past which the operator is asked once, Reload Window or Quit,
-  for the renderer and the server alike. Nothing restarts while shutdown owns
+  for the renderer and the server alike; a prompt that could not be shown is
+  not an answer, so it resets no budget and is asked again after the budget
+  window (BUG-355). Nothing restarts while shutdown owns
   the processes, and a shutdown that returns to idle (a cancelled quit)
   brings back whatever died meanwhile (BUG-241). A hung renderer (alive, not answering input) asks the operator
   to wait or reload, withdraws the question if the page recovers, and on
@@ -1622,7 +1628,13 @@ Built:
   order is a script with no handle on any step: it names a step, which runs
   inside that step's wait (`STEP_WAITS`) with an `AbortSignal` that aborts
   when the wait is cancelled or times out, so no step is awaited outside a
-  wait or keeps working behind one that ended (BUG-303). The run
+  wait or keeps working behind one that ended (BUG-303). A shutdown that
+  leaves the app open says why once, in `logs/main.jsonl`
+  (`shutdown.stopped`) and on the published status (`ShutdownStatus.stopped`:
+  declined, cancelled, could not ask, update refused, timed out, failed),
+  which the notice lane shows for the endings the operator did not choose; a
+  confirmation that could not be asked is never a decline, and the Sessions
+  a checkpoint parked stay parked only for that attempt (BUG-355). The run
   record (`run-state.ts`) is the one record of how the app went away: the
   clean exit's intent, the held state a restart or update saved, and a
   failed install's reason. Held state is what the layout cannot carry: any
