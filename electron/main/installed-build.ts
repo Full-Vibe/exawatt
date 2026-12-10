@@ -28,6 +28,8 @@ export function watchInstalledBuild(options: {
   currentSha: string;
   allWindows: () => UpdateReadyWindow[];
   intervalMs?: number;
+  /** `main.jsonl`. A state file that cannot be read is said once per cause. */
+  record?: (event: string, fields: Record<string, unknown>) => void;
 }): {
   stop(): void;
   check(): Promise<void>;
@@ -35,20 +37,43 @@ export function watchInstalledBuild(options: {
 } {
   const { statePath, currentSha } = options;
   let latest: UpdateReadyNotice | null = null;
+  /** The last unreadable cause recorded, so a poll every two seconds says
+   *  it once. Cleared by a good read, so a later failure is said again. */
+  let unreadable: string | null = null;
   const report = async () => {
+    let text: string;
     try {
-      const state = JSON.parse(
-        await fs.promises.readFile(statePath, 'utf8')
-      ) as {
-        installedSha?: string;
-      };
-      if (state.installedSha && state.installedSha !== currentSha) {
-        latest = { currentSha, installedSha: state.installedSha };
-        broadcastToWindows(options.allWindows(), 'app:update-ready', latest);
+      text = await fs.promises.readFile(statePath, 'utf8');
+    } catch (error) {
+      // No file is the ordinary case: nothing has been installed over this
+      // build. Any other failure is not "no newer build" (BUG-365).
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        cannotRead((error as NodeJS.ErrnoException).code ?? 'read-failed');
       }
-    } catch {
-      // No installed update state yet.
+      return;
     }
+    let state: { installedSha?: unknown };
+    try {
+      state = JSON.parse(text) as { installedSha?: unknown };
+    } catch {
+      // The installer may be mid-write; the next poll reads it whole.
+      cannotRead('not-json');
+      return;
+    }
+    unreadable = null;
+    if (
+      typeof state?.installedSha === 'string' &&
+      state.installedSha &&
+      state.installedSha !== currentSha
+    ) {
+      latest = { currentSha, installedSha: state.installedSha };
+      broadcastToWindows(options.allWindows(), 'app:update-ready', latest);
+    }
+  };
+  const cannotRead = (cause: string) => {
+    if (unreadable === cause) return;
+    unreadable = cause;
+    options.record?.('installed-build.unreadable', { cause });
   };
   fs.watchFile(
     statePath,

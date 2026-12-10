@@ -83,6 +83,48 @@ describe('watchInstalledBuild', () => {
 
     expect(sent).toEqual([]);
   });
+
+  // BUG-365 (5.3): every error read as "no newer build", so a state file
+  // that could not be read looked the same as none.
+  it('records a state file it cannot read, once per cause, and says nothing for none', async () => {
+    const { all } = windows();
+    const records: Array<[string, Record<string, unknown>]> = [];
+    const record = (event: string, fields: Record<string, unknown>) =>
+      void records.push([event, fields]);
+    const watch = watchInstalledBuild({
+      statePath,
+      currentSha: 'running',
+      allWindows: all,
+      record,
+    });
+    await watch.check();
+    expect(records).toEqual([]);
+
+    fs.writeFileSync(statePath, '{not json');
+    await watch.check();
+    await watch.check();
+    expect(records).toEqual([
+      ['installed-build.unreadable', { cause: 'not-json' }],
+    ]);
+
+    fs.rmSync(statePath);
+    fs.mkdirSync(statePath);
+    await watch.check();
+    expect(records.at(-1)).toEqual([
+      'installed-build.unreadable',
+      { cause: 'EISDIR' },
+    ]);
+    expect(records).toHaveLength(2);
+
+    // A good read clears it, so the same failure later is said again.
+    fs.rmdirSync(statePath);
+    fs.writeFileSync(statePath, JSON.stringify({ installedSha: 'running' }));
+    await watch.check();
+    fs.writeFileSync(statePath, '{not json');
+    await watch.check();
+    watch.stop();
+    expect(records).toHaveLength(3);
+  });
 });
 
 describe('the offer to move into Applications (BUG-305)', () => {
