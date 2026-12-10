@@ -10,6 +10,7 @@ import type {
   PreviousVersion,
   ProductUpdateStatus,
   ShutdownStatus,
+  ShutdownStop,
   UpdateReadyNotice as InstalledBuild,
 } from '@exawatt/core/desktop-bridge';
 import { EXAWATT_HOSTED_ORIGIN } from '@/lib/analytics/config';
@@ -17,6 +18,7 @@ import { changelogEntryUrl } from '@/lib/changelog/versions.mjs';
 import {
   localBuildNotice,
   productUpdateNotice,
+  shutdownStoppedNotice,
 } from '@/lib/notices/notice-identity';
 import {
   installBridgeDouble,
@@ -46,7 +48,18 @@ const main: {
   cancelled: number;
   /** The run record's answer; absent from a bridge that predates it. */
   previous: PreviousVersion | null;
-} = { dismissals: {}, installed: null, cancelled: 0, previous: null };
+  /** What main answers a Cancel with; null means the call never arrives. */
+  cancelAnswer: boolean | null;
+  /** What main says its shutdown status is when asked. */
+  shutdown: ShutdownStatus | null;
+} = {
+  dismissals: {},
+  installed: null,
+  cancelled: 0,
+  previous: null,
+  cancelAnswer: true,
+  shutdown: null,
+};
 
 const idle: ShutdownStatus = {
   phase: 'idle',
@@ -55,6 +68,7 @@ const idle: ShutdownStatus = {
   intent: null,
   waitingOn: null,
   cancellable: false,
+  stopped: null,
 };
 const shutdownAt = (patch: Partial<ShutdownStatus>): ShutdownStatus => ({
   ...idle,
@@ -68,6 +82,8 @@ afterEach(() => {
   main.installed = null;
   main.cancelled = 0;
   main.previous = null;
+  main.cancelAnswer = true;
+  main.shutdown = null;
   emitStatus = undefined;
   emitShutdown = undefined;
   emitInstalled = undefined;
@@ -159,10 +175,11 @@ function installApi(productUpdates = true) {
       ...(main.previous
         ? { previousVersion: async () => main.previous as PreviousVersion }
         : {}),
-      shutdownStatus: async () => idle,
+      shutdownStatus: async () => main.shutdown ?? idle,
       cancelShutdown: async () => {
         main.cancelled += 1;
-        return true;
+        if (main.cancelAnswer === null) throw new Error('bridge closed');
+        return main.cancelAnswer;
       },
     },
   });
@@ -577,6 +594,155 @@ describe('UpdateReadyNotice', () => {
 
 // ENG-031 W28: one quiet line after the app starts on a new version, leading
 // to that version's changelog page, only while the site serves that page.
+// BUG-355: a quit that stopped showed nothing at all.
+describe('a shutdown that left the app open', () => {
+  const stoppedAt = (patch: Partial<ShutdownStop>): ShutdownStatus => ({
+    ...idle,
+    stopped: {
+      intent: 'quit',
+      reason: 'could-not-ask',
+      phase: 'confirming',
+      detail: null,
+      at: 1,
+      ...patch,
+    },
+  });
+  const notice = () =>
+    document.querySelector<HTMLElement>(
+      '[data-update-notice="shutdown-stopped"]'
+    );
+
+  it.each(['could-not-ask', 'timed-out', 'failed'] as const)(
+    'says so when the reason is %s',
+    async reason => {
+      installApi();
+      render(<UpdateReadyNotice />);
+      await act(async () => undefined);
+      expect(notice()).toBeNull();
+
+      act(() => emitShutdown?.(stoppedAt({ reason })));
+
+      expect(notice()?.dataset.shutdownStopped).toBe(reason);
+    }
+  );
+
+  it.each(['declined', 'cancelled', 'update-refused'] as const)(
+    'says nothing when the reason is %s',
+    async reason => {
+      installApi();
+      render(<UpdateReadyNotice />);
+      await act(async () => undefined);
+
+      act(() => emitShutdown?.(stoppedAt({ reason })));
+
+      expect(notice()).toBeNull();
+    }
+  );
+
+  it("shows the step's own reason", async () => {
+    installApi();
+    render(<UpdateReadyNotice />);
+    await act(async () => undefined);
+    const detail = 'Some Sessions did not stop in time.';
+
+    act(() => emitShutdown?.(stoppedAt({ reason: 'timed-out', detail })));
+
+    expect(notice()?.textContent).toContain(detail);
+  });
+
+  it('shows a stop that happened before this window opened', async () => {
+    main.shutdown = stoppedAt({ reason: 'failed' });
+    installApi();
+    render(<UpdateReadyNotice />);
+    await act(async () => undefined);
+
+    expect(notice()?.dataset.shutdownStopped).toBe('failed');
+  });
+
+  it('stays dismissed in main, comes back for the next stop, and clears when a shutdown begins', async () => {
+    installApi();
+    render(<UpdateReadyNotice />);
+    await act(async () => undefined);
+    const first = stoppedAt({ at: 1 });
+    act(() => emitShutdown?.(first));
+
+    const dismiss = notice()?.querySelector('button');
+    expect(dismiss).not.toBeNull();
+    await act(async () => {
+      fireEvent.click(dismiss as HTMLButtonElement);
+    });
+
+    expect(notice()).toBeNull();
+    const identity = shutdownStoppedNotice(first);
+    expect(identity).not.toBeNull();
+    expect(main.dismissals[identity?.id ?? '']).toBe(identity?.version);
+
+    act(() => emitShutdown?.(stoppedAt({ at: 2 })));
+    expect(notice()).not.toBeNull();
+
+    act(() => emitShutdown?.(shutdownAt({ phase: 'checkpointing' })));
+    expect(notice()).toBeNull();
+  });
+});
+
+// Finding 7.4: Cancel ignored main's answer and a call that never arrived.
+describe('cancelling a shutdown', () => {
+  const cancellable = shutdownAt({
+    phase: 'preparing',
+    waitingOn: 'update-staging',
+    cancellable: true,
+  });
+  const receipt = () =>
+    document.querySelector<HTMLElement>('[data-update-notice="shutdown"]');
+  const cancel = () =>
+    document.querySelector<HTMLButtonElement>('[data-update-action="cancel"]');
+
+  it('shows what main says when Cancel came too late', async () => {
+    installApi();
+    render(<UpdateReadyNotice />);
+    await act(async () => undefined);
+    act(() => emitShutdown?.(cancellable));
+    main.cancelAnswer = false;
+    main.shutdown = shutdownAt({
+      phase: 'stopping',
+      agents: 2,
+      cancellable: false,
+    });
+
+    await act(async () => {
+      fireEvent.click(cancel() as HTMLButtonElement);
+    });
+
+    expect(main.cancelled).toBe(1);
+    expect(cancel()).toBeNull();
+    expect(receipt()).not.toBeNull();
+    expect(receipt()?.dataset.shutdownCancel).toBeUndefined();
+  });
+
+  it('says so and keeps Cancel when the request never reached main', async () => {
+    installApi();
+    render(<UpdateReadyNotice />);
+    await act(async () => undefined);
+    act(() => emitShutdown?.(cancellable));
+    main.cancelAnswer = null;
+
+    await act(async () => {
+      fireEvent.click(cancel() as HTMLButtonElement);
+    });
+
+    expect(receipt()?.dataset.shutdownCancel).toBe('unsent');
+    expect(cancel()).not.toBeNull();
+
+    // The next try reaches main, and the note goes with it.
+    main.cancelAnswer = true;
+    await act(async () => {
+      fireEvent.click(cancel() as HTMLButtonElement);
+    });
+    expect(main.cancelled).toBe(2);
+    expect(receipt()?.dataset.shutdownCancel).toBeUndefined();
+  });
+});
+
 describe("What's new", () => {
   const RUNNING = '1.0.0';
   const feedSays = (

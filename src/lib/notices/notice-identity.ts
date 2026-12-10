@@ -3,6 +3,7 @@ import type {
   NoticeDismissals,
   PreviousVersion,
   ProductUpdateStatus,
+  ShutdownStatus,
   UpdateReadyNotice,
 } from '@exawatt/core/desktop-bridge';
 import {
@@ -101,4 +102,25 @@ export function isDismissed(
   dismissals: NoticeDismissals
 ): boolean {
   return notice !== null && dismissals[notice.id] === notice.version;
+}
+
+/**
+ * A quit, restart or update that left the app open for a reason the
+ * operator did not choose (BUG-355). His own Cancel is not news, and a
+ * refused update is the update notice's to report. Each stop is its own
+ * version, so dismissing one does not hide the next.
+ */
+export function shutdownStoppedNotice(
+  status: ShutdownStatus | null
+): NoticeIdentity | null {
+  const stopped = status?.phase === 'idle' ? status.stopped : null;
+  if (!stopped) return null;
+  if (
+    stopped.reason !== 'could-not-ask' &&
+    stopped.reason !== 'timed-out' &&
+    stopped.reason !== 'failed'
+  ) {
+    return null;
+  }
+  return { id: 'shutdown-stopped', version: String(stopped.at) };
 }

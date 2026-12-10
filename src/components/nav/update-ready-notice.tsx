@@ -11,6 +11,7 @@ import type {
   PreviousVersion,
   ProductUpdateStatus,
   ShutdownStatus,
+  ShutdownStop,
   ShutdownWait,
   UpdateReadyNotice as InstalledBuild,
 } from '@exawatt/core/desktop-bridge';
@@ -21,6 +22,7 @@ import {
   isDismissed,
   localBuildNotice,
   productUpdateNotice,
+  shutdownStoppedNotice,
   whatsNewNotice,
 } from '@/lib/notices/notice-identity';
 import { EXAWATT_HOSTED_ORIGIN } from '@/lib/analytics/config';
@@ -83,6 +85,8 @@ export function UpdateReadyNotice() {
   // installer refusing; one already showing when a quit began is not.
   const finalizing = useRef(false);
   const [installRefused, setInstallRefused] = useState(false);
+  // The Cancel request itself did not reach main (BUG-355, 7.4).
+  const [cancelFailed, setCancelFailed] = useState(false);
   const installedReads = useLatestRequest();
   const statusReads = useLatestRequest();
   const dismissalReads = useLatestRequest();
@@ -123,6 +127,7 @@ export function UpdateReadyNotice() {
     const offShutdown = api.onShutdownStatus(next => {
       shutdownFact.push(next);
       if (!finalizing.current) setInstallRefused(false);
+      if (!next.cancellable) setCancelFailed(false);
     });
     return () => {
       offLocal();
@@ -149,8 +154,62 @@ export function UpdateReadyNotice() {
       shutdown.phase === 'checkpointing' ||
       shutdown.phase === 'stopping' ||
       shutdown.phase === 'finalizing');
+  // Hidden at once; main's record makes it hold everywhere. The write
+  // supersedes any read in flight, and main's answer commits only if nothing
+  // newer arrived first.
+  const dismiss = (notice: { id: string; version: string }) => {
+    const ticket = dismissalReads.begin();
+    setDismissals(current => ({ ...current, [notice.id]: notice.version }));
+    void window.electron?.app
+      ?.dismissNotice?.(notice.id, notice.version)
+      .then(next => {
+        if (ticket.current) setDismissals(next);
+      })
+      .catch(() => undefined);
+  };
+
+  // A quit, restart or update that stopped says why (BUG-355). It outranks
+  // update news: the operator asked for something and it did not happen.
+  const stoppedNotice = shutdownActive ? null : shutdownStoppedNotice(shutdown);
+  if (
+    shutdown?.stopped &&
+    stoppedNotice &&
+    !isDismissed(stoppedNotice, dismissals)
+  ) {
+    return (
+      <ShutdownStoppedNotice
+        productName={productName}
+        stopped={shutdown.stopped}
+        onDismiss={() => dismiss(stoppedNotice)}
+      />
+    );
+  }
+
   if (!showLocal && !showProduct && !showWhatsNew && !shutdownActive)
     return null;
+
+  // Cancel is main's to grant. "No" means the shutdown has moved past the
+  // point where cancelling leaves everything running, so show what main
+  // says now; a request that never arrived says so and stays available.
+  const cancelShutdown = () => {
+    const api = window.electron?.app;
+    setCancelFailed(false);
+    void Promise.resolve(api?.cancelShutdown?.() ?? false).then(
+      cancelled => {
+        if (cancelled) return;
+        const ticket = shutdownReads.begin();
+        void api
+          ?.shutdownStatus?.()
+          .then(next => {
+            if (!ticket.current) return;
+            finalizing.current = next.phase === 'finalizing';
+            setShutdown(next);
+          })
+          .catch(() => undefined);
+      },
+      () => setCancelFailed(true)
+    );
+  };
   // News waits behind anything the operator may have to act on.
   const news =
     !shutdownActive && !showLocal && !showProduct && showWhatsNew
@@ -183,26 +242,14 @@ export function UpdateReadyNotice() {
 
   const dismissed = showLocal ? localNotice : (news ?? productNotice);
   const waitingOn = shutdownActive ? shutdown.waitingOn : null;
-
-  // Hidden at once; main's record makes it hold everywhere. The write
-  // supersedes any read in flight, and main's answer commits only if nothing
-  // newer arrived first.
-  const dismiss = (notice: { id: string; version: string }) => {
-    const ticket = dismissalReads.begin();
-    setDismissals(current => ({ ...current, [notice.id]: notice.version }));
-    void window.electron?.app
-      ?.dismissNotice?.(notice.id, notice.version)
-      .then(next => {
-        if (ticket.current) setDismissals(next);
-      })
-      .catch(() => undefined);
-  };
+  const cancelUnsent = shutdownActive && shutdown.cancellable && cancelFailed;
 
   return (
     <NoticeLaneItem lane="update">
       <OperationReceipt
         data-update-notice={shutdownActive ? 'shutdown' : dismissed?.id}
         data-shutdown-waiting={waitingOn ?? undefined}
+        data-shutdown-cancel={cancelUnsent ? 'unsent' : undefined}
         state={
           news
             ? 'neutral'
@@ -219,13 +266,15 @@ export function UpdateReadyNotice() {
         }
         title={message}
         description={
-          waitingOn
-            ? WAITING_ON[waitingOn]
-            : !shutdownActive &&
-                !news &&
-                (showLocal || status?.phase === 'downloaded')
-              ? 'Tabs, purpose, read status and unanswered requests are saved, and so is where you are. Agents reopen paused; you choose when to resume.'
-              : undefined
+          cancelUnsent
+            ? 'Cancel did not go through. Try again.'
+            : waitingOn
+              ? WAITING_ON[waitingOn]
+              : !shutdownActive &&
+                  !news &&
+                  (showLocal || status?.phase === 'downloaded')
+                ? 'Tabs, purpose, read status and unanswered requests are saved, and so is where you are. Agents reopen paused; you choose when to resume.'
+                : undefined
         }
         actions={
           shutdownActive && shutdown.cancellable ? (
@@ -234,7 +283,7 @@ export function UpdateReadyNotice() {
               size="sm"
               variant="outline"
               data-update-action="cancel"
-              onClick={() => void window.electron?.app?.cancelShutdown?.()}
+              onClick={cancelShutdown}
             >
               Cancel
             </Button>
@@ -271,6 +320,47 @@ export function UpdateReadyNotice() {
         onDismiss={
           shutdownActive || !dismissed ? undefined : () => dismiss(dismissed)
         }
+      />
+    </NoticeLaneItem>
+  );
+}
+
+/** The request each intent was, as the operator made it. */
+const STOPPED_TITLE: Record<ShutdownStop['intent'], (name: string) => string> =
+  {
+    quit: name => `${name} did not quit`,
+    restart: name => `${name} did not restart`,
+    update: name => `${name} did not restart to update`,
+  };
+
+/**
+ * A shutdown the operator asked for that left the app open, and why. Main
+ * names the reason (`ShutdownStop`); a step's own sentence is shown as it
+ * is, because it says what to check.
+ */
+function ShutdownStoppedNotice({
+  productName,
+  stopped,
+  onDismiss,
+}: {
+  productName: string;
+  stopped: ShutdownStop;
+  onDismiss: () => void;
+}) {
+  return (
+    <NoticeLaneItem lane="update">
+      <OperationReceipt
+        data-update-notice="shutdown-stopped"
+        data-shutdown-stopped={stopped.reason}
+        state="error"
+        title={STOPPED_TITLE[stopped.intent](productName)}
+        description={
+          stopped.reason === 'could-not-ask'
+            ? 'Nothing was stopped. Try again.'
+            : (stopped.detail ?? 'Try again.')
+        }
+        dismissLabel="Dismiss notice"
+        onDismiss={onDismiss}
       />
     </NoticeLaneItem>
   );
