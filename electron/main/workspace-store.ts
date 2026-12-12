@@ -1,17 +1,46 @@
 import type { PtySessionRecord } from '@exawatt/core/desktop-bridge';
 import { app } from 'electron';
 import {
+  JsonStoreRecoveryError,
   readJsonDocumentAsync,
-  readJsonFile,
+  recordStoreDiagnostic,
   recoverJsonFile,
+  storeErrorCode,
   writeJsonFileAtomicAsync,
+  type JsonStoreRecoveryAction,
 } from './atomic-json-file';
+import type { DiagnosticRecorder } from './diagnostics-log';
 import * as path from 'path';
 import {
   goalVisualStore,
   migrateInlineGoalVisuals,
   referencedGoalVisualKeys,
 } from './goal-visual-store';
+
+type WorkspaceStoreOperation = 'load' | 'save' | 'recover';
+
+/** One queued operation held the store past its bound and was passed over. */
+export class WorkspaceStoreTimeoutError extends Error {
+  constructor(readonly operation: WorkspaceStoreOperation) {
+    super(`Workspace ${operation} did not finish in time.`);
+    this.name = 'WorkspaceStoreTimeoutError';
+  }
+}
+
+/** A write that was passed over must not land after the writes behind it. */
+class AbandonedWriteError extends Error {}
+
+/**
+ * How long one operation may hold the queue. A save is one small file; this
+ * is long enough for a loaded disk and far short of "the app stopped
+ * saving".
+ */
+export const WORKSPACE_STORE_LINK_TIMEOUT_MS = 15_000;
+
+interface WorkspaceStoreOptions {
+  record?: DiagnosticRecorder;
+  linkTimeoutMs?: number;
+}
 
 /**
  * Workspace layout persistence. The renderer owns the versioned shape; main
@@ -23,11 +52,96 @@ import {
  * write that fires 400 ms after a keystroke burst and on every tab switch, so
  * nothing large may live here. Large per-Session artifacts belong in a
  * content-addressed side store, referenced by id (BUG-031, `./content-store`).
+ *
+ * Every operation waits its turn in one queue, and no turn is unbounded
+ * (BUG-359): an operation that has not settled within the link timeout is
+ * passed over, its caller gets `WorkspaceStoreTimeoutError`, and the queue
+ * moves on. A passed-over write is stopped before its rename where it can
+ * be; if it lands anyway, the newest saved layout is written again behind
+ * it, so an old layout never ends up on disk under a newer one.
+ *
+ * Each save keeps the layout it replaces as `workspace.json.last-good`, the
+ * copy recovery restores.
  */
 export class WorkspaceStore {
-  private saveTail: Promise<void> = Promise.resolve();
+  private tail: Promise<void> = Promise.resolve();
+  private readonly record: DiagnosticRecorder;
+  private readonly linkTimeoutMs: number;
+  /** The newest layout handed to `save`, and how many saves there have been. */
+  private newest: { snapshot: unknown; sequence: number } | null = null;
 
-  constructor(private readonly file: string) {}
+  constructor(
+    private readonly file: string,
+    options: WorkspaceStoreOptions = {}
+  ) {
+    this.record = options.record ?? recordStoreDiagnostic;
+    this.linkTimeoutMs =
+      options.linkTimeoutMs ?? WORKSPACE_STORE_LINK_TIMEOUT_MS;
+  }
+
+  private enqueue<T>(
+    operation: WorkspaceStoreOperation,
+    run: (link: { abandoned: boolean }) => Promise<T>
+  ): Promise<T> {
+    const link = { abandoned: false };
+    const sequence = this.newest?.sequence ?? 0;
+    const previous = this.tail;
+    const work = previous.then(() => run(link));
+    const bounded = new Promise<T>((resolve, reject) => {
+      let timer: NodeJS.Timeout | undefined;
+      // The bound covers this operation's own work, not its wait in line.
+      void previous.then(() => {
+        timer = setTimeout(() => {
+          link.abandoned = true;
+          this.record('workspace.queue-timeout', {
+            operation,
+            timeoutMs: this.linkTimeoutMs,
+          });
+          reject(new WorkspaceStoreTimeoutError(operation));
+        }, this.linkTimeoutMs);
+      });
+      work.then(
+        value => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        error => {
+          clearTimeout(timer);
+          reject(error);
+        }
+      );
+    });
+    this.tail = bounded.then(
+      () => undefined,
+      () => undefined
+    );
+    // A passed-over operation that wrote after all may have landed behind a
+    // newer save. Writing the newest layout again makes the file right
+    // whichever order the two renames took.
+    void work.then(
+      () => {
+        if (!link.abandoned) return;
+        const newest = this.newest;
+        this.record('workspace.queue-late-settle', { operation });
+        if (newest && newest.sequence > sequence) {
+          void this.write(newest.snapshot).catch(() => undefined);
+        }
+      },
+      () => undefined
+    );
+    return bounded;
+  }
+
+  private write(snapshot: unknown): Promise<void> {
+    return this.enqueue('save', link =>
+      writeJsonFileAtomicAsync(this.file, snapshot, {
+        keepLastGood: true,
+        beforeRename: () => {
+          if (link.abandoned) throw new AbandonedWriteError();
+        },
+      })
+    );
+  }
 
   /**
    * Read the layout, optionally rewriting it on the way through.
@@ -41,38 +155,166 @@ export class WorkspaceStore {
    *
    * `migrate` returns whether it changed `state` in place.
    */
-  async load(
+  load(
     migrate?: (state: unknown) => Promise<boolean>
   ): Promise<unknown | null> {
-    const operation = this.saveTail.then(async () => {
+    return this.enqueue('load', async link => {
       const state = await readJsonDocumentAsync(this.file);
       if (state === null) return null;
       if (migrate && (await migrate(state))) {
-        await writeJsonFileAtomicAsync(this.file, state);
+        await writeJsonFileAtomicAsync(this.file, state, {
+          keepLastGood: true,
+          beforeRename: () => {
+            if (link.abandoned) throw new AbandonedWriteError();
+          },
+        });
       }
       return state;
     });
-    this.saveTail = operation.then(
-      () => undefined,
-      () => undefined
-    );
-    return operation;
   }
 
-  async save(state: unknown): Promise<void> {
+  save(state: unknown): Promise<void> {
     const snapshot: unknown = JSON.parse(JSON.stringify(state));
-    const operation = this.saveTail.then(() =>
-      writeJsonFileAtomicAsync(this.file, snapshot)
-    );
-    this.saveTail = operation.catch(() => undefined);
-    await operation;
+    this.newest = { snapshot, sequence: (this.newest?.sequence ?? 0) + 1 };
+    return this.write(snapshot);
   }
-  async recover(action: 'retry' | 'reset'): Promise<void> {
-    const operation = this.saveTail.then(() =>
-      recoverJsonFile(this.file, action)
-    );
-    this.saveTail = operation.catch(() => undefined);
-    await operation;
+
+  /** Deliberate recovery is serialized with pending workspace checkpoints. */
+  recover(action: JsonStoreRecoveryAction): Promise<void> {
+    return this.enqueue('recover', async () => {
+      recoverJsonFile(this.file, action);
+      // The layout on disk is now the operator's choice; nothing saved
+      // before it may be written back over it.
+      this.newest = null;
+    });
+  }
+}
+
+export interface WorkspaceSaveFailure {
+  /** When this run of failures began (epoch ms). */
+  since: number;
+  /** Saves that have failed in a row, retries included. */
+  attempts: number;
+}
+
+/** 1 s, doubling, capped at five minutes. */
+export function workspaceSaveRetryDelayMs(attempts: number): number {
+  return Math.min(1_000 * 2 ** Math.max(0, attempts - 1), 5 * 60_000);
+}
+
+interface WorkspaceSaveHealthOptions {
+  save: (state: unknown) => Promise<void>;
+  record: DiagnosticRecorder;
+  /** Called with every layout that reached disk, retries included. */
+  onSaved: (state: unknown) => void;
+  /** Called whenever `failure()` changes. */
+  onChange: () => void;
+  now?: () => number;
+}
+
+/**
+ * Save health is main's (BUG-359). The renderer hands a layout over and may
+ * be gone a moment later; a save that fails is recorded, kept, and retried
+ * with backoff until it or a newer layout reaches disk, and `failure()` says
+ * so for as long as it lasts. A store waiting on recovery is not retried:
+ * only the operator's choice ends that, and it is shown as recovery.
+ */
+export class WorkspaceSaveHealth {
+  private pending: { state: unknown } | null = null;
+  private streak: WorkspaceSaveFailure | null = null;
+  private lastCode: string | null = null;
+  private timer: NodeJS.Timeout | null = null;
+  private readonly now: () => number;
+
+  constructor(private readonly options: WorkspaceSaveHealthOptions) {
+    this.now = options.now ?? Date.now;
+  }
+
+  failure(): WorkspaceSaveFailure | null {
+    return this.streak ? { ...this.streak } : null;
+  }
+
+  /** The caller's own save. Rejects as the store did; the retry is main's. */
+  async save(state: unknown): Promise<void> {
+    const error = await this.attempt(state);
+    if (error) throw error.cause;
+  }
+
+  /** Drop what was waiting: recovery just decided what the layout is. */
+  reset(): void {
+    this.cancelRetry();
+    this.pending = null;
+    this.settle(null);
+  }
+
+  private cancelRetry(): void {
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+  }
+
+  private settle(streak: WorkspaceSaveFailure | null): void {
+    const changed = (this.streak === null) !== (streak === null);
+    this.streak = streak;
+    if (streak === null) this.lastCode = null;
+    if (changed) this.options.onChange();
+  }
+
+  private async attempt(state: unknown): Promise<{ cause: unknown } | null> {
+    // The newest layout wins: a retry of an older one is not worth making.
+    this.cancelRetry();
+    const pending = { state };
+    this.pending = pending;
+    try {
+      await this.options.save(state);
+    } catch (cause) {
+      if (this.pending === pending) this.failed(cause);
+      return { cause };
+    }
+    if (this.pending === pending) {
+      this.pending = null;
+      if (this.streak) {
+        this.options.record('workspace.save-recovered', {
+          attempts: this.streak.attempts,
+        });
+      }
+      this.settle(null);
+    }
+    this.options.onSaved(state);
+    return null;
+  }
+
+  private failed(cause: unknown): void {
+    if (cause instanceof JsonStoreRecoveryError) {
+      // Blocked on purpose. Recorded once; the recovery notice owns it.
+      if (this.lastCode !== 'recovery-required') {
+        this.options.record('workspace.save-failed', {
+          code: 'recovery-required',
+        });
+      }
+      this.pending = null;
+      this.settle(null);
+      this.lastCode = 'recovery-required';
+      return;
+    }
+    const code =
+      cause instanceof WorkspaceStoreTimeoutError
+        ? 'timeout'
+        : storeErrorCode(cause);
+    const attempts = (this.streak?.attempts ?? 0) + 1;
+    // First failure, a new cause, then every doubling: a failure that lasts
+    // all day stays visible in the log without filling it.
+    if (code !== this.lastCode || (attempts & (attempts - 1)) === 0) {
+      this.options.record('workspace.save-failed', { code, attempt: attempts });
+    }
+    this.lastCode = code;
+    this.settle({ since: this.streak?.since ?? this.now(), attempts });
+    this.streak = { since: this.streak?.since ?? this.now(), attempts };
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      const waiting = this.pending;
+      if (waiting) void this.attempt(waiting.state);
+    }, workspaceSaveRetryDelayMs(attempts));
+    this.timer.unref?.();
   }
 }
 
@@ -188,10 +430,12 @@ export async function checkpointWorkspaceSessionMetadata(): Promise<void> {
 
 let defaultStore: WorkspaceStore | null = null;
 
+export function workspaceFile(): string {
+  return path.join(app.getPath('userData'), 'workspace.json');
+}
+
 function store(): WorkspaceStore {
-  defaultStore ??= new WorkspaceStore(
-    path.join(app.getPath('userData'), 'workspace.json')
-  );
+  defaultStore ??= new WorkspaceStore(workspaceFile());
   return defaultStore;
 }
 
@@ -210,16 +454,18 @@ export function loadWorkspace(): Promise<unknown | null> {
       const { migrated, bytesReclaimed } =
         await migrateInlineGoalVisuals(state);
       if (migrated > 0) {
-        console.log(
-          `[workspace] moved ${migrated} inline goal visual(s) ` +
-            `(${bytesReclaimed} bytes) into the content store`
-        );
+        recordStoreDiagnostic('workspace.goal-visuals-migrated', {
+          migrated,
+          bytesReclaimed,
+        });
       }
       return migrated > 0;
     } catch (error) {
       // A failed migration keeps the inline copies. The layout stays large and
       // correct, which is strictly better than a layout that lost its visuals.
-      console.error('Goal visual migration failed', error);
+      recordStoreDiagnostic('workspace.goal-visual-migration-failed', {
+        code: storeErrorCode(error),
+      });
       return false;
     }
   });
@@ -236,18 +482,8 @@ export async function saveWorkspace(state: unknown): Promise<void> {
 }
 
 /** Deliberate recovery is serialized with pending workspace checkpoints. */
-export function recoverWorkspace(action: 'retry' | 'reset'): Promise<void> {
+export function recoverWorkspace(
+  action: JsonStoreRecoveryAction
+): Promise<void> {
   return store().recover(action);
-}
-
-export function workspaceStorageRecovery(): {
-  required: boolean;
-  recoveryFile?: string;
-  originalFile?: string;
-} {
-  const originalFile = path.join(app.getPath('userData'), 'workspace.json');
-  const result = readJsonFile(originalFile);
-  return result.status === 'corrupt'
-    ? { required: true, recoveryFile: result.recoveryFile, originalFile }
-    : { required: false, originalFile };
 }

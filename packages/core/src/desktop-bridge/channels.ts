@@ -65,8 +65,10 @@ import type {
   PreviousVersion,
   ShutdownStatus,
   UpdateReadyNotice,
+  StorageHealth,
+  StorageRecoveryAction,
+  StorageStoreId,
   WorkspaceRecoveryState,
-  WorkspaceStorageRecovery,
 } from './app';
 import type {
   AddConnectedSourceInput,
@@ -135,6 +137,7 @@ import type {
   AppearancePreferencesV1,
   PresentationUpdate,
   ExawattSettings,
+  SettingsRead,
   OperatorProfileStateUpdate,
 } from './settings';
 import type { BridgeFailureReport, BridgeUnansweredReport } from './timeout';
@@ -453,7 +456,7 @@ interface RequestTable {
   'roadmap:watch': Call<[projectDir: string], void>;
   'roadmap:unwatch': Call<[projectDir: string], void>;
 
-  'settings:get': Call<[], ExawattSettings>;
+  'settings:get': Call<[], SettingsRead>;
   'settings:get-safety-controls': Call<[], SafetyControlsRead>;
   'settings:update-presentation': Call<
     [update: PresentationUpdate],
@@ -543,9 +546,12 @@ interface RequestTable {
   'workspace:load': Call<[], unknown>;
   'workspace:save': Call<[state: unknown], void>;
   'workspace:recovery': Call<[], WorkspaceRecoveryState>;
-  'workspace:storage-recovery': Call<[], WorkspaceStorageRecovery>;
-  'workspace:retry-recovery': Call<[], void>;
-  'workspace:reveal-recovery': Call<[], void>;
+  'storage:health': Call<[], StorageHealth>;
+  'storage:recover': Call<
+    [store: StorageStoreId, action: StorageRecoveryAction],
+    StorageHealth
+  >;
+  'storage:reveal': Call<[store: StorageStoreId], void>;
 }
 
 /**
@@ -621,7 +627,9 @@ interface PushTable {
   'bus:message': MessageRecord;
   'roadmap:session-assigned': PtySessionRecord;
   'roadmap:file-changed': { projectDir: string };
-  'settings:changed': ExawattSettings;
+  /** The settings now in force, or `unreadable`; never a stand-in. */
+  'settings:changed': SettingsRead;
+  'storage:health-changed': StorageHealth;
   /** The saved layout, relayed to every other window. */
   'workspace:changed': unknown;
 }

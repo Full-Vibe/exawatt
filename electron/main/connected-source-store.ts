@@ -11,7 +11,11 @@ import {
   type SourceAuthority,
   type SourceTransport,
 } from '@exawatt/core';
-import { readJsonDocument, writeJsonFileAtomic } from './atomic-json-file';
+import {
+  readJsonDocument,
+  writeJsonFileAtomic,
+  type JsonValidity,
+} from './atomic-json-file';
 import type { AddConnectedSourceInput } from '@exawatt/core/desktop-bridge';
 
 /**
@@ -58,6 +62,11 @@ import type { AddConnectedSourceInput } from '@exawatt/core/desktop-bridge';
 
 const RECORDS_FILE = 'connected-sources.json';
 const SECRETS_FILE = 'connected-source-secrets.json';
+/** Named for the recovery owner (`storage-health.ts`), which ends a quarantine. */
+export {
+  RECORDS_FILE as CONNECTED_SOURCE_RECORDS_FILE,
+  SECRETS_FILE as CONNECTED_SOURCE_SECRETS_FILE,
+};
 const RECORDS_SCHEMA_VERSION = 1;
 
 /** One user's registry cannot plausibly need more than this. */
@@ -228,12 +237,29 @@ function validCiphertextMap(value: unknown, maxLength: number): boolean {
   );
 }
 
-function validSecretsFile(value: unknown): boolean {
+/**
+ * Whose file this is, by its `schemaVersion` (BUG-359). Absent or current is
+ * ours to read. A higher whole number was written by a newer build sharing
+ * this profile: it is `unsupported`, which leaves the file exactly where it
+ * is, neither set aside as damage nor written over, so the newer build still
+ * finds its sources. Anything else is damage.
+ */
+function schemaVersionValidity(record: Record<string, unknown>): JsonValidity {
+  const version = record.schemaVersion;
+  if (version === undefined || version === RECORDS_SCHEMA_VERSION) return true;
+  return typeof version === 'number' &&
+    Number.isInteger(version) &&
+    version > RECORDS_SCHEMA_VERSION
+    ? 'unsupported'
+    : false;
+}
+
+function validSecretsFile(value: unknown): JsonValidity {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
+  const version = schemaVersionValidity(record);
+  if (version !== true) return version;
   return (
-    (record.schemaVersion === undefined ||
-      record.schemaVersion === RECORDS_SCHEMA_VERSION) &&
     validCiphertextMap(record.tokens, MAX_TOKEN_LENGTH * 2) &&
     // Token-only credentials predate paired-device storage.
     (record.devices === undefined ||
@@ -241,15 +267,12 @@ function validSecretsFile(value: unknown): boolean {
   );
 }
 
-function validSourceRegistry(value: unknown): boolean {
+function validSourceRegistry(value: unknown): JsonValidity {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
-  if (
-    (record.schemaVersion !== undefined &&
-      record.schemaVersion !== RECORDS_SCHEMA_VERSION) ||
-    !Array.isArray(record.sources) ||
-    record.sources.length > MAX_SOURCES
-  )
+  const version = schemaVersionValidity(record);
+  if (version !== true) return version;
+  if (!Array.isArray(record.sources) || record.sources.length > MAX_SOURCES)
     return false;
   const ids = new Set<string>();
   return record.sources.every(candidate => {

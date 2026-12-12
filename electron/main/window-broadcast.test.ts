@@ -13,7 +13,7 @@ describe('broadcastToWindows', () => {
         { isDestroyed: () => true, webContents: { send: destroyed } },
       ],
       'settings:changed',
-      { appearance: { schemaVersion: 1 } }
+      { status: 'unreadable' }
     );
     expect(first).toHaveBeenCalledOnce();
     expect(second).toHaveBeenCalledOnce();

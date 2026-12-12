@@ -76,13 +76,19 @@ export function registerConsumptionIPC(
     // so turning alerts on speaks for a window already on course.
     handleBounded('settings:set-usage-alerts', (_event, enabled) => {
       const settings = setUsageAlerts(enabled);
-      broadcastToWindows(windows(), 'settings:changed', settings);
+      broadcastToWindows(windows(), 'settings:changed', {
+        status: 'ready',
+        settings,
+      });
       void usageAlerts.check();
       return settings;
     });
     handleBounded('settings:set-usage-alert-lead', (_event, minutes) => {
       const settings = setUsageAlertLeadMinutes(minutes);
-      broadcastToWindows(windows(), 'settings:changed', settings);
+      broadcastToWindows(windows(), 'settings:changed', {
+        status: 'ready',
+        settings,
+      });
       void usageAlerts.check();
       return settings;
     });
@@ -108,7 +114,10 @@ export function registerConsumptionIPC(
     handleBounded('settings:set-google-plan-windows', (_event, enabled) => {
       google.setEnabled(enabled);
       const settings = setGooglePlanWindowsEnabled(enabled);
-      broadcastToWindows(windows(), 'settings:changed', settings);
+      broadcastToWindows(windows(), 'settings:changed', {
+        status: 'ready',
+        settings,
+      });
       return settings;
     });
   }
@@ -119,7 +128,10 @@ export function registerConsumptionIPC(
     handleBounded('settings:set-codex-plan-windows', (_event, enabled) => {
       codex.setEnabled(enabled);
       const settings = setCodexPlanWindowsEnabled(enabled);
-      broadcastToWindows(windows(), 'settings:changed', settings);
+      broadcastToWindows(windows(), 'settings:changed', {
+        status: 'ready',
+        settings,
+      });
       return settings;
     });
   }
@@ -132,7 +144,10 @@ export function registerConsumptionIPC(
     handleBounded('settings:set-claude-plan-windows', (_event, enabled) => {
       planAccount.setEnabled(enabled);
       const settings = setClaudePlanWindowsEnabled(enabled);
-      broadcastToWindows(windows(), 'settings:changed', settings);
+      broadcastToWindows(windows(), 'settings:changed', {
+        status: 'ready',
+        settings,
+      });
       return settings;
     });
   }

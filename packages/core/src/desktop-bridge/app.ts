@@ -49,11 +49,18 @@ export interface ExawattBuildInfo extends BuildInfo {
 
 export interface DiagnosticsLogTail {
   name: string;
+  /** The log exists on disk. An unreadable log is present. */
   present: boolean;
+  /** Why a log that exists could not be read (an errno). Its lines are then
+   *  missing, not empty. */
+  unreadable?: string;
   lines: unknown[];
   /** Set when the tail was shortened, so a reader never mistakes a
    *  truncated log for a complete one. */
   truncated?: boolean;
+  /** Set while writes to this log are failing: its newest lines never
+   *  reached disk, so the tail is older than it looks. */
+  writeHealth?: Record<string, unknown>;
 }
 
 /** ENG-025 F5. The anonymized bundle a bug report can carry; the renderer
@@ -87,6 +94,8 @@ export interface DiagnosticsReport {
 export interface SavedDiagnosticsReport {
   ok: boolean;
   filePath: string | null;
+  /** Why the report could not be saved (an errno), when it could not. */
+  reason?: string;
 }
 
 /** A route's error boundary caught a render exception. */
@@ -303,10 +312,48 @@ export interface WorkspaceRecoveryState {
   previousRunInterrupted: boolean;
 }
 
-export interface WorkspaceStorageRecovery {
-  required: boolean;
-  recoveryFile?: string;
-  originalFile?: string;
+/* ---- Saved-state health (BUG-359) ---------------------------------------- */
+
+/** Every store whose damaged file is set aside behind a write interlock. */
+export const STORAGE_STORE_IDS = [
+  'workspace',
+  'settings',
+  'closed-sessions',
+  'connected-sources',
+  'connected-source-secrets',
+] as const;
+export type StorageStoreId = (typeof STORAGE_STORE_IDS)[number];
+
+/**
+ * How the operator ends a quarantine. `restore` brings back the saved copy;
+ * `fresh` starts an empty store. Neither removes the damaged file.
+ */
+export const STORAGE_RECOVERY_ACTIONS = ['restore', 'fresh'] as const;
+export type StorageRecoveryAction = (typeof STORAGE_RECOVERY_ACTIONS)[number];
+
+/** One store that is damaged and saves nothing until the operator chooses. */
+export interface StorageRecoveryState {
+  store: StorageStoreId;
+  /** A saved copy exists that `restore` would bring back. */
+  canRestore: boolean;
+  /** The store's own path. */
+  file: string;
+  /** Where the damaged bytes were set aside. */
+  preservedFile?: string;
+}
+
+/** The workspace layout is not reaching disk; main keeps retrying. */
+export interface StorageSaveFailure {
+  /** When this run of failures began (epoch ms). */
+  since: number;
+  /** Saves that have failed in a row, retries included. */
+  attempts: number;
+}
+
+/** Everything wrong with what this install saves, in one read and one push. */
+export interface StorageHealth {
+  recovery: StorageRecoveryState[];
+  saveFailure: StorageSaveFailure | null;
 }
 
 /* ---- Native dialogs (ENG-016, BUG-327) ----------------------------------- */

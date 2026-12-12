@@ -5,8 +5,10 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { WorkspaceStore } from './workspace-store';
 import {
   loadSettings,
+  readSafetyControls,
+  readSettings,
   setAttentionNotifications,
-  writeSettings,
+  setKeepAwakePolicy,
 } from './settings-store';
 import { FileConnectedAgentProjectionPlanStore } from './connected-agent-projection-plan';
 
@@ -32,11 +34,36 @@ it('workspace cannot save first-launch defaults over an unreadable layout, inclu
   );
 });
 
+const settingsPath = () => path.join(state.dir, 'settings.json');
+const storedSettings = () =>
+  JSON.parse(fs.readFileSync(settingsPath(), 'utf8')) as Record<
+    string,
+    unknown
+  >;
+
 it('settings recovery remains local and cannot overwrite existing choices', () => {
-  fs.writeFileSync(path.join(state.dir, 'settings.json'), '{broken');
+  fs.writeFileSync(settingsPath(), '{broken');
+  expect(readSettings()).toEqual({ status: 'unreadable' });
   expect(loadSettings().contextLabels?.hosted).toBe(false);
   expect(loadSettings().operatorProfile?.autoPublish).toBe(false);
   expect(() => setAttentionNotifications(true)).toThrow(/needs recovery/);
+});
+
+it('unparseable JSON is the only thing that quarantines settings', () => {
+  // Every one of these parses, so every one of them stays in place.
+  for (const document of [
+    { terminal: 'large' },
+    { notifications: [] },
+    { power: { keepAwake: 'forever' } },
+    { safety: 7 },
+    { appearance: { schemaVersion: 42 } },
+    { keyboardShortcuts: 'none' },
+    { fromANewerBuild: { anything: true } },
+  ]) {
+    fs.writeFileSync(settingsPath(), JSON.stringify(document));
+    expect(readSettings().status).toBe('ready');
+  }
+  expect(fs.readdirSync(state.dir)).toEqual(['settings.json']);
 });
 
 it('projection cannot replace unreadable identities with an empty plan', () => {
@@ -61,7 +88,7 @@ it('workspace retry serializes repair before later checkpoints', async () => {
   const store = new WorkspaceStore(file);
   await expect(store.load()).rejects.toThrow(/needs recovery/);
   fs.writeFileSync(file, JSON.stringify({ projects: [{ id: 'recovered' }] }));
-  await store.recover('retry');
+  await store.recover('restore');
   await expect(store.load()).resolves.toEqual({
     projects: [{ id: 'recovered' }],
   });
@@ -77,31 +104,118 @@ it.each([
   { goalVisuals: { enabled: null } },
   { reentryRecap: { enabled: 'false' } },
   { claudePlanWindows: { enabled: [] } },
-  { notifications: { attention: 'true', dockBadge: false } },
-  {
-    agentSources: {
-      projectPermissionModes: { '/project': { claude: 'broken' } },
-    },
-  },
+  { codexPlanWindows: 'off' },
+  { googlePlanWindows: { enabled: 'no' } },
 ])(
-  'malformed stored preferences cannot enable outbound features or be overwritten: %j',
+  'a stored switch this build cannot read is off for this run and still on disk after a save: %j',
   preferences => {
-    fs.writeFileSync(
-      path.join(state.dir, 'settings.json'),
-      JSON.stringify(preferences)
-    );
-    const recovered = loadSettings();
-    expect(recovered.contextLabels?.hosted).toBe(false);
-    expect(recovered.conversationSummaries?.hosted).toBe(false);
-    expect(recovered.goalVisuals?.enabled).toBe(false);
-    expect(recovered.reentryRecap?.enabled).toBe(false);
-    expect(recovered.claudePlanWindows?.enabled).toBe(false);
-    expect(() => setAttentionNotifications(true)).toThrow(/needs recovery/);
+    fs.writeFileSync(settingsPath(), JSON.stringify(preferences));
+    const [key] = Object.keys(preferences);
+    const read = readSettings();
+    if (read.status !== 'ready') throw new Error('expected readable settings');
+    // Somebody chose something here, and it may have been "off": the
+    // disclosed default (on) is not what this run acts on.
+    const acted = (read.settings as Record<string, Record<string, unknown>>)[
+      key
+    ];
+    expect(Object.values(acted)).toEqual([false]);
+    // The other switches were never stored, so they keep their defaults.
+    expect(Object.keys(read.settings)).toEqual([key]);
+    setKeepAwakePolicy('never');
+    expect(storedSettings()).toEqual({
+      ...preferences,
+      power: { keepAwake: 'never' },
+    });
+    expect(fs.existsSync(`${settingsPath()}.recovery-required`)).toBe(false);
   }
 );
 
+it.each([
+  {
+    stored: { notifications: { attention: 'true', dockBadge: false } },
+    reads: { notifications: { attention: false, dockBadge: false } },
+  },
+  {
+    stored: { terminal: { fontSize: 'huge', lineHeight: 1.2 } },
+    reads: { terminal: { lineHeight: 1.2 } },
+  },
+  {
+    stored: { power: { keepAwake: 'forever' }, terminal: { fontSize: 15 } },
+    reads: { terminal: { fontSize: 15 } },
+  },
+])(
+  'a value this build cannot use falls back for this run only: %j',
+  ({ stored, reads }) => {
+    fs.writeFileSync(settingsPath(), JSON.stringify(stored));
+    expect(loadSettings()).toEqual(reads);
+    setAttentionNotifications(false);
+    const after = storedSettings();
+    for (const [key, value] of Object.entries(stored)) {
+      if (key === 'notifications') continue;
+      expect(after[key]).toEqual(value);
+    }
+  }
+);
+
+it('a save to one field of a record keeps the fields beside it that this build did not understand', () => {
+  fs.writeFileSync(
+    settingsPath(),
+    JSON.stringify({
+      fromANewerBuild: { kept: true },
+      notifications: {
+        attention: 'true',
+        dockBadge: false,
+        fromANewerBuild: 'kept',
+      },
+      contextLabels: { hosted: false, futureField: true },
+    })
+  );
+  const settings = setAttentionNotifications(true);
+  expect(settings.notifications).toEqual({ attention: true, dockBadge: false });
+  expect(storedSettings()).toEqual({
+    fromANewerBuild: { kept: true },
+    notifications: {
+      attention: true,
+      dockBadge: false,
+      fromANewerBuild: 'kept',
+    },
+    contextLabels: { hosted: false, futureField: true },
+  });
+});
+
+it('a safety control that is stored and not plainly on or off is unreadable, never off', () => {
+  fs.writeFileSync(
+    settingsPath(),
+    JSON.stringify({ safety: { processKillGuard: 'yes' } })
+  );
+  expect(readSafetyControls()).toEqual({ status: 'unreadable' });
+  fs.writeFileSync(settingsPath(), JSON.stringify({ safety: 'on' }));
+  expect(readSafetyControls()).toEqual({ status: 'unreadable' });
+  fs.writeFileSync(
+    settingsPath(),
+    JSON.stringify({ safety: { processKillGuard: true, fromANewerBuild: 1 } })
+  );
+  expect(readSafetyControls()).toEqual({
+    status: 'ready',
+    controls: { processKillGuard: true },
+  });
+  fs.writeFileSync(settingsPath(), JSON.stringify({ terminal: {} }));
+  expect(readSafetyControls()).toEqual({ status: 'ready', controls: {} });
+});
+
+it('damaged agent-source choices stay on disk through an unrelated save', () => {
+  const agentSources = {
+    projectPermissionModes: { '/project': { claude: 'broken' } },
+  };
+  fs.writeFileSync(settingsPath(), JSON.stringify({ agentSources }));
+  setAttentionNotifications(true);
+  expect(storedSettings().agentSources).toEqual(agentSources);
+});
+
 it('unreadable settings still permit the recovery window without enabling outbound work', () => {
   fs.mkdirSync(path.join(state.dir, 'settings.json'));
+  expect(readSettings()).toEqual({ status: 'unreadable' });
+  expect(readSafetyControls()).toEqual({ status: 'unreadable' });
   expect(loadSettings().contextLabels?.hosted).toBe(false);
   expect(loadSettings().appearance).toBeDefined();
   expect(() => setAttentionNotifications(true)).toThrow();
@@ -152,17 +266,6 @@ it('accepts legacy projection without identity bindings and unknown preference f
   expect(() => setAttentionNotifications(true)).not.toThrow();
 });
 
-it('a direct settings save cannot bypass stored-schema validation', () => {
-  fs.writeFileSync(
-    path.join(state.dir, 'settings.json'),
-    JSON.stringify({ contextLabels: { hosted: 'false' } })
-  );
-  expect(() => writeSettings({ notifications: { attention: true } })).toThrow(
-    /needs recovery/
-  );
-  expect(loadSettings().contextLabels?.hosted).toBe(false);
-});
-
 it.each([
   { projects: { '/repo': { pins: 'damaged' } } },
   {
@@ -175,11 +278,9 @@ it.each([
 ])(
   'nested stored Launch Configuration choices cannot be dropped by an unrelated preference save: %j',
   launchConfigurations => {
-    fs.writeFileSync(
-      path.join(state.dir, 'settings.json'),
-      JSON.stringify({ launchConfigurations })
-    );
-    expect(() => setAttentionNotifications(true)).toThrow(/needs recovery/);
+    fs.writeFileSync(settingsPath(), JSON.stringify({ launchConfigurations }));
+    setAttentionNotifications(true);
+    expect(storedSettings().launchConfigurations).toEqual(launchConfigurations);
   }
 );
 

@@ -236,10 +236,16 @@ interface DesktopWorkspaceApi {
   load: BridgeInvoke<'workspace:load'>;
   save: BridgeInvoke<'workspace:save'>;
   recovery: BridgeInvoke<'workspace:recovery'>;
-  storageRecovery: BridgeInvoke<'workspace:storage-recovery'>;
-  retryRecovery: BridgeInvoke<'workspace:retry-recovery'>;
-  revealRecovery: BridgeInvoke<'workspace:reveal-recovery'>;
   onChanged: BridgeSubscribe<'workspace:changed'>;
+}
+
+/** The health of saved state (BUG-359): which stores are damaged and waiting
+ *  on a recovery choice, and whether the workspace layout is reaching disk. */
+interface DesktopStorageApi {
+  health: BridgeInvoke<'storage:health'>;
+  recover: BridgeInvoke<'storage:recover'>;
+  reveal: BridgeInvoke<'storage:reveal'>;
+  onHealthChanged: BridgeSubscribe<'storage:health-changed'>;
 }
 
 /** The agent-to-agent bus (ENG-029 C4, decision 0052): the operator sends,
@@ -435,6 +441,7 @@ interface DesktopBridgeShape {
   pty: DesktopPtyApi;
   permissions: DesktopPermissionsApi;
   workspace: DesktopWorkspaceApi;
+  storage: DesktopStorageApi;
   roadmap: DesktopRoadmapApi;
   bus: DesktopBusApi;
   settings: DesktopSettingsApi;

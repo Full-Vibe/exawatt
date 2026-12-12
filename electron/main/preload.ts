@@ -593,10 +593,13 @@ const bridge = {
     load: () => invoke('workspace:load'),
     save: state => invoke('workspace:save', state),
     recovery: () => invoke('workspace:recovery'),
-    storageRecovery: () => invoke('workspace:storage-recovery'),
-    retryRecovery: () => invoke('workspace:retry-recovery'),
-    revealRecovery: () => invoke('workspace:reveal-recovery'),
     onChanged: subscribe('workspace:changed'),
+  },
+  storage: {
+    health: () => invoke('storage:health'),
+    recover: (store, action) => invoke('storage:recover', store, action),
+    reveal: store => invoke('storage:reveal', store),
+    onHealthChanged: subscribe('storage:health-changed'),
   },
   roadmap: {
     read: projectDir => invoke('roadmap:read', projectDir),

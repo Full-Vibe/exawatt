@@ -56,6 +56,7 @@ import { awakeClock, feedAwakeClock } from './pty/awake-clock';
 import {
   ClosedSessionLedger,
   layoutSessionIds,
+  validClosedSessionLedger,
 } from './pty/closed-session-ledger';
 import { createWorktree, expandTilde } from './pty/project-resolve';
 import {
@@ -63,11 +64,24 @@ import {
   saveWorkspace,
   setWorkspaceSessionMetadataSource,
   recoverWorkspace,
-  workspaceStorageRecovery,
+  workspaceFile,
+  WorkspaceSaveHealth,
 } from './workspace-store';
+import { createStorageHealth, STORAGE_STORE_LABELS } from './storage-health';
+import { sweepStoreLeftovers } from './store-sweep';
+import { onJsonStoreQuarantine } from './atomic-json-file';
+import { noticeDamagedState } from './persisted-state-file';
+import {
+  CONNECTED_SOURCE_RECORDS_FILE,
+  CONNECTED_SOURCE_SECRETS_FILE,
+} from './connected-source-store';
+import * as os from 'os';
 import { hydrateGoalVisual, retainGoalVisual } from './goal-visual-store';
 import {
   loadSettings,
+  readSettings,
+  settingsFile,
+  type StoredSettings,
   setKeepAwakePolicy,
   deleteLaunchConfiguration,
   recordAgentSourceUse,
@@ -165,6 +179,8 @@ export function registerPtyIPC(
       payload
     );
   };
+  const announceSettings = (settings: StoredSettings) =>
+    broadcast('settings:changed', { status: 'ready', settings });
   const devicePower = createDevicePowerController(powerSaveBlocker, status => {
     broadcast('app:device-power-changed', status);
   });
@@ -221,11 +237,15 @@ export function registerPtyIPC(
   handleBounded('settings:set-keep-awake', (_event, policy) => {
     const settings = setKeepAwakePolicy(policy);
     refreshDevicePower();
-    broadcast('settings:changed', settings);
+    announceSettings(settings);
     return settings;
   });
+  const closedLedgerFile = path.join(
+    app.getPath('userData'),
+    'closed-sessions.json'
+  );
   const closedLedger = new ClosedSessionLedger(
-    path.join(app.getPath('userData'), 'closed-sessions.json'),
+    closedLedgerFile,
     durableSessionId => ptySessions.purgeHistory(durableSessionId),
     undefined,
     undefined,
@@ -234,6 +254,72 @@ export function registerPtyIPC(
       record: diagnostics,
     }
   );
+  // Save health and recovery are main's (BUG-359): a layout that failed to
+  // save is retried here, and every quarantined store ends here.
+  const saveHealth = new WorkspaceSaveHealth({
+    save: saveWorkspace,
+    record: diagnostics,
+    onSaved: state => broadcast('workspace:changed', state),
+    onChange: () => storageHealth.refresh(),
+  });
+  const userData = app.getPath('userData');
+  const storageHealth = createStorageHealth({
+    stores: [
+      {
+        id: 'workspace',
+        file: workspaceFile,
+        recover: async action => {
+          await recoverWorkspace(action);
+          saveHealth.reset();
+        },
+      },
+      {
+        id: 'settings',
+        file: settingsFile,
+        recovered: () => {
+          refreshDevicePower();
+          broadcast('settings:changed', readSettings());
+        },
+      },
+      {
+        id: 'closed-sessions',
+        file: () => closedLedgerFile,
+        valid: validClosedSessionLedger,
+        recovered: () => publishClosedSessionCount(),
+      },
+      {
+        id: 'connected-sources',
+        file: () => path.join(userData, CONNECTED_SOURCE_RECORDS_FILE),
+      },
+      {
+        id: 'connected-source-secrets',
+        file: () => path.join(userData, CONNECTED_SOURCE_SECRETS_FILE),
+      },
+    ],
+    saveFailure: () => saveHealth.failure(),
+    reveal: file => shell.showItemInFolder(file),
+    record: diagnostics,
+    onChange: health => {
+      broadcast('storage:health-changed', health);
+      // A store with no screen of its own says so where an unreadable store
+      // already does, once per launch; the choice itself is made in the app.
+      for (const state of health.recovery) {
+        if (state.store === 'workspace') continue;
+        noticeDamagedState(state.file, STORAGE_STORE_LABELS[state.store]);
+      }
+    },
+  });
+  onJsonStoreQuarantine(() => storageHealth.refresh());
+  storageHealth.refresh();
+  void sweepStoreLeftovers({
+    directories: [
+      userData,
+      path.join(userData, 'sessions'),
+      path.join(userData, 'goal-visuals'),
+    ],
+    temporaryDirectory: os.tmpdir(),
+    record: diagnostics,
+  });
   const publishClosedSessionCount = () =>
     broadcast('pty:closed-sessions-changed', closedLedger.list().length);
   const reapClosedSessions = async () => {
@@ -452,9 +538,9 @@ export function registerPtyIPC(
       if (!focused) return;
       // Settings may have been edited while Exawatt was in the background.
       // Main owns authoritative OS focus, so refresh existing panes from here.
-      const settings = loadSettings();
+      const read = readSettings();
       const appearance = applyNativeAppearancePreference(
-        settings.appearance,
+        (read.status === 'ready' ? read.settings : loadSettings()).appearance,
         nativeTheme,
         {
           safeTheme: process.argv.includes('--safe-theme'),
@@ -465,7 +551,10 @@ export function registerPtyIPC(
           win.setBackgroundColor(appearance.bootstrap.background);
       }
       refreshDevicePower();
-      broadcast('settings:changed', settings);
+      // Unreadable is announced as unreadable: a window must not adopt the
+      // recovery set as if the operator had chosen it.
+      broadcast('settings:changed', read);
+      storageHealth.refresh();
     }
   );
   app.once('will-quit', stopWindowFocus);
@@ -987,25 +1076,24 @@ export function registerPtyIPC(
 
   // workspace layout persistence (renderer-owned shape)
   handleTrusted('workspace:load', () => loadWorkspace());
-  handleTrusted('workspace:save', async (_event, state: unknown) => {
-    await saveWorkspace(state);
-    broadcast('workspace:changed', state);
-  });
+  handleTrusted('workspace:save', (_event, state: unknown) =>
+    saveHealth.save(state)
+  );
   handleTrusted('workspace:recovery', () => ({ previousRunInterrupted }));
-  handleTrusted('workspace:storage-recovery', () => workspaceStorageRecovery());
-  handleTrusted('workspace:retry-recovery', () => recoverWorkspace('retry'));
-  handleTrusted('workspace:reveal-recovery', () => {
-    const recovery = workspaceStorageRecovery();
-    const file = recovery.recoveryFile ?? recovery.originalFile;
-    if (file) shell.showItemInFolder(file);
-  });
+  handleTrusted('storage:health', () => storageHealth.snapshot());
+  handleTrusted('storage:recover', (_event, store: unknown, action: unknown) =>
+    storageHealth.recover(store, action)
+  );
+  handleTrusted('storage:reveal', (_event, store: unknown) =>
+    storageHealth.reveal(store)
+  );
 
   // user settings (S3): userData/settings.json — e.g. the terminal font
-  handleTrusted('settings:get', () => loadSettings());
+  handleTrusted('settings:get', () => readSettings());
   handleTrusted('settings:get-safety-controls', () => readSafetyControls());
   handleTrusted('settings:update-presentation', (_event, update: unknown) => {
     const settings = updatePresentationPreferences(update);
-    broadcast('settings:changed', settings);
+    announceSettings(settings);
     return settings;
   });
   handleTrusted('settings:set-appearance', (_event, appearance: unknown) => {
@@ -1021,12 +1109,12 @@ export function registerPtyIPC(
       if (!win.isDestroyed())
         win.setBackgroundColor(resolved.bootstrap.background);
     }
-    broadcast('settings:changed', settings);
+    announceSettings(settings);
     return settings;
   });
   handleBounded('settings:set-attention-notifications', (_event, enabled) => {
     const settings = setAttentionNotifications(enabled);
-    broadcast('settings:changed', settings);
+    announceSettings(settings);
     return settings;
   });
   handleBounded('settings:set-dock-badge', (_event, enabled) => {
@@ -1037,7 +1125,7 @@ export function registerPtyIPC(
       const count = attentionMonitor.count();
       app.dock.setBadge(enabled && count > 0 ? String(count) : '');
     }
-    broadcast('settings:changed', settings);
+    announceSettings(settings);
     return settings;
   });
   handleBounded('settings:set-hosted-context-labels', (_event, enabled) => {
@@ -1045,21 +1133,21 @@ export function registerPtyIPC(
     // Applied before the write is announced: no request may be constructed
     // after the operator has switched the feature off.
     contextSummarizer.setContextLabelsEnabled(enabled);
-    broadcast('settings:changed', settings);
+    announceSettings(settings);
     return settings;
   });
   handleBounded(
     'settings:set-hosted-conversation-summaries',
     (_event, enabled) => {
       const settings = setHostedConversationSummaries(enabled);
-      broadcast('settings:changed', settings);
+      announceSettings(settings);
       return settings;
     }
   );
   handleBounded('settings:set-goal-visuals', (_event, enabled) => {
     const settings = setGoalVisualsEnabled(enabled);
     contextSummarizer.setGoalVisualsEnabled(enabled);
-    broadcast('settings:changed', settings);
+    announceSettings(settings);
     return settings;
   });
   // Per-device keyboard overrides (BUG-044). No broadcast: the writing
@@ -1071,7 +1159,7 @@ export function registerPtyIPC(
   );
   handleBounded('settings:set-safety-control', (_event, control, enabled) => {
     const settings = setSafetyControl(control, enabled);
-    broadcast('settings:changed', settings);
+    announceSettings(settings);
     return settings;
   });
   handleBounded('settings:set-reentry-recap', (_event, enabled) => {
@@ -1079,7 +1167,7 @@ export function registerPtyIPC(
     // Applied before the write is announced: no scrollback may be read and no
     // recap process spawned after the operator has switched the recap off.
     contextSummarizer.setReentryRecapEnabled(enabled);
-    broadcast('settings:changed', settings);
+    announceSettings(settings);
     return settings;
   });
   handleBounded('settings:set-operator-auto-publish', (_event, enabled) => {
@@ -1088,19 +1176,19 @@ export function registerPtyIPC(
     // at execution time (ENG-035; decision `0029`). Main persists the
     // choice and announces it.
     const settings = setOperatorAutoPublish(enabled);
-    broadcast('settings:changed', settings);
+    announceSettings(settings);
     return settings;
   });
   handleBounded('settings:record-operator-profile-state', (_event, state) => {
     const settings = recordOperatorProfilePublicationState(state);
-    broadcast('settings:changed', settings);
+    announceSettings(settings);
     return settings;
   });
   handleTrusted(
     'settings:record-agent-source-use',
     (_event, projectDir: string, source: string, usedAt: number) => {
       const settings = recordAgentSourceUse(projectDir, source, usedAt);
-      broadcast('settings:changed', settings);
+      announceSettings(settings);
       return settings;
     }
   );
@@ -1112,7 +1200,7 @@ export function registerPtyIPC(
         source,
         permissionMode as AgentPermissionMode
       );
-      broadcast('settings:changed', settings);
+      announceSettings(settings);
       return settings;
     }
   );
@@ -1120,7 +1208,7 @@ export function registerPtyIPC(
     'settings:record-launch-configuration-success',
     (_event, projectDir: string, target: unknown) => {
       const settings = recordLaunchConfigurationSuccess(projectDir, target);
-      broadcast('settings:changed', settings);
+      announceSettings(settings);
       return settings;
     }
   );
@@ -1128,7 +1216,7 @@ export function registerPtyIPC(
     'settings:save-named-launch-configuration',
     (_event, configuration: unknown, name: unknown) => {
       const settings = saveNamedLaunchConfiguration(configuration, name);
-      broadcast('settings:changed', settings);
+      announceSettings(settings);
       return settings;
     }
   );
@@ -1136,7 +1224,7 @@ export function registerPtyIPC(
     'settings:rename-launch-configuration',
     (_event, id: unknown, name: unknown) => {
       const settings = renameLaunchConfiguration(id, name);
-      broadcast('settings:changed', settings);
+      announceSettings(settings);
       return settings;
     }
   );
@@ -1144,7 +1232,7 @@ export function registerPtyIPC(
     'settings:delete-launch-configuration',
     (_event, id: unknown) => {
       const settings = deleteLaunchConfiguration(id);
-      broadcast('settings:changed', settings);
+      announceSettings(settings);
       return settings;
     }
   );
@@ -1152,7 +1240,7 @@ export function registerPtyIPC(
     'settings:set-launch-configuration-pinned',
     (_event, projectDir: string, id: unknown, pinned: unknown) => {
       const settings = setLaunchConfigurationPinned(projectDir, id, pinned);
-      broadcast('settings:changed', settings);
+      announceSettings(settings);
       return settings;
     }
   );

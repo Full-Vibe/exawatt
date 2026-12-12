@@ -36,9 +36,9 @@ function validEntry(e: unknown): e is ClosedSessionEntry {
     typeof entry.durableSessionId === 'string' &&
     entry.durableSessionId.length > 0 &&
     typeof entry.title === 'string' &&
-    (entry.titleKind === undefined ||
-      entry.titleKind === 'default' ||
-      entry.titleKind === 'operator') &&
+    // `titleKind` is deliberately not judged here: a kind a newer build
+    // wrote is not damage. `readable` drops it for this run and the stored
+    // entry keeps it (BUG-359).
     typeof entry.harness === 'string' &&
     (entry.sourceRecordExtensions === undefined ||
       (entry.sourceRecordExtensions !== null &&
@@ -55,7 +55,19 @@ function validEntry(e: unknown): e is ClosedSessionEntry {
   );
 }
 
-function validLedger(value: unknown): boolean {
+/** The entry as this build reads it; the stored entry is left as written. */
+function readable(entry: ClosedSessionEntry): ClosedSessionEntry {
+  const { titleKind, ...rest } = entry;
+  return {
+    ...rest,
+    ...(titleKind === 'default' || titleKind === 'operator'
+      ? { titleKind }
+      : {}),
+    sourceRecordExtensions: safeSourceExtensions(entry.sourceRecordExtensions),
+  };
+}
+
+export function validClosedSessionLedger(value: unknown): boolean {
   const ledger = value as Partial<StoredLedgerV1> | null;
   return (
     ledger?.v === 1 &&
@@ -140,26 +152,25 @@ export class ClosedSessionLedger {
     if (this.entries) return this.entries;
     const raw = readJsonDocument(
       this.file,
-      validLedger
+      validClosedSessionLedger
     ) as StoredLedgerV1 | null;
-    this.entries = (raw?.entries ?? []).map(entry => ({
-      ...entry,
-      sourceRecordExtensions: safeSourceExtensions(
-        entry.sourceRecordExtensions
-      ),
-    }));
+    this.entries = raw?.entries ?? [];
     return this.entries;
   }
 
   private persist(entries: ClosedSessionEntry[]): void {
     const stored: StoredLedgerV1 = { v: 1, entries };
-    writeJsonFileAtomic(this.file, stored);
+    writeJsonFileAtomic(this.file, stored, validClosedSessionLedger, {
+      keepLastGood: true,
+    });
     this.entries = entries;
   }
 
   /** newest first — the palette's listing order */
   list(): ClosedSessionEntry[] {
-    return [...this.load()].sort((a, b) => b.closedAt - a.closedAt);
+    return this.load()
+      .map(readable)
+      .sort((a, b) => b.closedAt - a.closedAt);
   }
 
   add(entry: Omit<ClosedSessionEntry, 'closedAt'>): ClosedSessionEntry {
@@ -173,7 +184,7 @@ export class ClosedSessionLedger {
     if (!validEntry(stamped)) {
       throw new Error('invalid closed-session entry');
     }
-    readJsonDocument(this.file, validLedger);
+    readJsonDocument(this.file, validClosedSessionLedger);
     // re-closing the same durable Session replaces its older entry
     const next = this.load().filter(
       candidate => candidate.durableSessionId !== entry.durableSessionId
@@ -185,7 +196,7 @@ export class ClosedSessionLedger {
 
   /** remove and return an entry for reopen — history stays untouched */
   take(durableSessionId: string): ClosedSessionEntry | null {
-    readJsonDocument(this.file, validLedger);
+    readJsonDocument(this.file, validClosedSessionLedger);
     const entries = this.load();
     const entry = entries.find(
       candidate => candidate.durableSessionId === durableSessionId
@@ -194,7 +205,7 @@ export class ClosedSessionLedger {
     // Reopen restores saved work only. Runtime admission belongs to the
     // source capability boundary; raw identity is valid recovery data.
     this.persist(entries.filter(candidate => candidate !== entry));
-    return entry;
+    return readable(entry);
   }
 
   /**
@@ -206,12 +217,12 @@ export class ClosedSessionLedger {
    */
   async reap(): Promise<number> {
     const cutoff = this.now() - this.retentionMs;
-    readJsonDocument(this.file, validLedger);
+    readJsonDocument(this.file, validClosedSessionLedger);
     if (!this.load().some(entry => entry.closedAt <= cutoff)) return 0;
     const open = (await this.checks.openSessionIds?.()) ?? new Set<string>();
     // The layout read was awaited: a Session reopened meanwhile has left the
     // ledger, and must not be reaped from the list read before it.
-    readJsonDocument(this.file, validLedger);
+    readJsonDocument(this.file, validClosedSessionLedger);
     const entries = this.load();
     const expired: ClosedSessionEntry[] = [];
     for (const entry of entries) {
