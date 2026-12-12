@@ -70,15 +70,31 @@ export function createRendererHealthWatch(
   deps: RendererHealthDependencies
 ): RendererHealthWatch {
   const budget = createRecoveryBudget(RECOVERY_BUDGET, deps.now ?? Date.now);
-  /** One examination at a time; a signal during one is covered by it. */
+  // A wake or a stall can end with no action. A failure or operator retry
+  // arriving behind one still needs a response. Keep just the most urgent
+  // request and discharge it when we open the workspace.
   let examining = false;
+  let queued: [Cause, Record<string, unknown>, string] | null = null;
+  function openWorkspace() {
+    queued = null;
+    deps.openWorkspace();
+  }
 
   async function examine(
     cause: Cause,
     fields: Record<string, unknown>,
     reason: string
   ): Promise<void> {
-    if (examining || deps.isQuitting()) return;
+    if (deps.isQuitting()) return;
+    if (examining) {
+      if (
+        cause === 'retry' ||
+        (cause === 'load-failed' && queued?.[0] !== 'retry')
+      ) {
+        queued = [cause, fields, reason];
+      }
+      return;
+    }
     examining = true;
     try {
       const server = await deps.health();
@@ -117,17 +133,17 @@ export function createRendererHealthWatch(
           return;
         }
         deps.record('renderer-server.replaced', { after: cause });
-        if (!deps.isQuitting()) deps.openWorkspace();
+        if (!deps.isQuitting()) openWorkspace();
         return;
       }
       // Serving, or nothing of ours to ask (development).
       if (cause === 'retry') {
         report('open');
-        deps.openWorkspace();
+        openWorkspace();
       } else if (cause === 'load-failed') {
         if (server === 'serving' && budget.spend()) {
           report('reload');
-          deps.openWorkspace();
+          openWorkspace();
         } else {
           report('show');
           deps.showFailure({ reason });
@@ -140,8 +156,17 @@ export function createRendererHealthWatch(
         cause,
         message: messageOf(error),
       });
+      if (
+        !deps.isQuitting() &&
+        (cause === 'retry' || cause === 'load-failed')
+      ) {
+        deps.showFailure({ reason: 'The local server could not be checked.' });
+      }
     } finally {
       examining = false;
+      const next = queued;
+      queued = null;
+      if (next) void examine(...next);
     }
   }
 

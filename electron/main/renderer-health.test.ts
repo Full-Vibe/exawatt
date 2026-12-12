@@ -12,7 +12,7 @@ function world(initial: RendererServerHealth = 'serving') {
   const log: string[] = [];
   const records: Array<[string, Record<string, unknown> | undefined]> = [];
   const state = {
-    health: initial,
+    health: initial as RendererServerHealth | Promise<RendererServerHealth>,
     quitting: false,
     replaceFails: null as string | null,
     now: 0,
@@ -137,6 +137,28 @@ describe('renderer health watch', () => {
     expect(hung.log).toEqual(['replace', 'open']);
     expect(hung.events()).toContain('renderer.wake');
   });
+
+  it.each(['retry', 'failure'])(
+    'handles a %s behind a serving probe',
+    async action => {
+      const { state, watch, log, settle } = world();
+      let answer!: (health: RendererServerHealth) => void;
+      state.health = new Promise(done => {
+        answer = done;
+      });
+      if (action === 'retry') {
+        watch.loadStalled({ waitedMs: 30_000 });
+        watch.retry();
+      } else {
+        watch.woke();
+        watch.loadFailed(REFUSED);
+      }
+      expect(log).toEqual([]);
+      answer('serving');
+      await settle();
+      expect(log).toEqual(['open']);
+    }
+  );
 
   it('opens the workspace on the operator’s retry, with a new budget', async () => {
     const { watch, log, settle } = world('serving');

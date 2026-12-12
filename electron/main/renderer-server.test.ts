@@ -245,6 +245,21 @@ describe('createRendererServer', () => {
     });
   });
 
+  it('replaces a partial cache missing its server entry before starting', async () => {
+    const partial = path.join(versionRoot(), 'dist-renderer');
+    fs.mkdirSync(partial, { recursive: true });
+    fs.writeFileSync(path.join(partial, 'partial'), 'damaged');
+    const record = vi.fn();
+    const { server, spawned } = harness({ record });
+    await server.start();
+    expect(fs.existsSync(spawned[0].modulePath)).toBe(true);
+    expect(fs.existsSync(path.join(partial, 'partial'))).toBe(false);
+    expect(record).toHaveBeenCalledWith(
+      'renderer-server.cache-rebuilt',
+      expect.anything()
+    );
+  });
+
   it('starts a warm version without unpacking it again', async () => {
     fs.mkdirSync(path.join(versionRoot(), 'dist-renderer'), {
       recursive: true,

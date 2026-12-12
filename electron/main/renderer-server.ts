@@ -364,6 +364,10 @@ export function createRendererServer(
         'utf8'
       )
     ).trim();
+    // Only a version directory inside this profile can ever be replaced.
+    if (!/^[0-9a-f]+$/i.test(archiveHash)) {
+      throw new Error('Invalid packaged renderer cache key');
+    }
     activeRendererCacheKey = archiveHash;
     const versionRoot = path.join(cacheRoot(), archiveHash);
     const standaloneRoot = path.join(versionRoot, 'dist-renderer');
@@ -373,15 +377,22 @@ export function createRendererServer(
       await fs.promises.mkdir(staging, { recursive: true });
       await extractArchive(archive, staging);
       await fs.promises.mkdir(cacheRoot(), { recursive: true });
-      await fs.promises.rename(staging, versionRoot).catch(async error => {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-        await fs.promises.rm(staging, { recursive: true, force: true });
-      });
+      await fs.promises.rename(staging, versionRoot);
     };
     let unpackedNow = false;
     try {
       await fs.promises.access(path.join(standaloneRoot, 'server.js'));
-    } catch {
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
+      // An interrupted or damaged cache may be nonempty yet lack server.js.
+      // A rename over it either fails or discards the only good copy.
+      if (fs.existsSync(versionRoot)) {
+        deps.record('renderer-server.cache-rebuilt', {
+          reason: 'missing-entry',
+        });
+        await fs.promises.rm(versionRoot, { recursive: true, force: true });
+      }
       await unpack();
       unpackedNow = true;
     }

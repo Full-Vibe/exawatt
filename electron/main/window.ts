@@ -265,13 +265,16 @@ export function createMainWindowController(
       });
     }
 
+    // getURL() remains the previous document until the new one commits.
+    let navigatingTo: string | null = null;
     const webContentsId = win.webContents.id;
     const clearCheckpointOwner = () =>
       deps.onCheckpointOwnerLost(webContentsId);
     win.webContents.on(
       'did-start-navigation',
-      (_event, _target, isInPlace, isMainFrame) => {
+      (_event, target, isInPlace, isMainFrame) => {
         if (isMainFrame && !isInPlace) {
+          navigatingTo = target;
           clearCheckpointOwner();
           // Disable first; the restored workspace republishes after hydration
           // instead of leaving stale native actions clickable during reload.
@@ -322,6 +325,7 @@ export function createMainWindowController(
     );
     let loadingSince: ReturnType<typeof setTimeout> | null = null;
     const loadingOver = () => {
+      navigatingTo = null;
       if (loadingSince) clearTimeout(loadingSince);
       loadingSince = null;
     };
@@ -332,7 +336,9 @@ export function createMainWindowController(
         if (win.isDestroyed()) return;
         deps.onLoadStalled({
           waitedMs: LOAD_STALL_MS,
-          workspace: deps.isWorkspaceTarget(win.webContents.getURL()),
+          workspace: deps.isWorkspaceTarget(
+            navigatingTo ?? win.webContents.getURL()
+          ),
         });
       }, LOAD_STALL_MS);
     });

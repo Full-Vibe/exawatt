@@ -569,6 +569,20 @@ describe('every load is observed (BUG-365)', () => {
     }
   });
 
+  it('reports the intended workspace when its navigation stalls before commit', () => {
+    vi.useFakeTimers();
+    try {
+      const { win, log } = opened();
+      win.webContents.emit('did-start-navigation', {}, WORKSPACE, false, true);
+      win.webContents.emit('did-start-loading');
+      expect(win.webContents.getURL()).toBe(LAUNCH);
+      vi.advanceTimersByTime(LOAD_STALL_MS);
+      expect(log).toContain('load-stalled:workspace');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('says nothing about a load that finished or was replaced in time', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
