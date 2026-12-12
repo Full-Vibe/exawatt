@@ -11,7 +11,7 @@ import {
 import { afterEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { hydrateRoot } from 'react-dom/client';
 import { renderToString } from 'react-dom/server';
-import type { ConnectedSourceView } from '@exawatt/core';
+import type { AgentSourceActionResult, ConnectedSourceView } from '@exawatt/core';
 import { fallbackAgentSourceRegistry } from '@/components/workspace/agent-sources';
 import {
   LAUNCH_EVENT,
@@ -195,26 +195,31 @@ describe('Agent Source Settings', () => {
           : source
       ),
     };
-    const act = vi.fn(async () => ({
-      ok: true,
-      message: 'Claude Code installation guide opened.',
-    }));
+    const reply = Promise.withResolvers<AgentSourceActionResult>();
+    const act = vi.fn(() => reply.promise);
     installBridgeDouble({
       platform: 'darwin',
       agentSources: { list: vi.fn(async () => missing), act },
     });
 
     render(<AgentSourcesSettings />);
-    const button = await screen.findByRole('button', {
-      name: 'Open installation guide',
+    const card = await waitFor(() => {
+      const source = document.querySelector<HTMLElement>(
+        '[data-source-card="claude"][data-source-state="not-installed"]'
+      );
+      expect(source).toBeInTheDocument();
+      return source!;
     });
+    const button = card.querySelector('[data-source-step="install-guide"]')!;
     fireEvent.click(button);
-    await waitFor(() =>
-      expect(act).toHaveBeenCalledWith('claude', 'install-guide')
-    );
-    expect(
-      screen.getByText('Claude Code installation guide opened.')
-    ).toBeInTheDocument();
+    expect(act).toHaveBeenCalledWith('claude', 'install-guide');
+    expect(button).toBeDisabled();
+    expect(within(card).queryByRole('status')).toBeNull();
+
+    const result = { ok: true, message: 'Reply from the selected source' };
+    await reactAct(async () => reply.resolve(result));
+    expect(within(card).getByRole('status')).toHaveTextContent(result.message);
+    expect(button).toBeEnabled();
   });
 
   it.each(
