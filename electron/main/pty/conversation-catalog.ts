@@ -154,10 +154,20 @@ class HistoryReadError extends Error {
 class HistoryScan {
   private failure: HistoryReadError | undefined;
 
-  private failed(error: unknown): void {
+  failed(error: unknown): void {
+    if (error instanceof SyntaxError) return;
     const code = storeErrorCode(error);
     if (code === 'ENOENT' || code === 'ENOTDIR') return;
     this.failure ??= new HistoryReadError(code);
+  }
+
+  async readText(file: string): Promise<string | null> {
+    try {
+      return await fs.promises.readFile(file, 'utf8');
+    } catch (error) {
+      this.failed(error);
+      return null;
+    }
   }
 
   async entries(directory: string): Promise<fs.Dirent[]> {
@@ -210,16 +220,17 @@ async function jsonlFiles(
   return nested.flat();
 }
 
-async function recentFiles(directory: string): Promise<
+async function recentFiles(
+  directory: string,
+  scan: HistoryScan
+): Promise<
   Array<{
     file: string;
     stat: fs.Stats;
   }>
 > {
-  const scan = new HistoryScan();
   const files = await jsonlFiles(directory, scan);
-  return scan
-    .complete(await scan.files(files))
+  return (await scan.files(files))
     .sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs)
     .slice(0, MAX_LEGACY_METADATA_FILES);
 }
@@ -592,7 +603,8 @@ export class CodexConversationAdapter implements ConversationCatalogAdapter {
     scope: ProjectDirectoryScope,
     sessionsRoot: string
   ): Promise<ConversationDraft[]> {
-    const files = await recentFiles(sessionsRoot);
+    const scan = new HistoryScan();
+    const files = await recentFiles(sessionsRoot, scan);
     const rows: ConversationDraft[] = [];
 
     for (const { file, stat } of files) {
@@ -648,11 +660,12 @@ export class CodexConversationAdapter implements ConversationCatalogAdapter {
           providerIdentity: id,
           correlationKey: conversationCorrelationKey('codex', turns[0]),
         });
-      } catch {
-        // Harness files can rotate, truncate, or disappear while being read.
+      } catch (error) {
+        scan.failed(error);
       }
     }
-    return rows;
+    // The global rollout pool may contain only other Projects' readable rows.
+    return scan.complete(rows);
   }
 }
 
@@ -953,8 +966,8 @@ export class ClaudeConversationAdapter implements ConversationCatalogAdapter {
           providerIdentity: sessionId,
           correlationKey: conversationCorrelationKey('claude', turns[0]),
         });
-      } catch {
-        // One malformed transcript must not hide the rest of the catalog.
+      } catch (error) {
+        scan.failed(error);
       }
     }
     return rows;
@@ -1259,9 +1272,8 @@ export class GrokConversationAdapter implements ConversationCatalogAdapter {
     const fallbackCwd = (directory: string) => {
       let cwd = fallbackCwds.get(directory);
       if (!cwd) {
-        cwd = fs.promises
-          .readFile(path.join(directory, GROK_SESSION_FILES.cwd), 'utf8')
-          .catch(() => null)
+        cwd = scan
+          .readText(path.join(directory, GROK_SESSION_FILES.cwd))
           .then(contents =>
             decodeGrokCwdDirname(path.basename(directory), contents)
           );
@@ -1273,13 +1285,8 @@ export class GrokConversationAdapter implements ConversationCatalogAdapter {
       newestFirst(candidates)
         .slice(0, this.maxSessions)
         .map(async candidate => {
-          let raw: string;
-          try {
-            raw = await fs.promises.readFile(candidate.file, 'utf8');
-          } catch {
-            return null;
-          }
-          if (raw.length > MAX_METADATA_BYTES * 4) return null;
+          const raw = await scan.readText(candidate.file);
+          if (raw === null || raw.length > MAX_METADATA_BYTES * 4) return null;
           return parseGrokSessionSummary(
             raw,
             path.basename(path.dirname(candidate.file)),
@@ -1324,15 +1331,10 @@ export class GrokConversationAdapter implements ConversationCatalogAdapter {
     for (const entry of entries.slice(0, 5_000)) {
       if (decodeGrokCwdDirname(entry)) continue;
       const directory = path.join(sessionsRoot, entry);
-      let contents: string;
-      try {
-        contents = await fs.promises.readFile(
-          path.join(directory, GROK_SESSION_FILES.cwd),
-          'utf8'
-        );
-      } catch {
-        continue;
-      }
+      const contents = await scan.readText(
+        path.join(directory, GROK_SESSION_FILES.cwd)
+      );
+      if (contents === null) continue;
       const cwd = decodeGrokCwdDirname(entry, contents);
       if (cwd) out.push({ path: directory, cwd });
     }
@@ -1389,7 +1391,8 @@ export class QwenConversationAdapter implements ConversationCatalogAdapter {
               path.basename(candidate.file, '.jsonl'),
               candidate.mtimeMs
             );
-          } catch {
+          } catch (error) {
+            scan.failed(error);
             return null;
           }
         })

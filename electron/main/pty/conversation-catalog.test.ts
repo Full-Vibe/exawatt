@@ -1329,6 +1329,38 @@ describe('operator conversation discovery (BUG-117)', () => {
     await expect(catalog.list(cwd)).resolves.toEqual([]);
   });
 
+  it('reports a failed file open after enumerating a readable Claude history', async () => {
+    const { cwd, write, adapter } = await claudeFixture();
+    await write(cwd, 'session');
+    const open = vi.spyOn(fs.promises, 'open').mockRejectedValueOnce(
+      Object.assign(new Error(), { code: 'EIO' })
+    );
+    try {
+      await expect(adapter.list(cwd)).rejects.toMatchObject({ code: 'EIO' });
+    } finally {
+      open.mockRestore();
+    }
+  });
+
+  it('does not let another Project mask a failed Codex rollout probe', async () => {
+    const cwd = await temporaryRoot('exawatt-codex-target-');
+    const other = await temporaryRoot('exawatt-codex-other-');
+    const sessions = await temporaryRoot('exawatt-codex-history-');
+    const loop = path.join(sessions, 'blocked.jsonl');
+    await fs.promises.symlink(loop, loop);
+    await fs.promises.writeFile(
+      path.join(sessions, 'other.jsonl'),
+      JSON.stringify({ type: 'session_meta', payload: { id: 'other', cwd: other } })
+    );
+    const catalog = new RecentConversationCatalog({
+      adapters: [new CodexConversationAdapter(sessions, null, async () => [])],
+    });
+    await expect(catalog.list(cwd)).rejects.toMatchObject({ code: 'ELOOP' });
+    await expect(catalog.list(other)).resolves.toMatchObject([{ id: 'other' }]);
+    await fs.promises.unlink(loop);
+    await expect(catalog.list(cwd)).resolves.toEqual([]);
+  });
+
   it('isolates rotating files and excludes malformed files and sidechain sessions', async () => {
     const { cwd, write, adapter } = await claudeFixture();
     const history = await write(cwd, 'healthy');
