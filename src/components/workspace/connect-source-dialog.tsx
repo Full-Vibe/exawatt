@@ -1020,11 +1020,13 @@ function ServerList({
       </p>
     );
   }
-  if (failed) {
+  if (failed || (incompleteIncludes && total === 0)) {
     return (
       <div className="flex items-center gap-3" data-connect-servers-failed>
         <p className="min-w-0 flex-1 text-sm" style={{ color: HUD.amber }}>
-          Your server list didn’t load.
+          {failed
+            ? 'Your server list didn’t load.'
+            : 'Exawatt couldn’t read all of your SSH configuration.'}
         </p>
         <button
           type="button"

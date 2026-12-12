@@ -406,6 +406,25 @@ describe('Connect: the server list', () => {
     ).toBeDisabled();
   });
 
+  it('retries an incomplete SSH list with no aliases and shows the recovered servers', async () => {
+    const bridge = makeBridge();
+    vi.mocked(bridge.sshAliases).mockResolvedValueOnce({
+      aliases: [],
+      configPresent: true,
+      incompleteIncludes: true,
+    });
+    renderDialog({ bridge });
+
+    const reload = '[data-connect-servers-reload]';
+    await waitFor(() => expect(document.querySelector(reload)).toBeEnabled());
+    expect(document.querySelector('[data-connect-describe]')).toBeEnabled();
+
+    fireEvent.click(document.querySelector(reload)!);
+    await waitFor(() => expect(row(ALIASES[0]!.alias)).toBeInTheDocument());
+    expect(document.querySelector(reload)).toBeNull();
+    expect(bridge.sshAliases).toHaveBeenCalledTimes(2);
+  });
+
   it('says when the SSH config delegates to files it did not read', async () => {
     renderDialog({
       bridge: makeBridge({
