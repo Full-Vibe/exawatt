@@ -42,6 +42,7 @@ import type {
   ProjectSuggestionsRequest,
   ProjectSuggestionsResult,
 } from '@exawatt/core/desktop-bridge';
+import { recordStoreDiagnostic, storeErrorCode } from '../atomic-json-file';
 import { parseCodexConfigText } from '../pty/agent-models';
 import {
   antigravityHome,
@@ -308,19 +309,23 @@ const claudeTranscriptsReader: StoreReader = {
         : unreadable(describeError(error));
     }
     const directories = entries.filter(entry => entry.isDirectory());
+    let reason: string | undefined;
+    const report = (error: unknown) => {
+      if (!isMissingError(error)) reason ??= describeError(error);
+    };
     const found = await mapLimit(directories, CONCURRENCY, async entry => {
-      let files;
-      try {
-        files = newestFirst(
-          await datedEntries(path.join(root, entry.name), name =>
-            name.endsWith('.jsonl') ? name : null
-          )
-        );
-      } catch {
-        return null;
-      }
+      const files = newestFirst(
+        await datedEntries(
+          path.join(root, entry.name),
+          name => (name.endsWith('.jsonl') ? name : null),
+          report
+        )
+      );
       for (const file of files.slice(0, TRANSCRIPTS_PER_DIRECTORY)) {
-        const cwd = await transcriptCwd(file.file).catch(() => null);
+        const cwd = await transcriptCwd(file.file).catch(error => {
+          report(error);
+          return null;
+        });
         if (cwd) {
           return {
             harness: 'claude' as const,
@@ -334,7 +339,8 @@ const claudeTranscriptsReader: StoreReader = {
       return null;
     });
     return {
-      status: 'read',
+      status: reason ? 'unreadable' : 'read',
+      reason,
       evidence: found.filter(
         (item): item is NonNullable<typeof item> => item !== null
       ),
@@ -383,7 +389,10 @@ function codexThreadEvidence(
 }
 
 /** The newest rollout files, walking `YYYY/MM/DD` newest first. */
-async function newestRollouts(root: string): Promise<string[]> {
+async function newestRollouts(
+  root: string,
+  report: (error: unknown) => void
+): Promise<string[]> {
   const files: string[] = [];
   const descend = async (directory: string, depth: number): Promise<void> => {
     if (files.length >= MAX_ROLLOUTS) return;
@@ -392,6 +401,7 @@ async function newestRollouts(root: string): Promise<string[]> {
       names = await fs.promises.readdir(directory);
     } catch (error) {
       if (depth === 0) throw error;
+      report(error);
       return;
     }
     names.sort().reverse();
@@ -438,10 +448,11 @@ async function rolloutCwd(file: string): Promise<string | null> {
   return null;
 }
 
-async function readCodexRollouts(
-  root: string
-): Promise<HarnessProjectEvidence[]> {
-  const files = await newestRollouts(root);
+async function readCodexRollouts(root: string): Promise<StoreOutcome> {
+  let reason: string | undefined;
+  const files = await newestRollouts(root, error => {
+    if (!isMissingError(error)) reason ??= describeError(error);
+  });
   const found = await mapLimit(files, CONCURRENCY, async file => {
     try {
       const [cwd, stat] = await Promise.all([
@@ -449,11 +460,18 @@ async function readCodexRollouts(
         fs.promises.stat(file),
       ]);
       return cwd ? codexThreadEvidence(cwd, stat.mtimeMs) : null;
-    } catch {
+    } catch (error) {
+      if (!isMissingError(error)) reason = reason ?? describeError(error);
       return null;
     }
   });
-  return found.filter((item): item is HarnessProjectEvidence => item !== null);
+  return {
+    status: reason ? 'unreadable' : 'read',
+    reason,
+    evidence: found.filter(
+      (item): item is HarnessProjectEvidence => item !== null
+    ),
+  };
 }
 
 /**
@@ -491,7 +509,7 @@ const codexSessionsReader: StoreReader = {
         databaseFailure = `thread database: ${describeError(error)}`;
       }
     }
-    let rollouts: HarnessProjectEvidence[];
+    let rollouts: StoreOutcome;
     try {
       rollouts = await readCodexRollouts(
         path.join(codexHome(env, home), 'sessions')
@@ -503,8 +521,8 @@ const codexSessionsReader: StoreReader = {
         : unreadable(describeError(error));
     }
     return databaseFailure
-      ? { status: 'unreadable', reason: databaseFailure, evidence: rollouts }
-      : { status: 'read', evidence: rollouts };
+      ? { ...rollouts, status: 'unreadable', reason: databaseFailure }
+      : rollouts;
   },
 };
 
@@ -638,20 +656,31 @@ function isExcludedDirectory(directory: string, filter: Filter): boolean {
   return filter.temporaryRoots.some(root => isWithin(directory, root));
 }
 
+// Folder access is a launchability check after the store was read. A
+// failed check cannot authorize a suggestion or change the store's status.
+function inaccessibleFolder(error: unknown): false {
+  if (!isMissingError(error)) {
+    recordStoreDiagnostic('project-suggestions.directory-unavailable', {
+      code: storeErrorCode(error),
+    });
+  }
+  return false;
+}
+
 async function hasProjectMarker(directory: string): Promise<boolean> {
   try {
     const names = new Set(await fs.promises.readdir(directory));
     return PROJECT_MARKERS.some(marker => names.has(marker));
-  } catch {
-    return false;
+  } catch (error) {
+    return inaccessibleFolder(error);
   }
 }
 
 async function isDirectory(directory: string): Promise<boolean> {
   try {
     return (await fs.promises.stat(directory)).isDirectory();
-  } catch {
-    return false;
+  } catch (error) {
+    return inaccessibleFolder(error);
   }
 }
 

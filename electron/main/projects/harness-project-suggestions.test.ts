@@ -417,6 +417,55 @@ describe('harness project suggestions', () => {
     expect(sessions?.reason).toMatch(/thread database/);
   });
 
+  it('reports unreadable rollout files while retaining readable evidence', async () => {
+    const fixture = buildFixture();
+    fs.rmSync(path.join(fixture.codexDir, 'state_5.sqlite'));
+    const directory = path.join(
+      fixture.codexDir,
+      'sessions',
+      '2026',
+      '10',
+      '15'
+    );
+    write(
+      path.join(directory, 'rollout-good.jsonl'),
+      JSON.stringify({
+        type: 'session_meta',
+        payload: { cwd: fixture.beta },
+      })
+    );
+    const loop = path.join(directory, 'rollout-inaccessible.jsonl');
+    fs.symlinkSync(loop, loop);
+    const result = await read(fixture);
+    const sessions = result.stores.find(
+      store => store.store === 'codex-sessions'
+    );
+    expect(sessions).toMatchObject({ status: 'unreadable', entries: 1 });
+    expect(sessions?.reason).not.toContain(loop);
+    expect(
+      result.suggestions.find(row => row.path === fixture.beta)?.harnesses
+    ).toContain('codex');
+  });
+
+  it('marks a partial Claude scan without losing healthy transcripts', async () => {
+    const fixture = buildFixture();
+    const loop = path.join(
+      fixture.home,
+      '.claude',
+      'projects',
+      'failed',
+      'history.jsonl'
+    );
+    fs.mkdirSync(path.dirname(loop), { recursive: true });
+    fs.symlinkSync(loop, loop);
+    const result = await read(fixture);
+    const store = result.stores.find(
+      row => row.store === 'claude-code-transcripts'
+    );
+    expect(store?.status).toBe('unreadable');
+    expect(store?.entries).toBeGreaterThan(0);
+  });
+
   it('keeps Codex rollouts beside an unreadable thread database', async () => {
     const fixture = buildFixture();
     fs.writeFileSync(
