@@ -47,6 +47,13 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import type { AgentModelCatalog } from '@exawatt/core/desktop-bridge';
+import { describeUnreadableConfig } from '@exawatt/core/server';
+import {
+  recordStoreDiagnostic,
+  replaceFileAtomicAsync,
+  storeErrorCode,
+} from '../atomic-json-file';
+import { jsonStateGrammar, readPersistedState } from '../persisted-state-file';
 
 /**
  * Cached catalogs render immediately, but demand a new source observation
@@ -130,8 +137,14 @@ function sameSemanticCatalog(
   );
 }
 
-function parseCacheFile(raw: unknown): CatalogCacheFile {
-  if (!raw || typeof raw !== 'object') return emptyFile();
+/** Any JSON object is this cache's file; rows are judged one by one below. */
+const STORED = jsonStateGrammar<Record<string, unknown>>(value =>
+  value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+);
+
+function parseCacheFile(raw: Record<string, unknown>): CatalogCacheFile {
   const candidate = raw as Partial<CatalogCacheFile>;
   // v1 rows are identical apart from a missing `cwd`, which the key carries.
   // Migrating them keeps a working install's cache instead of forcing a cold
@@ -209,6 +222,13 @@ function directoryExists(cwd: string): boolean {
 
 export class AgentModelCatalogCache {
   private file: CatalogCacheFile | null = null;
+  /**
+   * Why the file on disk cannot be read, while it cannot. A cache that is
+   * there and unreadable is not an empty one: nothing is written over it,
+   * this process serves what it probes itself, and each access reads again.
+   */
+  private unreadable: string | null = null;
+  private loading: Promise<CatalogCacheFile> | null = null;
   private writing: Promise<void> = Promise.resolve();
   private readonly observationGenerations = new Map<string, number>();
 
@@ -222,29 +242,52 @@ export class AgentModelCatalogCache {
     return path.join(this.directory(), CACHE_FILE);
   }
 
-  private async load(): Promise<CatalogCacheFile> {
-    if (this.file) return this.file;
-    let onDiskVersion: unknown;
-    try {
-      const raw = await fs.promises.readFile(this.filePath(), 'utf8');
-      const parsed: unknown = JSON.parse(raw);
-      onDiskVersion = (parsed as { schemaVersion?: unknown })?.schemaVersion;
-      this.file = parseCacheFile(parsed);
-    } catch {
-      // No cache yet, or an unreadable one. Either way we start clean.
-      this.file = emptyFile();
+  private load(): Promise<CatalogCacheFile> {
+    if (this.file && this.unreadable === null) {
+      return Promise.resolve(this.file);
+    }
+    this.loading ??= this.readFile().finally(() => {
+      this.loading = null;
+    });
+    return this.loading;
+  }
+
+  private async readFile(): Promise<CatalogCacheFile> {
+    const read = await readPersistedState(this.filePath(), STORED);
+    if (read.status === 'unreadable') {
+      const cause = describeUnreadableConfig(read.cause);
+      if (cause !== this.unreadable) {
+        recordStoreDiagnostic('store.read-unavailable', {
+          store: CACHE_FILE,
+          cause,
+        });
+      }
+      this.unreadable = cause;
+      this.file ??= emptyFile();
       return this.file;
     }
+    // Missing, or damaged and set aside with its bytes: a clean cache.
+    const file =
+      read.status === 'ok' ? parseCacheFile(read.value) : emptyFile();
+    // What this process probed while the file could not be read is newer.
+    const probed = Object.keys(this.file?.entries ?? {}).length;
+    Object.assign(file.entries, this.file?.entries);
+    this.file = file;
+    this.unreadable = null;
     // Reclaim under the bound on first touch: an install carrying rows from
     // before this bound existed should not have to wait for a probe.
-    const removed = evictCatalogEntries(this.file, {
+    const removed = evictCatalogEntries(file, {
       now: this.now(),
       directoryExists: this.exists,
     });
-    if (removed > 0 || onDiskVersion !== SCHEMA_VERSION) {
-      await this.persist(this.file);
+    if (
+      removed > 0 ||
+      probed > 0 ||
+      (read.status === 'ok' && read.value.schemaVersion !== SCHEMA_VERSION)
+    ) {
+      await this.persist(file);
     }
-    return this.file;
+    return file;
   }
 
   /** The cached catalog, plus whether it is fresh enough to skip a probe. */
@@ -324,24 +367,22 @@ export class AgentModelCatalogCache {
   }
 
   private persist(file: CatalogCacheFile): Promise<void> {
+    // Never replace a cache that could not be read.
+    if (this.unreadable !== null) return this.writing;
     const snapshot = JSON.stringify(file);
     const target = this.filePath();
-    // Serialize writes and land them atomically: two Projects opening at once
-    // must not interleave into a truncated file.
+    // Serialize writes: two Projects opening at once replace the file one
+    // after the other.
     this.writing = this.writing.then(async () => {
-      const temporary = `${target}.${process.pid}.tmp`;
       try {
-        await fs.promises.mkdir(path.dirname(target), { recursive: true });
-        await fs.promises.writeFile(temporary, snapshot, 'utf8');
-        await fs.promises.rename(temporary, target);
-      } catch {
+        await replaceFileAtomicAsync(target, snapshot);
+      } catch (error) {
         // A cache that cannot be persisted is a slow launcher, not a broken
         // one. The in-memory copy still serves this session.
-        try {
-          await fs.promises.unlink(temporary);
-        } catch {
-          // Nothing to clean up.
-        }
+        recordStoreDiagnostic('store.write-failed', {
+          store: CACHE_FILE,
+          code: storeErrorCode(error),
+        });
       }
     });
     return this.writing;

@@ -32,8 +32,14 @@
  *   plus one sweep when the file is first loaded.
  */
 
-import * as fs from 'fs';
 import * as path from 'path';
+import { describeUnreadableConfig } from '@exawatt/core/server';
+import {
+  recordStoreDiagnostic,
+  replaceFileAtomicAsync,
+  storeErrorCode,
+} from '../atomic-json-file';
+import { jsonStateGrammar, readPersistedState } from '../persisted-state-file';
 import {
   AGENT_SOURCE_ADAPTER_IDS,
   agentSourceObservationComplete,
@@ -86,8 +92,14 @@ function validSnapshot(value: unknown): value is AgentSourceSnapshot {
   );
 }
 
-function parseFile(raw: unknown): ObservationFile {
-  if (!raw || typeof raw !== 'object') return emptyFile();
+/** Any JSON object is this store's file; rows are judged one by one below. */
+const STORED = jsonStateGrammar<Record<string, unknown>>(value =>
+  value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+);
+
+function parseFile(raw: Record<string, unknown>): ObservationFile {
   const candidate = raw as Partial<ObservationFile>;
   if (candidate.schemaVersion !== SCHEMA_VERSION) return emptyFile();
   if (!candidate.rows || typeof candidate.rows !== 'object') {
@@ -155,6 +167,13 @@ export function evictObservationRows(
 
 export class AgentSourceObservationStore {
   private file: ObservationFile | null = null;
+  /**
+   * Why the file on disk cannot be read, while it cannot. A memory that is
+   * there and unreadable is not an empty one: nothing is written over it,
+   * this process serves what it observes itself, and each access reads again.
+   */
+  private unreadable: string | null = null;
+  private loading: Promise<ObservationFile> | null = null;
   private writing: Promise<void> = Promise.resolve();
 
   constructor(
@@ -166,28 +185,50 @@ export class AgentSourceObservationStore {
     return path.join(this.directory(), STORE_FILE);
   }
 
-  private async load(): Promise<ObservationFile> {
-    if (this.file) return this.file;
-    let onDiskVersion: unknown;
-    try {
-      const raw = await fs.promises.readFile(this.filePath(), 'utf8');
-      const parsed: unknown = JSON.parse(raw);
-      onDiskVersion = (parsed as { schemaVersion?: unknown })?.schemaVersion;
-      this.file = parseFile(parsed);
-    } catch {
-      // No memory yet, or an unreadable one. Either way we start clean.
-      this.file = emptyFile();
+  private load(): Promise<ObservationFile> {
+    if (this.file && this.unreadable === null) {
+      return Promise.resolve(this.file);
+    }
+    this.loading ??= this.readFile().finally(() => {
+      this.loading = null;
+    });
+    return this.loading;
+  }
+
+  private async readFile(): Promise<ObservationFile> {
+    const read = await readPersistedState(this.filePath(), STORED);
+    if (read.status === 'unreadable') {
+      const cause = describeUnreadableConfig(read.cause);
+      if (cause !== this.unreadable) {
+        recordStoreDiagnostic('store.read-unavailable', {
+          store: STORE_FILE,
+          cause,
+        });
+      }
+      this.unreadable = cause;
+      this.file ??= emptyFile();
       return this.file;
     }
+    // Missing, or damaged and set aside with its bytes: a clean memory.
+    const file = read.status === 'ok' ? parseFile(read.value) : emptyFile();
+    // What this process observed while the file could not be read is newer.
+    const observed = Object.keys(this.file?.rows ?? {}).length;
+    Object.assign(file.rows, this.file?.rows);
+    this.file = file;
+    this.unreadable = null;
     // Reclaim under the bound on first touch, before any probe has run.
-    const removed = evictObservationRows(this.file, {
+    const removed = evictObservationRows(file, {
       shell: null,
       nowMs: this.now(),
     });
-    if (removed > 0 || onDiskVersion !== SCHEMA_VERSION) {
-      await this.persist(this.file);
+    if (
+      removed > 0 ||
+      observed > 0 ||
+      (read.status === 'ok' && read.value.schemaVersion !== SCHEMA_VERSION)
+    ) {
+      await this.persist(file);
     }
-    return this.file;
+    return file;
   }
 
   /**
@@ -245,24 +286,22 @@ export class AgentSourceObservationStore {
   }
 
   private persist(file: ObservationFile): Promise<void> {
+    // Never replace a memory that could not be read.
+    if (this.unreadable !== null) return this.writing;
     const snapshot = JSON.stringify(file);
     const target = this.filePath();
-    // Serialize writes and land them atomically: two registry reads finishing
-    // together must not interleave into a truncated file.
+    // Serialize writes: two registry reads finishing together replace the
+    // file one after the other.
     this.writing = this.writing.then(async () => {
-      const temporary = `${target}.${process.pid}.tmp`;
       try {
-        await fs.promises.mkdir(path.dirname(target), { recursive: true });
-        await fs.promises.writeFile(temporary, snapshot, 'utf8');
-        await fs.promises.rename(temporary, target);
-      } catch {
+        await replaceFileAtomicAsync(target, snapshot);
+      } catch (error) {
         // A memory that cannot be persisted is a slower next launch, not a
         // broken one. The in-memory copy still serves this process.
-        try {
-          await fs.promises.unlink(temporary);
-        } catch {
-          // Nothing to clean up.
-        }
+        recordStoreDiagnostic('store.write-failed', {
+          store: STORE_FILE,
+          code: storeErrorCode(error),
+        });
       }
     });
     return this.writing;

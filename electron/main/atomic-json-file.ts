@@ -3,10 +3,19 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { DiagnosticRecorder } from './diagnostics-log';
 
+/**
+ * A validator's answer. `unsupported` is a document this build must leave
+ * exactly where it is: written by a newer build in a shape this one does not
+ * know. It is neither damage to set aside nor a store to write over.
+ */
+export type JsonValidity = boolean | 'unsupported';
+export type JsonValidator = (value: unknown) => JsonValidity;
+
 type JsonFileRead =
   | { status: 'absent' }
   | { status: 'ok'; value: unknown }
-  | { status: 'corrupt'; recoveryFile: string };
+  | { status: 'corrupt'; recoveryFile: string }
+  | { status: 'unsupported' };
 
 let recordDiagnostic: DiagnosticRecorder = () => {};
 export function configureJsonStoreDiagnostics(
@@ -20,12 +29,23 @@ export function reportJsonStoreReadFailure(file: string): void {
   recordDiagnostic('store.read-unavailable', { store: path.basename(file) });
 }
 
-class JsonStoreRecoveryError extends Error {
+/** A write refused because the store's damaged bytes are waiting on the operator. */
+export class JsonStoreRecoveryError extends Error {
   constructor(readonly file: string) {
     super(
-      `${path.basename(file)} needs recovery. Its saved data has been preserved; repair the file and remove its .recovery-required marker before saving.`
+      `${path.basename(file)} needs recovery. Its saved data has been preserved.`
     );
     this.name = 'JsonStoreRecoveryError';
+  }
+}
+
+/** A read or write refused because a newer build wrote the store. */
+export class JsonStoreUnsupportedError extends Error {
+  constructor(readonly file: string) {
+    super(
+      `${path.basename(file)} was saved by a newer version. It has been left as it is.`
+    );
+    this.name = 'JsonStoreUnsupportedError';
   }
 }
 
@@ -38,13 +58,23 @@ function missing(error: unknown): boolean {
   );
 }
 
-/** Store-owned diagnostics: basenames and causes only, never contents. */
-export function recordStoreDiagnostic(
-  event: string,
-  fields: Record<string, unknown>
-): void {
-  recordDiagnostic(event, fields);
+/** The errno of a failed file operation, the only part of it safe to record. */
+export function storeErrorCode(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  if (typeof code === 'string') return code;
+  return error instanceof Error ? error.name : 'unknown';
 }
+
+/** Store-owned diagnostics: basenames and causes only, never contents. */
+export const recordStoreDiagnostic: DiagnosticRecorder = (event, fields) => {
+  recordDiagnostic(event, fields);
+};
+
+const jsonObject: JsonValidator = value =>
+  !!value && typeof value === 'object' && !Array.isArray(value);
+
+const markerFor = (file: string) => `${file}.recovery-required`;
+const lastGoodFor = (file: string) => `${file}.last-good`;
 
 function recoveryFileFor(file: string): string {
   return `${file}.corrupt-${Date.now()}-${randomUUID()}`;
@@ -64,14 +94,19 @@ export function setAsideDamagedFile(
   return recoveryFile;
 }
 
+let quarantined: (file: string) => void = () => {};
+/** The recovery owner hears of a quarantine the moment a read causes one. */
+export function onJsonStoreQuarantine(listener: (file: string) => void): void {
+  quarantined = listener;
+}
+
 /** A durable interlock: moving bad bytes aside must never look like a fresh install. */
 function quarantine(file: string): JsonFileRead {
   const recoveryFile = recoveryFileFor(file);
-  const marker = `${file}.recovery-required`;
   // Marker first: a crash or failed rename still leaves writes blocked. Never
   // put parser errors or file contents into diagnostics (this includes secrets).
   fs.writeFileSync(
-    marker,
+    markerFor(file),
     JSON.stringify({ recoveryFile: path.basename(recoveryFile) }),
     { mode: 0o600, flag: 'wx' }
   );
@@ -80,17 +115,38 @@ function quarantine(file: string): JsonFileRead {
     store: path.basename(file),
     recoveryFile: path.basename(recoveryFile),
   });
+  quarantined(file);
   return { status: 'corrupt', recoveryFile };
+}
+
+function settle(
+  file: string,
+  text: string,
+  valid: JsonValidator
+): JsonFileRead {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return quarantine(file);
+  }
+  const validity = valid(value);
+  if (validity === 'unsupported') {
+    recordDiagnostic('store.unsupported-version', {
+      store: path.basename(file),
+    });
+    return { status: 'unsupported' };
+  }
+  return validity ? { status: 'ok', value } : quarantine(file);
 }
 
 /** Absence alone is a new store. I/O errors propagate; bad JSON is preserved. */
 export function readJsonFile(
   file: string,
-  valid: (value: unknown) => boolean = value =>
-    !!value && typeof value === 'object' && !Array.isArray(value)
+  valid: JsonValidator = jsonObject
 ): JsonFileRead {
   try {
-    fs.statSync(`${file}.recovery-required`);
+    fs.statSync(markerFor(file));
     return { status: 'corrupt', recoveryFile: recoveryEvidence(file) };
   } catch (error) {
     if (!missing(error)) throw error;
@@ -102,80 +158,277 @@ export function readJsonFile(
     if (missing(error)) return { status: 'absent' };
     throw error;
   }
-  let value: unknown;
-  try {
-    value = JSON.parse(text);
-  } catch {
-    return quarantine(file);
-  }
-  return valid(value) ? { status: 'ok', value } : quarantine(file);
+  return settle(file, text, valid);
+}
+
+function documentOf(file: string, result: JsonFileRead): unknown | null {
+  if (result.status === 'corrupt') throw new JsonStoreRecoveryError(file);
+  if (result.status === 'unsupported')
+    throw new JsonStoreUnsupportedError(file);
+  return result.status === 'ok' ? result.value : null;
 }
 
 /** Callers must not turn an unreadable document into a credible empty answer. */
 export function readJsonDocument(
   file: string,
-  valid?: (value: unknown) => boolean
+  valid?: JsonValidator
 ): unknown | null {
-  const result = readJsonFile(file, valid);
-  if (result.status === 'corrupt') throw new JsonStoreRecoveryError(file);
-  return result.status === 'ok' ? result.value : null;
+  return documentOf(file, readJsonFile(file, valid));
 }
 
+/**
+ * Every temporary this module creates: a hidden sibling of its target named
+ * `.<target>.<uuid>.tmp`. The launch sweep recognises its own leftovers by
+ * this shape (`isAtomicTemporaryName`).
+ */
 const temporaryFor = (file: string) =>
   path.join(path.dirname(file), `.${path.basename(file)}.${randomUUID()}.tmp`);
 
+const ATOMIC_TEMPORARY =
+  /^\..+\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
+
+export function isAtomicTemporaryName(name: string): boolean {
+  return ATOMIC_TEMPORARY.test(name);
+}
+
+export interface AtomicReplaceOptions {
+  /** Mode of the replaced file. Owner-only unless a caller says otherwise. */
+  mode?: number;
+  /** Mode for a directory this write has to create. */
+  directoryMode?: number;
+  /** Runs once the new bytes are durable, before they replace the file. */
+  beforeRename?: () => void;
+}
+
+interface ReplaceOptions extends AtomicReplaceOptions {
+  /** Keep the bytes being replaced as `<file>.last-good`. */
+  keepLastGood?: boolean;
+}
+
 /**
- * The one way main replaces a JSON file: a uniquely named owner-only
- * sibling, created exclusively, renamed over the file, and removed if
- * anything fails, so a reader sees the old bytes or the new ones and never
- * a torn write. It reads nothing first; `writeJsonFileAtomic` adds the
- * recovery interlock, and a store without one (`persisted-state-file.ts`)
- * calls this directly.
+ * Every replace flushes to the device unless `EXAWATT_STORE_SYNC=off`. The
+ * flush is a full device sync on macOS, about 15 ms a write, and it queues
+ * behind every other process doing the same: the test suite turns it off
+ * (`vitest.setup.app-node.ts`) so a store test's cost is not the host's disk
+ * load, and `atomic-json-file.test.ts` turns it back on to prove the order.
  */
-export function replaceJsonFileAtomic(file: string, value: unknown): void {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
+const flushes = () => process.env.EXAWATT_STORE_SYNC !== 'off';
+
+const reportedOnce = new Set<string>();
+
+function reportOnce(event: string, file: string, error: unknown): void {
+  const key = `${event}:${path.dirname(file)}`;
+  if (reportedOnce.has(key)) return;
+  reportedOnce.add(key);
+  recordDiagnostic(event, {
+    store: path.basename(file),
+    code: storeErrorCode(error),
+  });
+}
+
+/**
+ * A rename is durable only once its directory entry is. Windows has no
+ * directory handle to sync, and its rename is journalled.
+ */
+function syncDirectory(file: string): void {
+  if (process.platform === 'win32' || !flushes()) return;
+  try {
+    const handle = fs.openSync(path.dirname(file), 'r');
+    try {
+      fs.fsyncSync(handle);
+    } finally {
+      fs.closeSync(handle);
+    }
+  } catch (error) {
+    // The new bytes are in place and synced; a filesystem that cannot sync a
+    // directory must not turn a completed save into a failed one.
+    reportOnce('store.directory-sync-failed', file, error);
+  }
+}
+
+async function syncDirectoryAsync(file: string): Promise<void> {
+  if (process.platform === 'win32' || !flushes()) return;
+  try {
+    const handle = await fs.promises.open(path.dirname(file), 'r');
+    try {
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    reportOnce('store.directory-sync-failed', file, error);
+  }
+}
+
+/**
+ * The previous generation, kept by hard link: the file is only ever replaced
+ * by rename, so the old bytes stay under the second name at no copy cost. A
+ * filesystem without hard links gets a copy. Failing to keep it never fails
+ * the save it rides on.
+ */
+function keepLastGood(file: string): void {
+  const staged = temporaryFor(lastGoodFor(file));
+  try {
+    try {
+      fs.linkSync(file, staged);
+    } catch (error) {
+      if (missing(error)) return;
+      fs.copyFileSync(file, staged);
+    }
+    fs.renameSync(staged, lastGoodFor(file));
+  } catch (error) {
+    if (!missing(error)) reportOnce('store.last-good-failed', file, error);
+  } finally {
+    fs.rmSync(staged, { force: true });
+  }
+}
+
+async function keepLastGoodAsync(file: string): Promise<void> {
+  const staged = temporaryFor(lastGoodFor(file));
+  try {
+    try {
+      await fs.promises.link(file, staged);
+    } catch (error) {
+      if (missing(error)) return;
+      await fs.promises.copyFile(file, staged);
+    }
+    await fs.promises.rename(staged, lastGoodFor(file));
+  } catch (error) {
+    if (!missing(error)) reportOnce('store.last-good-failed', file, error);
+  } finally {
+    await fs.promises.rm(staged, { force: true });
+  }
+}
+
+function replace(file: string, text: string, options: ReplaceOptions): void {
+  fs.mkdirSync(path.dirname(file), {
+    recursive: true,
+    ...(options.directoryMode === undefined
+      ? {}
+      : { mode: options.directoryMode }),
+  });
   const temp = temporaryFor(file);
   try {
-    fs.writeFileSync(temp, JSON.stringify(value, null, 2), {
-      mode: 0o600,
-      flag: 'wx',
-    });
+    const handle = fs.openSync(temp, 'wx', options.mode ?? 0o600);
+    try {
+      fs.writeFileSync(handle, text, 'utf8');
+      if (flushes()) fs.fsyncSync(handle);
+    } finally {
+      fs.closeSync(handle);
+    }
+    options.beforeRename?.();
+    if (options.keepLastGood) keepLastGood(file);
     fs.renameSync(temp, file);
-    fs.chmodSync(file, 0o600);
+    syncDirectory(file);
   } finally {
     fs.rmSync(temp, { force: true });
   }
 }
 
-/** `replaceJsonFileAtomic` for callers that must not block main. */
-export async function replaceJsonFileAtomicAsync(
+async function replaceAsync(
   file: string,
-  value: unknown,
-  beforeRename: () => void = () => {}
+  text: string,
+  options: ReplaceOptions
 ): Promise<void> {
-  await fs.promises.mkdir(path.dirname(file), { recursive: true });
+  await fs.promises.mkdir(path.dirname(file), {
+    recursive: true,
+    ...(options.directoryMode === undefined
+      ? {}
+      : { mode: options.directoryMode }),
+  });
   const temp = temporaryFor(file);
   try {
-    await fs.promises.writeFile(temp, JSON.stringify(value, null, 2), {
-      mode: 0o600,
-      flag: 'wx',
-    });
-    beforeRename();
+    const handle = await fs.promises.open(temp, 'wx', options.mode ?? 0o600);
+    try {
+      await handle.writeFile(text, 'utf8');
+      if (flushes()) await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    options.beforeRename?.();
+    if (options.keepLastGood) await keepLastGoodAsync(file);
     await fs.promises.rename(temp, file);
-    await fs.promises.chmod(file, 0o600);
+    await syncDirectoryAsync(file);
   } finally {
     await fs.promises.rm(temp, { force: true });
   }
+}
+
+/**
+ * The one way main replaces a file it owns: a uniquely named owner-only
+ * sibling, created exclusively, written and synced, renamed over the file,
+ * the directory synced, and the sibling removed if anything fails. A reader
+ * sees the old bytes or the new ones, never a torn write, and a power loss
+ * after this returns cannot leave an empty file under the name. It reads
+ * nothing first; `writeJsonFileAtomic` adds the recovery interlock, and a
+ * store without one (`persisted-state-file.ts`) calls this directly.
+ */
+export function replaceFileAtomic(
+  file: string,
+  text: string,
+  options: AtomicReplaceOptions = {}
+): void {
+  replace(file, text, options);
+}
+
+/** `replaceFileAtomic` for callers that must not block main. */
+export function replaceFileAtomicAsync(
+  file: string,
+  text: string,
+  options: AtomicReplaceOptions = {}
+): Promise<void> {
+  return replaceAsync(file, text, options);
+}
+
+const pretty = (value: unknown) => JSON.stringify(value, null, 2);
+
+/** `replaceFileAtomic` of a document, indented for a human reader. */
+export function replaceJsonFileAtomic(file: string, value: unknown): void {
+  replace(file, pretty(value), {});
+}
+
+export function replaceJsonFileAtomicAsync(
+  file: string,
+  value: unknown
+): Promise<void> {
+  return replaceAsync(file, pretty(value), {});
+}
+
+export interface InterlockedWriteOptions {
+  /**
+   * Keep the document this write replaces as `<file>.last-good`, the copy
+   * recovery restores. The document was read and accepted a moment earlier,
+   * which is what makes it good. Not for a file holding credentials: a
+   * removed credential must not live on in a second file.
+   */
+  keepLastGood?: boolean;
 }
 
 /** Every writer checks disk, including writers whose in-memory cache predates damage. */
 export function writeJsonFileAtomic(
   file: string,
   value: unknown,
-  valid?: (value: unknown) => boolean
+  valid?: JsonValidator,
+  options: InterlockedWriteOptions = {}
 ): void {
   readJsonDocument(file, valid);
-  replaceJsonFileAtomic(file, value);
+  replace(file, pretty(value), options);
+}
+
+/**
+ * Read, change and replace a document under one read. The update sees
+ * exactly the document this call read from disk, or `null` when there is
+ * none; a store that is unreadable, quarantined or unsupported throws before
+ * the update runs, so nothing computed from a stand-in can ever be written.
+ */
+export function updateJsonFileAtomic(
+  file: string,
+  update: (current: unknown | null) => unknown,
+  valid?: JsonValidator,
+  options: InterlockedWriteOptions = {}
+): void {
+  const next = update(readJsonDocument(file, valid));
+  replace(file, pretty(next), options);
 }
 
 /** Workspace checkpoints retain asynchronous I/O and invocation-order serialization. */
@@ -183,7 +436,7 @@ export async function readJsonDocumentAsync(
   file: string
 ): Promise<unknown | null> {
   try {
-    await fs.promises.stat(`${file}.recovery-required`);
+    await fs.promises.stat(markerFor(file));
     throw new JsonStoreRecoveryError(file);
   } catch (error) {
     if (!missing(error)) throw error;
@@ -193,39 +446,34 @@ export async function readJsonDocumentAsync(
     text = await fs.promises.readFile(file, 'utf8');
   } catch (error) {
     if (missing(error)) {
-      if (fs.existsSync(`${file}.recovery-required`))
+      if (fs.existsSync(markerFor(file)))
         throw new JsonStoreRecoveryError(file);
       return null;
     }
     throw error;
   }
-  let value: unknown;
-  try {
-    value = JSON.parse(text);
-  } catch {
-    quarantine(file);
-    throw new JsonStoreRecoveryError(file);
-  }
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    quarantine(file);
-    throw new JsonStoreRecoveryError(file);
-  }
-  return value;
+  return documentOf(file, settle(file, text, jsonObject));
 }
 
 export async function writeJsonFileAtomicAsync(
   file: string,
-  value: unknown
+  value: unknown,
+  options: InterlockedWriteOptions &
+    Pick<AtomicReplaceOptions, 'beforeRename'> = {}
 ): Promise<void> {
   await readJsonDocumentAsync(file);
-  await replaceJsonFileAtomicAsync(file, value, () => {
-    if (fs.existsSync(`${file}.recovery-required`))
-      throw new JsonStoreRecoveryError(file);
+  await replaceAsync(file, pretty(value), {
+    keepLastGood: options.keepLastGood,
+    beforeRename: () => {
+      if (fs.existsSync(markerFor(file)))
+        throw new JsonStoreRecoveryError(file);
+      options.beforeRename?.();
+    },
   });
 }
 
 function recoveryEvidence(file: string): string {
-  const marker = `${file}.recovery-required`;
+  const marker = markerFor(file);
   try {
     const value = JSON.parse(fs.readFileSync(marker, 'utf8')) as {
       recoveryFile?: unknown;
@@ -244,31 +492,115 @@ function recoveryEvidence(file: string): string {
   return marker;
 }
 
-/** Explicit operator recovery only. No preserved evidence is ever removed. */
-export function recoverJsonFile(file: string, action: 'retry' | 'reset'): void {
-  const marker = `${file}.recovery-required`;
+type RestoreSource = 'repaired' | 'last-good';
+
+/** Reads a candidate without side effects: a bad candidate is just not one. */
+function acceptable(candidate: string, valid: JsonValidator): string | null {
+  try {
+    const text = fs.readFileSync(candidate, 'utf8');
+    return valid(JSON.parse(text)) === true ? text : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * What "restore" would bring back: a document the operator put back at the
+ * store's own path wins, since they placed it there; otherwise the last
+ * generation this app saved before the damage.
+ */
+function restoreCandidate(
+  file: string,
+  valid: JsonValidator
+): { source: RestoreSource; text: string } | null {
+  const repaired = acceptable(file, valid);
+  if (repaired !== null) return { source: 'repaired', text: repaired };
+  const lastGood = acceptable(lastGoodFor(file), valid);
+  return lastGood === null ? null : { source: 'last-good', text: lastGood };
+}
+
+export interface JsonStoreRecoveryState {
+  /** Writes are blocked until the operator chooses. */
+  required: boolean;
+  /** A saved copy exists that "restore" would bring back. */
+  canRestore: boolean;
+  /** The set-aside bytes (or what stands in for them), for revealing. */
+  preservedFile?: string;
+}
+
+/** A read with no side effects: asking never quarantines anything. */
+export function jsonStoreRecoveryState(
+  file: string,
+  valid: JsonValidator = jsonObject
+): JsonStoreRecoveryState {
+  if (!fs.existsSync(markerFor(file)))
+    return { required: false, canRestore: false };
+  return {
+    required: true,
+    canRestore: restoreCandidate(file, valid) !== null,
+    preservedFile: recoveryEvidence(file),
+  };
+}
+
+function setAside(file: string, suffix: string): void {
+  const saved = `${file}.${suffix}-${Date.now()}-${randomUUID()}`;
+  try {
+    fs.renameSync(file, saved);
+    fs.chmodSync(saved, 0o600);
+  } catch (error) {
+    if (!missing(error)) throw error;
+  }
+}
+
+/**
+ * A copy of a readable document, kept beside it before a write replaces
+ * something in it that this build could not fully read. Throws when the copy
+ * cannot be made, so the write it guards does not happen.
+ */
+export function keepSupersededCopy(file: string): string {
+  const copy = `${file}.superseded-${Date.now()}-${randomUUID()}`;
+  fs.copyFileSync(file, copy, fs.constants.COPYFILE_EXCL);
+  fs.chmodSync(copy, 0o600);
+  return copy;
+}
+
+export type JsonStoreRecoveryAction = 'restore' | 'fresh';
+
+/**
+ * Explicit operator recovery only, and the only way a quarantine ends. No
+ * preserved bytes are ever removed: `restore` copies the saved document back
+ * and keeps the damaged set-aside; `fresh` moves every remaining copy aside
+ * under `.before-reset-*` so an empty store is what the next read finds.
+ */
+export function recoverJsonFile(
+  file: string,
+  action: JsonStoreRecoveryAction,
+  valid: JsonValidator = jsonObject
+): void {
+  const marker = markerFor(file);
   if (!fs.existsSync(marker))
     throw new Error('This store does not require recovery.');
-  if (action === 'retry') {
-    let value: unknown;
-    try {
-      value = JSON.parse(fs.readFileSync(file, 'utf8'));
-    } catch {
-      throw new JsonStoreRecoveryError(file);
-    }
-    if (!value || typeof value !== 'object' || Array.isArray(value))
-      throw new JsonStoreRecoveryError(file);
-  } else if (action === 'reset') {
-    // A repair attempted since quarantine is evidence too. Preserve it before
-    // making an explicitly authorized fresh store look absent.
-    if (fs.existsSync(file)) {
-      const saved = `${file}.before-reset-${Date.now()}-${randomUUID()}`;
-      fs.renameSync(file, saved);
-      fs.chmodSync(saved, 0o600);
-    }
+  let source: RestoreSource | undefined;
+  if (action === 'restore') {
+    const candidate = restoreCandidate(file, valid);
+    if (!candidate) throw new JsonStoreRecoveryError(file);
+    source = candidate.source;
+    // The marker outlives this write: a crash in between leaves the store
+    // blocked with a valid document in place, and restore can run again.
+    if (source === 'last-good') replace(file, candidate.text, {});
+  } else if (action === 'fresh') {
+    // A repair attempted since quarantine and the last saved generation are
+    // the operator's copies too. Later saves would replace both, so they
+    // move aside before the store is allowed to look absent.
+    setAside(file, 'before-reset');
+    setAside(lastGoodFor(file), 'before-reset');
   } else {
     throw new Error('Invalid store recovery action.');
   }
   fs.unlinkSync(marker);
-  recordDiagnostic('store.recovered', { store: path.basename(file), action });
+  recordDiagnostic('store.recovered', {
+    store: path.basename(file),
+    action,
+    ...(source ? { source } : {}),
+  });
 }

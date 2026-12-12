@@ -1,4 +1,3 @@
-import * as fs from 'fs';
 import * as path from 'path';
 
 import type {
@@ -6,6 +5,11 @@ import type {
   ConfigFileUnreadableCause,
 } from '@exawatt/core/server';
 
+import {
+  recordStoreDiagnostic,
+  replaceFileAtomicAsync,
+  storeErrorCode,
+} from '../atomic-json-file';
 import {
   UnreadableStateWatch,
   jsonStateGrammar,
@@ -45,7 +49,6 @@ export class SessionRecordStore<R extends SessionKeyedRecord> {
   private records = new Map<string, R>();
   private initializePromise: Promise<void> | null = null;
   private operationTail: Promise<void> = Promise.resolve();
-  private temporarySequence = 0;
   private mutationVersion = 0;
   private persistedVersion = 0;
   private unreadable: ConfigFileUnreadableCause | null = null;
@@ -107,9 +110,8 @@ export class SessionRecordStore<R extends SessionKeyedRecord> {
     this.pendingDeletes.clear();
     this.records = disk;
     if (blocked && this.persistedVersion < this.mutationVersion) {
-      await this.persist().catch(error => {
-        console.error(`${this.options.label} checkpoint failed`, error);
-      });
+      // Recorded where it failed (`persist`); the change stays dirty.
+      await this.persist().catch(() => undefined);
     }
   }
 
@@ -167,25 +169,19 @@ export class SessionRecordStore<R extends SessionKeyedRecord> {
     const version = this.mutationVersion;
     const snapshot = { v: 1, [this.options.collection]: this.list() };
     const operation = this.operationTail.then(async () => {
-      await fs.promises.mkdir(path.dirname(this.file), {
-        recursive: true,
-        mode: 0o700,
+      await replaceFileAtomicAsync(this.file, JSON.stringify(snapshot), {
+        directoryMode: 0o700,
       });
-      const temporary = `${this.file}.tmp-${process.pid}-${++this.temporarySequence}`;
-      try {
-        await fs.promises.writeFile(temporary, JSON.stringify(snapshot), {
-          encoding: 'utf8',
-          mode: 0o600,
-        });
-        await fs.promises.chmod(temporary, 0o600);
-        await fs.promises.rename(temporary, this.file);
-        await fs.promises.chmod(this.file, 0o600);
-        this.persistedVersion = Math.max(this.persistedVersion, version);
-      } finally {
-        await fs.promises.rm(temporary, { force: true });
-      }
+      this.persistedVersion = Math.max(this.persistedVersion, version);
     });
-    this.operationTail = operation.catch(() => undefined);
+    // Every failed checkpoint leaves a line, whoever awaits it: the packaged
+    // app keeps no console, and a caller may choose to carry on.
+    this.operationTail = operation.catch(error => {
+      recordStoreDiagnostic('store.write-failed', {
+        store: path.basename(this.file),
+        code: storeErrorCode(error),
+      });
+    });
     return operation;
   }
 }

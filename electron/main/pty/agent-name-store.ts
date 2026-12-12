@@ -113,11 +113,10 @@ export class AgentNameStore extends SessionRecordStore<AgentNameRecord> {
     const answer = records.filter(record =>
       wanted.has(record.durableSessionId)
     );
-    // The names are dealt in memory either way; a failed write stays dirty for
-    // the shutdown checkpoint rather than failing a launch.
-    await persisted.catch(error => {
-      console.error('Agent name checkpoint failed', error);
-    });
+    // The names are dealt in memory either way; a failed write is recorded by
+    // the store and stays dirty for the shutdown checkpoint rather than
+    // failing a launch.
+    await persisted.catch(() => undefined);
     return { records: answer, changed: touched, skipped };
   }
 
@@ -133,9 +132,8 @@ export class AgentNameStore extends SessionRecordStore<AgentNameRecord> {
       Date.now()
     );
     if (!result.ok) return result;
-    await this.commit([result.record]).catch(error => {
-      console.error('Agent name checkpoint failed', error);
-    });
+    // Recorded by the store; the rename holds in memory until it can save.
+    await this.commit([result.record]).catch(() => undefined);
     return result;
   }
 }

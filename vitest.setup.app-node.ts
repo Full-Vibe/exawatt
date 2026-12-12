@@ -62,7 +62,16 @@ const prior = new Map(
 const home = mkdtempSync(join(HOMES, `${process.pid}-`));
 makeHermetic(process.env, home);
 
+// BUG-359: every store write flushes to the device, about 15 ms each on this
+// hardware and far more behind other processes doing the same. A store
+// test's cost must not be the host's disk load, so the flush is off here;
+// `atomic-json-file.test.ts` turns it on to prove it happens.
+const priorStoreSync = process.env.EXAWATT_STORE_SYNC;
+process.env.EXAWATT_STORE_SYNC = 'off';
+
 afterAll(() => {
+  if (priorStoreSync === undefined) delete process.env.EXAWATT_STORE_SYNC;
+  else process.env.EXAWATT_STORE_SYNC = priorStoreSync;
   for (const [key, value] of prior) {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;

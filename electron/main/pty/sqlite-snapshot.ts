@@ -41,6 +41,19 @@ interface Snapshot {
   logState: string;
 }
 
+/**
+ * Every copy lives in a directory named for the process that made it, so the
+ * launch sweep (`store-sweep.ts`) can tell a copy whose owner was force quit
+ * from one a running build is still reading.
+ */
+export const SQLITE_SNAPSHOT_PREFIX = 'exawatt-sqlite-';
+
+/** The pid in a copy directory's name, or null for one made before pids were recorded. */
+export function sqliteSnapshotOwner(name: string): number | null {
+  const owner = /^exawatt-sqlite-(\d+)-/.exec(name);
+  return owner ? Number(owner[1]) : null;
+}
+
 const snapshots = new Map<string, Snapshot>();
 const queues = new Map<string, Promise<void>>();
 let cleanupRegistered = false;
@@ -111,7 +124,7 @@ async function takeSnapshot(
   state: { databaseState: string; logState: string }
 ): Promise<Snapshot> {
   const directory = await fs.promises.mkdtemp(
-    path.join(os.tmpdir(), 'exawatt-sqlite-')
+    path.join(os.tmpdir(), `${SQLITE_SNAPSHOT_PREFIX}${process.pid}-`)
   );
   try {
     const copy = path.join(directory, path.basename(file));

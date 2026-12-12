@@ -106,6 +106,11 @@ interface UnreadableStateNotice {
   label: string;
   /** The cause in a few words, e.g. "permission denied". */
   detail: string;
+  /**
+   * The file was damaged and set aside behind a write interlock: the way out
+   * is a recovery choice made in the app, not a fix to the file.
+   */
+  damaged?: true;
 }
 
 let noticeSink: (notice: UnreadableStateNotice) => void = () => {};
@@ -115,6 +120,18 @@ export function configureUnreadableStateNotice(
   sink: (notice: UnreadableStateNotice) => void
 ): void {
   noticeSink = sink;
+}
+
+const damagedNoticed = new Set<string>();
+
+/**
+ * A damaged store with no screen of its own is shown once per launch through
+ * the same notice an unreadable one uses (BUG-359).
+ */
+export function noticeDamagedState(file: string, label: string): void {
+  if (damagedNoticed.has(file)) return;
+  damagedNoticed.add(file);
+  noticeSink({ file, label, detail: 'damaged', damaged: true });
 }
 
 /**

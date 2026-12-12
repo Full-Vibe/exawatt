@@ -1,6 +1,12 @@
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import {
+  recordStoreDiagnostic,
+  replaceFileAtomicAsync,
+  storeErrorCode,
+} from './atomic-json-file';
+import type { DiagnosticRecorder } from './diagnostics-log';
 
 /**
  * Content-addressed side store for large per-Session artifacts (BUG-031).
@@ -36,6 +42,8 @@ export interface ContentStoreOptions {
    */
   orphanGraceMs?: number;
   now?: () => number;
+  /** Where a failed write is recorded; main's store diagnostics by default. */
+  record?: DiagnosticRecorder;
 }
 
 const DEFAULT_ORPHAN_GRACE_MS = 10 * 60_000;
@@ -52,6 +60,7 @@ export class ContentStore {
   private readonly orphanGraceMs: number;
   private readonly now: () => number;
   private readonly directory: () => string;
+  private readonly record: DiagnosticRecorder;
   private tail: Promise<void> = Promise.resolve();
 
   constructor(options: ContentStoreOptions) {
@@ -60,6 +69,7 @@ export class ContentStore {
     this.maxBytes = options.maxBytes;
     this.orphanGraceMs = options.orphanGraceMs ?? DEFAULT_ORPHAN_GRACE_MS;
     this.now = options.now ?? (() => Date.now());
+    this.record = options.record ?? recordStoreDiagnostic;
   }
 
   /**
@@ -97,21 +107,17 @@ export class ContentStore {
           .readFile(target, 'utf8')
           .catch(() => null);
         if (existing === content) return;
-        await fs.promises.mkdir(path.dirname(target), {
-          recursive: true,
-          mode: 0o700,
+        await replaceFileAtomicAsync(target, content, {
+          directoryMode: 0o700,
         });
-        const temporary = `${target}.tmp-${process.pid}`;
-        try {
-          await fs.promises.writeFile(temporary, content, { mode: 0o600 });
-          await fs.promises.rename(temporary, target);
-        } finally {
-          await fs.promises.rm(temporary, { force: true });
-        }
         await this.enforceBound();
-      } catch {
+      } catch (error) {
         // A side store that cannot be written costs a re-render, never the
         // layout. The layout's reference simply resolves to nothing.
+        this.record('content-store.write-failed', {
+          store: path.basename(this.directory()),
+          code: storeErrorCode(error),
+        });
       }
     });
     await this.tail;
