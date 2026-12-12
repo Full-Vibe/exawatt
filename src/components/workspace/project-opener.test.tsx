@@ -389,6 +389,43 @@ describe('Project opener', () => {
     );
   });
 
+  it('keeps the selected folders and shows a failed import in the review', async () => {
+    vi.mocked(window.electron!.dialog!.openDirectory).mockResolvedValue({
+      status: 'picked',
+      path: '/parent',
+    });
+    vi.mocked(window.electron!.projects!.scanDirectory).mockResolvedValue({
+      ok: true,
+      candidates: [
+        { projectDir: '/parent/a', projectName: 'A', suggested: true },
+        { projectDir: '/parent/b', projectName: 'B', suggested: false },
+      ],
+    });
+    const onImportProjects = vi
+      .fn<(paths: string[]) => Promise<boolean>>()
+      .mockResolvedValue(true)
+      .mockResolvedValueOnce(false);
+    const onOpenChange = vi.fn();
+    renderControlledProjectOpener({
+      workspaceProjects: [],
+      onOpenProject: vi.fn(),
+      onOpenChange,
+      onImportProjects,
+    });
+    fireEvent.click(document.querySelector('[data-project-route="import"]')!);
+    fireEvent.click(await screen.findByRole('checkbox', { checked: false }));
+    const confirm = document.querySelector('[data-project-import-confirm]')!;
+    fireEvent.click(confirm);
+    expect(await screen.findByRole('alert')).toBeVisible();
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(screen.getAllByRole('checkbox', { checked: true })).toHaveLength(2);
+    fireEvent.click(confirm);
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+    expect(onImportProjects).toHaveBeenCalledTimes(2);
+    for (const [paths] of onImportProjects.mock.calls)
+      expect(new Set(paths)).toEqual(new Set(['/parent/a', '/parent/b']));
+  });
+
   it('names its search, Project cards and import review by handle', async () => {
     vi.mocked(window.electron!.dialog!.openDirectory).mockResolvedValue({
       status: 'picked',

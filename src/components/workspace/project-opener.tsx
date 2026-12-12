@@ -445,6 +445,15 @@ export function ProjectOpener({
                 : 'Opening a Project does not start an Agent or shell.'}
             </DialogDescription>
           </DialogHeader>
+          {error && (
+            <p
+              role="alert"
+              className="shrink-0 px-5 pt-3 font-mono text-xs"
+              style={{ color: HUD.red }}
+            >
+              {error}
+            </p>
+          )}
 
           {candidates ? (
             <div
@@ -638,15 +647,6 @@ export function ProjectOpener({
                   >
                     Couldn’t load recent Projects. Browse for a folder or reopen
                     this window.
-                  </p>
-                )}
-                {error && (
-                  <p
-                    role="alert"
-                    className="mt-3 font-mono text-xs"
-                    style={{ color: HUD.red }}
-                  >
-                    {error}
                   </p>
                 )}
               </div>
