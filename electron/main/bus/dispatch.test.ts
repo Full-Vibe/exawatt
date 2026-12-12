@@ -1455,6 +1455,29 @@ describe('a door or a ledger that does not answer (BUG-357)', () => {
     }
   );
 
+  it('never credits a future turn when a turn starts and finishes before the queue answers', async () => {
+    const door = gatedDoor('codex-queue');
+    const { dispatcher, store, live, recorded, turns } = world(sessions, {
+      claude: {
+        agent: { ...door.transport, queuedUntilTurnStart: true },
+        operator: null,
+      },
+    });
+    const sending = send(dispatcher, 'fast turn');
+    await expect.poll(() => door.open.length).toBe(1);
+    live.turnStart('pty-2');
+    live.set('pty-2', 'ready');
+    door.open[0]({ state: 'queued', adapter: 'codex-queue' });
+    expect(deliveryOf(await sending).state).toBe('unknown');
+    expect(recorded).toContainEqual([
+      'bus.queue-turn-uncertain',
+      { adapter: 'codex-queue' },
+    ]);
+    expect(turns).toContain('withdraw pty-2 codex-2');
+    live.turnStart('pty-2');
+    expect(await historyOf(store)).toEqual([['unknown', 'unknown']]);
+  });
+
   it('settles a queue answer after exit as unknown even before registration', async () => {
     const door = gatedDoor('codex-queue');
     const { dispatcher, store, live } = world(sessions, {

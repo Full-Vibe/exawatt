@@ -108,7 +108,9 @@ class FakeProtocol implements CodexDelegationProtocol {
     return this.turns.get(threadId) ?? null;
   }
 
-  async latestSubagentActivity(): Promise<Map<string, CodexSubagentActivity>> {
+  async latestSubagentActivity(
+    _parent: string
+  ): Promise<Map<string, CodexSubagentActivity>> {
     if (this.fail) throw new Error('disconnected');
     return this.activity;
   }
@@ -1374,7 +1376,7 @@ describe('CodexDelegationObserver', () => {
           -32601,
           'method not supported'
         );
-      return new Map([['nested', 'started']]);
+      return new Map<string, CodexSubagentActivity>([['nested', 'started']]);
     };
     await h.observer.pollNow();
     expect(

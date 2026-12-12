@@ -246,6 +246,12 @@ export class BusDispatcher {
    * recipient that has run and then gone idle has taken the message too.
    */
   private awaitingTurn = new Map<string, AwaitingTurn[]>();
+  /** At most one open door per recipient. A turn observed before a queue
+   * acknowledges acceptance cannot be attributed to that message. */
+  private handingToQueue = new Map<
+    string,
+    { ran: boolean; changed: boolean }
+  >();
   private readonly now: () => number;
   private readonly unsubscribe: () => void;
   private readonly deliveryMs: number;
@@ -258,6 +264,17 @@ export class BusDispatcher {
     this.ledgerMs = deps.deadlines?.ledgerMs ?? LEDGER_DEADLINE_MS;
     this.slowHandoverMs = deps.deadlines?.slowHandoverMs ?? SLOW_HANDOVER_MS;
     this.unsubscribe = deps.recipients.subscribe((ptyId, change) => {
+      const pending = this.handingToQueue.get(ptyId);
+      if (pending) {
+        const state = this.deps.recipients.state(ptyId);
+        if (
+          change === 'turn-start' ||
+          state === 'ended' ||
+          (pending.ran && state === 'ready')
+        )
+          pending.changed = true;
+        if (state === 'running') pending.ran = true;
+      }
       if (change === 'turn-start') this.settleAwaiting(ptyId, true);
       else {
         this.settleAwaiting(ptyId, false);
@@ -498,6 +515,11 @@ export class BusDispatcher {
       busTurnInitiator(record.from),
       transport.midTurn ?? 'joins'
     );
+    if (transport.queuedUntilTurnStart)
+      this.handingToQueue.set(target.ptyId, {
+        ran: this.deps.recipients.state(target.ptyId) === 'running',
+        changed: false,
+      });
     const door: Promise<DeliveryResult> = (async () =>
       transport.deliver(record, target, {
         ...this.deps.contextFor(target),
@@ -511,9 +533,16 @@ export class BusDispatcher {
       })
     );
     const answer = await settledWithin(door, this.deliveryMs);
+    const pending = this.handingToQueue.get(target.ptyId);
+    this.handingToQueue.delete(target.ptyId);
     let result: DeliveryResult;
     if (answer.status === 'fulfilled') {
-      result = answer.value;
+      result = this.reconcileQueue(
+        record,
+        recipient,
+        answer.value,
+        pending?.changed ?? false
+      );
     } else {
       // Not delivered and not refused: Exawatt does not know.
       result = {
@@ -533,7 +562,7 @@ export class BusDispatcher {
     // claim dies with it rather than waiting for some later, unrelated turn.
     if (result.state === 'undeliverable' || result.state === 'unknown')
       withdraw?.();
-    await this.answer(record, recipient, result, announced());
+    await this.update(record, target.sessionId, result, announced());
   }
 
   /** A door's answer after its deadline: the recipient's next delivery. */
@@ -546,32 +575,42 @@ export class BusDispatcher {
       adapter: recipient.transport.kind,
       state: result.state,
     });
-    await this.answer(record, recipient, result);
+    // We stopped tracking this handoff at the deadline. A late queue
+    // answer cannot claim an unrelated future turn.
+    const reconciled = this.reconcileQueue(record, recipient, result, true);
+    await this.update(record, recipient.target.sessionId, reconciled);
   }
 
   /** Arm the turn watcher synchronously with the answer. A start or exit
    * during the ledger write must follow this queue event in the log. */
-  private answer(
+  private reconcileQueue(
     record: MessageRecord,
     recipient: Recipient,
     result: DeliveryResult,
-    announce = true
-  ): Promise<void> {
+    ambiguous: boolean
+  ): DeliveryResult {
     const { target, transport } = recipient;
-    if (result.state === 'queued' && transport.queuedUntilTurnStart) {
-      const state = this.deps.recipients.state(target.ptyId);
-      if (state === 'ended') result = this.noTurn(result.adapter);
-      else {
-        const list = this.awaitingTurn.get(target.ptyId) ?? [];
-        list.push({
-          record,
-          sessionId: target.sessionId,
-          ran: state === 'running',
-        });
-        this.awaitingTurn.set(target.ptyId, list);
-      }
+    if (result.state !== 'queued' || !transport.queuedUntilTurnStart)
+      return result;
+    const state = this.deps.recipients.state(target.ptyId);
+    if (state === 'ended') return this.noTurn(result.adapter);
+    if (ambiguous) {
+      this.deps.record('bus.queue-turn-uncertain', { adapter: result.adapter });
+      return {
+        state: 'unknown',
+        reason:
+          'The message was queued, but its turn could not be confirmed. Check the tab before sending again.',
+        adapter: result.adapter,
+      };
     }
-    return this.update(record, target.sessionId, result, announce);
+    const list = this.awaitingTurn.get(target.ptyId) ?? [];
+    list.push({
+      record,
+      sessionId: target.sessionId,
+      ran: state === 'running',
+    });
+    this.awaitingTurn.set(target.ptyId, list);
+    return result;
   }
 
   private noTurn(adapter: string): DeliveryResult {

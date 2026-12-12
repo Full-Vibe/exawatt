@@ -25,7 +25,6 @@ const {
 } = await import('./harness-homes');
 const { CodexConversationAdapter } = await import('./conversation-catalog');
 const { shellQuote } = await import('./login-shell');
-const { sourceEnvironment } = await import('../bus/source-command');
 
 const roots: string[] = [];
 function temporary(prefix: string): string {
@@ -285,19 +284,6 @@ describe('a login shell that cannot answer', () => {
         void events.push({ event, fields }),
     };
   }
-
-  it('resolves a custom Claude socket home on the next bus send after a failed first probe', async () => {
-    const cwd = temporary('exawatt-bus-project-');
-    const file = path.join(temporary('exawatt-bus-shell-'), 'sh');
-    shell.path = file;
-    fs.writeFileSync(file, '#!/bin/sh\nexit 127\n', { mode: 0o755 });
-    vi.stubEnv('CLAUDE_CONFIG_DIR', undefined);
-    expect((await sourceEnvironment(cwd)).CLAUDE_CONFIG_DIR).toBeUndefined();
-    loginShell({ CLAUDE_CONFIG_DIR: '/login/recovered' }, { at: file });
-    expect((await sourceEnvironment(cwd)).CLAUDE_CONFIG_DIR).toBe(
-      '/login/recovered'
-    );
-  });
 
   it('keeps the previous answer when a probe misses its deadline, and says so once', async () => {
     const log = recorder();

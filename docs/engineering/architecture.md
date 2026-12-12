@@ -1205,8 +1205,9 @@ the delivery reads `unknown`, the recipient's line moves on to the next
 message, and what the door says later is logged as the next delivery change.
 The dispatcher rechecks the recipient after waiting in line and before
 typing. It never presses Enter into a question that opened during the paste.
-A queued answer arms the turn watcher before its delivery update reaches
-disk. Ledger calls have a 10 s deadline. A file with stalled I/O refuses
+The dispatcher watches turns from handoff. A turn that races the queue
+acknowledgment leaves the message unconfirmed. A turn after acknowledgment
+counts even while the delivery update is still being written. Ledger calls have a 10 s deadline. A file with stalled I/O refuses
 new work until that operation settles. A failed prune cannot undo an append
 and blocks growth until maintenance succeeds. Ledger and deadline failures
 are `bus.*` lines in `logs/main.jsonl`. As the

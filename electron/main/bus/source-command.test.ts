@@ -1,6 +1,32 @@
 import { execFileSync } from 'child_process';
-import { describe, expect, it } from 'vitest';
-import { sourceCommandLine } from './source-command';
+import { describe, expect, it, vi } from 'vitest';
+import { runLoginShell } from '../pty/login-shell';
+import { sourceCommandLine, sourceEnvironment } from './source-command';
+
+vi.mock('../pty/login-shell', async importOriginal => ({
+  ...(await importOriginal<typeof import('../pty/login-shell')>()),
+  defaultShell: async () => '/bin/sh',
+  runLoginShell: vi.fn(),
+}));
+
+it('resolves a custom socket home on the next send after the login probe times out', async () => {
+  vi.mocked(runLoginShell)
+    .mockResolvedValueOnce({ kind: 'timed-out' })
+    .mockResolvedValueOnce({
+      kind: 'exited',
+      exitCode: 0,
+      stderr: '',
+      stdout:
+        '\0EXAWATT_LOGIN_ENVIRONMENT\0CLAUDE_CONFIG_DIR=/login/recovered\0',
+    });
+  const cwd = '/work/bus';
+  expect((await sourceEnvironment(cwd)).CLAUDE_CONFIG_DIR).toBe(
+    process.env.CLAUDE_CONFIG_DIR
+  );
+  expect((await sourceEnvironment(cwd)).CLAUDE_CONFIG_DIR).toBe(
+    '/login/recovered'
+  );
+});
 
 describe('sourceCommandLine', () => {
   it('quotes literals and carries free text in the environment, unaltered by any shell', () => {
