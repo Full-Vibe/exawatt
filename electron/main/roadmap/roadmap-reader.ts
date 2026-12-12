@@ -46,8 +46,14 @@ function assertValidProjectDir(projectDir: string): void {
  * at is its own answer (BUG-364): it may be the roadmap, so it is never
  * skipped in favour of a later candidate, and never "this Project has none".
  */
-export type RoadmapDiscovery =
-  | { status: 'found'; path: string }
+type RoadmapDiscovery =
+  | {
+      status: 'found';
+      path: string;
+      candidate: string;
+      size: number;
+      mtimeMs: number;
+    }
   | { status: 'none' }
   | { status: 'unreadable'; path: string; candidate: string; code: string };
 
@@ -70,7 +76,14 @@ export async function discoverRoadmapPath(
         code: stat.code,
       };
     }
-    if (stat.value.isFile) return { status: 'found', path: resolved };
+    if (stat.value.isFile)
+      return {
+        status: 'found',
+        path: resolved,
+        candidate,
+        size: stat.value.size,
+        mtimeMs: stat.value.mtimeMs,
+      };
   }
   return { status: 'none' };
 }
@@ -78,42 +91,34 @@ export async function discoverRoadmapPath(
 export async function readRoadmap(
   projectDir: string
 ): Promise<RoadmapReadResult> {
-  assertValidProjectDir(projectDir);
-  const root = path.resolve(projectDir);
-  for (const candidate of ROADMAP_DISCOVERY_ORDER) {
-    const resolved = path.resolve(root, candidate);
-    if (!resolved.startsWith(root + path.sep)) continue;
-    const stat = await statPath(resolved);
-    if (stat.status === 'missing') continue;
-    if (stat.status === 'unreadable') {
-      // A failed read, never "no roadmap": the lens must not go quiet over a
-      // file that is there.
-      return {
-        status: 'error',
-        error: `${candidate} could not be read (${stat.code})`,
-      };
-    }
-    if (!stat.value.isFile) continue;
-    if (stat.value.size > MAX_ROADMAP_BYTES) {
-      return {
-        status: 'error',
-        error: `${candidate} exceeds the ${MAX_ROADMAP_BYTES / (1024 * 1024)} MiB roadmap limit`,
-      };
-    }
-    try {
-      const text = await fs.promises.readFile(resolved, 'utf8');
-      return {
-        status: 'ok',
-        file: candidate,
-        text,
-        mtimeMs: stat.value.mtimeMs,
-      };
-    } catch (err) {
-      return {
-        status: 'error',
-        error: err instanceof Error ? err.message : String(err),
-      };
-    }
+  const found = await discoverRoadmapPath(projectDir);
+  if (found.status === 'none') {
+    return { status: 'none', checked: [...ROADMAP_DISCOVERY_ORDER] };
   }
-  return { status: 'none', checked: [...ROADMAP_DISCOVERY_ORDER] };
+  if (found.status === 'unreadable') {
+    return {
+      status: 'error',
+      error: `${found.candidate} could not be read (${found.code})`,
+    };
+  }
+  if (found.size > MAX_ROADMAP_BYTES) {
+    return {
+      status: 'error',
+      error: `${found.candidate} exceeds the ${MAX_ROADMAP_BYTES / (1024 * 1024)} MiB roadmap limit`,
+    };
+  }
+  try {
+    const text = await fs.promises.readFile(found.path, 'utf8');
+    return {
+      status: 'ok',
+      file: found.candidate,
+      text,
+      mtimeMs: found.mtimeMs,
+    };
+  } catch (err) {
+    return {
+      status: 'error',
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 }

@@ -55,7 +55,7 @@ describe('roadmap discovery and read', () => {
       file: 'docs/engineering/roadmap.md',
       text: '# Plan\n',
     });
-    expect(await discoverRoadmapPath(project)).toEqual({
+    expect(await discoverRoadmapPath(project)).toMatchObject({
       status: 'found',
       path: file,
     });

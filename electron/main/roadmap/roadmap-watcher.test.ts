@@ -145,7 +145,7 @@ describe('roadmap watching', () => {
       ).toEqual(['/project']);
     });
 
-    it('stays put, and says nothing, when the roadmap is where it was', async () => {
+    it('reopens a replaced parent even when discovery finds the same pathname', async () => {
       vi.useFakeTimers();
       const opened = await watching();
 
@@ -154,9 +154,13 @@ describe('roadmap watching', () => {
       releaseDiscovery({ status: 'found', path: roadmap });
       await vi.advanceTimersByTimeAsync(0);
 
-      expect(broadcasts.sent).toEqual([]);
-      expect(opened).toHaveLength(1);
-      expect(opened[0]!.closed).toBe(false);
+      expect(broadcasts.sent).toHaveLength(1);
+      expect(opened).toHaveLength(2);
+      expect(opened[0]!.closed).toBe(true);
+      expect(opened[1]!.closed).toBe(false);
+      opened[1]!.change!('change', 'roadmap.md');
+      await vi.advanceTimersByTimeAsync(250);
+      expect(broadcasts.sent).toHaveLength(2);
     });
 
     it('still ignores a file that is neither the roadmap nor the directory', async () => {

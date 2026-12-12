@@ -230,7 +230,7 @@ export type DeviceCredentialRead =
   | { state: 'absent'; identity: OCDeviceKeypair | null }
   | { state: 'unreadable'; reason: DeviceCredentialUnreadableReason };
 
-export type DeviceCredentialUnreadableReason =
+type DeviceCredentialUnreadableReason =
   /** The OS is not offering decryption right now. */
   | 'encryption-unavailable'
   /** The OS refused to decrypt what is stored. */

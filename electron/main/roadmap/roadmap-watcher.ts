@@ -15,7 +15,7 @@ import { broadcastToWindows } from '../window-broadcast';
  * An event about the watched directory ITSELF (deleted, replaced, a child
  * added or removed) is not dropped: the roadmap may have gone with it or
  * moved to another candidate, so discovery runs again and the watch moves
- * if the answer changed (BUG-364). Before, a watch whose directory was
+ * even if the replacement has the same path (BUG-364). Before, a watch whose directory was
  * deleted stayed on the dead path and never saw the roadmap come back
  * anywhere else.
  */
@@ -84,38 +84,23 @@ export async function watchRoadmap(projectDir: string): Promise<void> {
     return; // directory vanished; focus-refresh remains the fallback
   }
   entry.watcher = watcher;
-  /** A roadmap file changed since the timer was armed, not only the
-   *  directory around it. */
-  let roadmapTouched = false;
-  const reanchor = () => {
-    unwatchRoadmap(key);
-    void watchRoadmap(key);
-  };
+  let directoryTouched = false;
   watcher.on('change', (_event, filename) => {
+    if (!current()) return;
     const name = filename?.toString().toLowerCase();
-    const aboutRoadmap = !name || relevant.has(name);
-    if (!aboutRoadmap && name !== own) return;
-    if (aboutRoadmap) roadmapTouched = true;
+    if (name && !relevant.has(name) && name !== own) return;
+    // The pathname may be unchanged but the watched inode gone. Keep this
+    // signal even if a file event arrives in the same debounce window.
+    if (!name || name === own) directoryTouched = true;
     if (entry.timer) clearTimeout(entry.timer);
     entry.timer = setTimeout(() => {
       entry.timer = null;
-      if (roadmapTouched) {
-        roadmapTouched = false;
-        broadcast(key);
-        // the discovered file may have appeared/disappeared — re-anchor
-        if (!file || !fs.existsSync(file)) reanchor();
-        return;
+      if (!current()) return;
+      broadcast(key);
+      if (directoryTouched || !file || !fs.existsSync(file)) {
+        unwatchRoadmap(key);
+        void watchRoadmap(key);
       }
-      // Only the directory itself changed. That says something about the
-      // roadmap only if discovery now answers differently.
-      void anchorOf(key).then(
-        now => {
-          if (!current() || now === file) return;
-          broadcast(key);
-          reanchor();
-        },
-        () => undefined
-      );
     }, DEBOUNCE_MS);
   });
   watcher.on('error', () => {

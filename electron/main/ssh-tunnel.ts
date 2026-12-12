@@ -56,7 +56,7 @@ export interface SshTunnelFailure {
   evidence?: SshFailureEvidence;
 }
 
-export interface SshFailureEvidence {
+interface SshFailureEvidence {
   /** `ssh` said something no pattern matched, said nothing, or never ran. */
   origin: 'stderr-unmatched' | 'stderr-empty' | 'child-error';
   // No excerpt. Even common dictionary words can be SSH aliases.

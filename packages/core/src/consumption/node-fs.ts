@@ -33,7 +33,7 @@ const DEFAULT_MAX_FILES = 20_000;
  * and this process could not see it (permissions, too many open files, an I/O
  * error, a volume that went away), so a caller must not treat it as empty.
  */
-export type PathRead<T> =
+type PathRead<T> =
   | { status: 'ok'; value: T }
   | { status: 'missing' }
   | { status: 'unreadable'; code: string };

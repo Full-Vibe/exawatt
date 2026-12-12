@@ -21,7 +21,4 @@ export {
   listDirectory,
   statPath,
 } from './consumption/node-fs';
-export type {
-  NodeConsumptionFsOptions,
-  PathRead,
-} from './consumption/node-fs';
+export type { NodeConsumptionFsOptions } from './consumption/node-fs';
