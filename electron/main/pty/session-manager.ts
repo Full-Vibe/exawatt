@@ -1557,7 +1557,8 @@ export class PtySessionManager extends EventEmitter {
     // Only validation may skip a name. The renderer retries operational failures.
     try {
       if (!this.agentNames) throw new Error('Agent names are unavailable');
-      const { records, changed, skipped } = await this.agentNames.ensure(requests);
+      const { records, changed, skipped } =
+        await this.agentNames.ensure(requests);
       this.applyAgentNames(changed);
       return { records, skipped };
     } catch (error) {
@@ -2179,10 +2180,7 @@ export class PtySessionManager extends EventEmitter {
     // is not repaired over.
     const saved = await this.identities?.readForReconciliation();
     const durable = new Map(
-      (saved ?? []).map(record => [
-        record.durableSessionId,
-        record,
-      ])
+      (saved ?? []).map(record => [record.durableSessionId, record])
     );
     const repaired = await reconcilePersistedResumeIdentities(hints, durable);
     for (const identity of repaired) {

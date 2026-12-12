@@ -30,9 +30,14 @@ import {
   checkpointWorkspaceHarnessIdentities,
   configureWorkspaceSaves,
   loadWorkspace,
+  loadWorkspaceForReap,
   saveWorkspace,
   recoverWorkspace,
 } from './workspace-store';
+import {
+  ClosedSessionLedger,
+  layoutSessionIds,
+} from './pty/closed-session-ledger';
 import { hydrateGoalVisual, setGoalVisualStore } from './goal-visual-store';
 
 const DATA_URL_A = `data:image/jpeg;base64,${'QUJD'.repeat(40_000)}`;
@@ -356,6 +361,64 @@ describe('main owns the last handed-off workspace even after unmount', () => {
       }
     }
   );
+
+  it('defers history deletion until an unreadable or pending layout is resolved', async () => {
+    vi.useFakeTimers();
+    const health = configureWorkspaceSaves({
+      record: vi.fn(),
+      onChange: vi.fn(),
+      onSaved: vi.fn(),
+    });
+    const purge = vi
+      .fn<(id: string) => Promise<void>>()
+      .mockResolvedValue(undefined);
+    let now = 10;
+    const ledger = new ClosedSessionLedger(
+      path.join(electronState.userData, 'closed-sessions.json'),
+      purge,
+      () => now,
+      1,
+      {
+        openSessionIds: async () =>
+          layoutSessionIds(await loadWorkspaceForReap()),
+      }
+    );
+    try {
+      ledger.add({
+        durableSessionId: 'd',
+        title: 'A',
+        goal: null,
+        harness: 'codex',
+        cwd: '/a',
+        projectDir: '/a',
+        projectName: 'a',
+        harnessSessionId: null,
+        initialTask: null,
+      });
+      now += 2;
+      fs.mkdirSync(layoutFile());
+      await expect(ledger.reap()).rejects.toThrow();
+      const pending = { v: 7, projects: [] };
+      await expect(saveWorkspace(pending)).rejects.toThrow();
+      await expect(ledger.reap()).rejects.toThrow();
+
+      // The new layout dropped the tab but has yet to reach disk. A crash
+      // now would still restore A, whose history the ledger must keep.
+      fs.rmdirSync(layoutFile());
+      fs.writeFileSync(layoutFile(), JSON.stringify(layout('A')));
+      expect(await loadWorkspace()).toEqual(pending);
+      await expect(ledger.reap()).rejects.toThrow();
+      expect(ledger.list()).toHaveLength(1);
+      expect(purge).not.toHaveBeenCalled();
+
+      await checkpointWorkspaceHarnessIdentities(new Map());
+      expect(await ledger.reap()).toBe(1);
+      expect(purge).toHaveBeenCalledWith('d');
+    } finally {
+      health.reset();
+      vi.useRealTimers();
+    }
+  });
 
   it('a cancelled identity checkpoint cannot poison the next retry', async () => {
     vi.useFakeTimers();

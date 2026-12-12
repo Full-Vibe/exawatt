@@ -81,9 +81,6 @@ const KNOWN_FALLBACKS: Record<string, { why: string; count?: number }> = {
   'atomic-json-file.ts:recoveryEvidence': {
     why: 'a damaged recovery marker still blocks writes, and the marker itself is revealed as the evidence',
   },
-  'installed-build.ts:report': {
-    why: 'no update banner until the installed-build state can be read; it is polled again',
-  },
   'ssh-alias-candidates.ts:readTextFile': {
     why: 'alias suggestions only; the operator can still type any alias, and Connect reads the real config through ssh',
   },

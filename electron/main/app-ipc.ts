@@ -14,6 +14,7 @@ import type { AuthDiagnosticRecorder } from './auth-diagnostics';
 import {
   boundDiagnosticRecorder,
   boundDiagnosticRecorderPerEvent,
+  diagnosticsLogHealth,
   type DiagnosticRecorder,
 } from './diagnostics-log';
 import { readOrCreatePseudonymKey } from './diagnostics-pseudonyms';
@@ -632,6 +633,7 @@ export function registerMainChannels(deps: {
             appVersion: electron.app.getVersion(),
             packaged: electron.app.isPackaged,
             installPath: electron.app.getAppPath(),
+            logWriteHealth: diagnosticsLogHealth,
             logDirectory: path.join(electron.app.getPath('userData'), 'logs'),
             updateStatus: runtime.currentUpdateStatus(),
             liveSessions: runtime.liveSessionCount(),

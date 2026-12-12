@@ -149,6 +149,7 @@ export const BRIDGE_CHANNEL_CLASS = {
   'dialog:pathExists': 'read',
 
   'feedback:set-authenticated': 'write',
+  'feedback:record-delivery': 'write',
   'feedback:capture-screenshot': 'probe',
 
   // Synchronous: validates the map and rebuilds the menu.
@@ -158,6 +159,7 @@ export const BRIDGE_CHANNEL_CLASS = {
   // Derives the publication from the usage scan's samples; no command.
   'operator-stats:plan': 'probe',
   'operator-stats:record': 'write',
+  'operator-stats:account-failed': 'write',
 
   // `snapshot` and `refresh` can read every grant from the system.
   // `ensure` raises the system prompt without waiting for
@@ -268,9 +270,9 @@ export const BRIDGE_CHANNEL_CLASS = {
   'workspace:load': 'read',
   'workspace:save': 'write',
   'workspace:recovery': 'read',
-  'workspace:storage-recovery': 'read',
-  'workspace:retry-recovery': 'write',
-  'workspace:reveal-recovery': 'write',
+  'storage:health': 'read',
+  'storage:recover': 'write',
+  'storage:reveal': 'write',
 } as const satisfies BridgeChannelClasses;
 
 /** Spelled as `bridgeTimeoutMessage` in the contract spells it; the type

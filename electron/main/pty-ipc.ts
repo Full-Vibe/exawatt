@@ -61,6 +61,7 @@ import {
 import { createWorktree, expandTilde } from './pty/project-resolve';
 import {
   loadWorkspace,
+  loadWorkspaceForReap,
   saveWorkspace,
   setWorkspaceSessionMetadataSource,
   recoverWorkspace,
@@ -257,7 +258,7 @@ export function registerPtyIPC(
     undefined,
     undefined,
     {
-      openSessionIds: async () => layoutSessionIds(await loadWorkspace()),
+      openSessionIds: async () => layoutSessionIds(await loadWorkspaceForReap()),
       record: diagnostics,
     }
   );

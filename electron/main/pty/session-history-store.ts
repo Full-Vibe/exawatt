@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { describeUnreadableConfig } from '@exawatt/core/server';
-import { setAsideDamagedFile } from '../atomic-json-file';
+import { replaceFileAtomicAsync, setAsideDamagedFile } from '../atomic-json-file';
 import type { DiagnosticRecorder } from '../diagnostics-log';
 import { sessionFailureCode } from './session-failure-code';
 import { jsonStateGrammar, readPersistedState } from '../persisted-state-file';
@@ -194,7 +194,6 @@ export class SessionHistoryStore {
   private timer: NodeJS.Timeout | null = null;
   private timerDueAt = 0;
   private readonly operationTails = new Map<string, Promise<void>>();
-  private temporarySequence = 0;
 
   constructor(
     private readonly root: string,
@@ -834,25 +833,16 @@ export class SessionHistoryStore {
       updatedAt: entry.updatedAt,
     };
     const destination = this.file(id);
-    const temporary = `${destination}.tmp-${process.pid}-${++this.temporarySequence}`;
-    try {
-      await fs.promises.writeFile(temporary, JSON.stringify(record), {
-        encoding: 'utf8',
-        mode: 0o600,
-      });
-      await fs.promises.chmod(temporary, 0o600);
-      await fs.promises.rename(temporary, destination);
-      await fs.promises.chmod(destination, 0o600);
-      await fs.promises.rm(this.journal(id), { force: true });
-      this.journalBytes.set(id, 0);
-      this.persisted.set(id, {
-        cursor,
-        length: text.length,
-        updatedAt: entry.updatedAt,
-        tail: detach(text.slice(Math.max(0, text.length - CONTINUITY_TAIL))),
-      });
-    } finally {
-      await fs.promises.rm(temporary, { force: true });
-    }
+    await replaceFileAtomicAsync(destination, JSON.stringify(record), {
+      directoryMode: 0o700,
+    });
+    await fs.promises.rm(this.journal(id), { force: true });
+    this.journalBytes.set(id, 0);
+    this.persisted.set(id, {
+      cursor,
+      length: text.length,
+      updatedAt: entry.updatedAt,
+      tail: detach(text.slice(Math.max(0, text.length - CONTINUITY_TAIL))),
+    });
   }
 }

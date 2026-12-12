@@ -262,6 +262,10 @@ export class WorkspaceSaveHealth {
     return this.streak ? { ...this.streak } : null;
   }
 
+  hasPendingSave(): boolean {
+    return this.pending !== null;
+  }
+
   /** Remounts and main's checkpoints start from the newest unsaved layout. */
   pendingLayout(): unknown | undefined {
     return structuredClone(this.pending?.state);
@@ -498,6 +502,19 @@ export function workspaceFile(): string {
 function store(): WorkspaceStore {
   defaultStore ??= new WorkspaceStore(workspaceFile());
   return defaultStore;
+}
+
+/**
+ * Deleting history requires a readable, committed layout (BUG-358).
+ * A remount can use a pending layout, but it cannot authorize a purge:
+ * either the disk or the pending layout could still contain the tab.
+ * Check after the serialized read to catch a save arriving during it.
+ */
+export async function loadWorkspaceForReap(): Promise<unknown | null> {
+  const saved = await store().load();
+  if (saveHealth?.hasPendingSave())
+    throw new Error('Workspace changes are still waiting to be saved.');
+  return saved;
 }
 
 /**
