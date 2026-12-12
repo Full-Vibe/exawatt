@@ -115,6 +115,7 @@ describe('the channel class table', () => {
     main({});
     const settled = vi.fn();
     void bridge.dialog.openDirectory('Open').then(settled, settled);
+    void bridge.app.moveToApplications().then(settled, settled);
     expect(vi.getTimerCount()).toBe(0);
     await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
     expect(settled).not.toHaveBeenCalled();
@@ -153,7 +154,7 @@ describe("preload's deadline", () => {
       ];
     const settled = vi.fn();
     const call = bridge.workspace.load();
-    call.then(settled, settled);
+    void call.then(settled, settled);
 
     await vi.advanceTimersByTimeAsync(deadlineMs - 1);
     expect(settled).not.toHaveBeenCalled();
@@ -182,12 +183,64 @@ describe("preload's deadline", () => {
     await vi.advanceTimersByTimeAsync(deadlineMs);
     await call;
     expect(reports()).toEqual([
-      ['app:bridge-unanswered', { channel: 'pty:create', deadlineMs }],
+      [
+        'app:bridge-unanswered',
+        { channel: 'pty:create', deadlineMs, at: Date.now(), suppressed: 0 },
+      ],
     ]);
     // The report is unanswered too; it must not start a chain of reports.
     await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
     expect(reports()).toHaveLength(1);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('gives a call a fresh wait after suspension and takes its answer exactly once', async () => {
+    const { bridge, preload } = await loadPreload();
+    const deadline = preload.BRIDGE_CLASS_DEADLINE_MS.read;
+    let reply!: () => void;
+    main({
+      'workspace:load': () =>
+        new Promise(resolve => {
+          reply = () => resolve({ projects: [] });
+        }),
+    });
+    const call = bridge.workspace.load();
+    vi.setSystemTime(Date.now() + 60 * 60_000);
+    await vi.advanceTimersByTimeAsync(deadline);
+    expect(reports()).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(1);
+    reply();
+    await expect(call).resolves.toEqual({ projects: [] });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('still ends the call after repeated suspensions', async () => {
+    const { bridge, preload } = await loadPreload();
+    main({});
+    const deadline = preload.BRIDGE_CLASS_DEADLINE_MS.read;
+    const call = bridge.workspace.load().catch(readBridgeTimeout);
+    for (let cycle = 0; cycle < 10 && vi.getTimerCount(); cycle++) {
+      vi.setSystemTime(Date.now() + 60 * 60_000);
+      await vi.advanceTimersByTimeAsync(deadline);
+    }
+    expect(vi.getTimerCount()).toBe(0);
+    await expect(call).resolves.toEqual({
+      channel: 'workspace:load',
+      deadlineMs: deadline,
+    });
+    expect(reports()).toHaveLength(1);
+  });
+
+  it('a broken report cannot hold a timeout or turn it into a failure', async () => {
+    const { bridge } = await loadPreload();
+    main({
+      'app:bridge-unanswered': () => {
+        throw new Error('no channel');
+      },
+    });
+    const call = bridge.pty.list().catch(readBridgeTimeout);
+    await vi.runAllTimersAsync();
+    await expect(call).resolves.toMatchObject({ channel: 'pty:list' });
   });
 
   it('drops an answer that arrives after the deadline, quietly', async () => {
@@ -211,8 +264,8 @@ describe("preload's deadline", () => {
     expect(settled.mock.calls).toEqual([['rejected']]);
   });
 
-  it('caps the reports in flight to a main that answers nothing', async () => {
-    const { bridge } = await loadPreload();
+  it('limits the burst when main stops answering, then counts withheld reports on recovery', async () => {
+    const { bridge, preload } = await loadPreload();
     main({});
     const calls = Array.from({ length: 30 }, () =>
       bridge.pty.list().catch(e => e)
@@ -221,7 +274,19 @@ describe("preload's deadline", () => {
     const errors = await Promise.all(calls);
     expect(errors.every(error => readBridgeTimeout(error) !== null)).toBe(true);
     expect(reports().length).toBeGreaterThan(0);
-    expect(reports().length).toBeLessThan(30);
+    const sent = reports().length;
+    expect(sent).toBeLessThan(calls.length);
+
+    // Even if none of the original reports ever settles, they cannot
+    // permanently silence the next deadline.
+    await vi.advanceTimersByTimeAsync(preload.BRIDGE_CLASS_DEADLINE_MS.write);
+    const retry = bridge.pty.list().catch(readBridgeTimeout);
+    await vi.runAllTimersAsync();
+    await retry;
+    expect(reports()).toHaveLength(sent + 1);
+    expect(reports()[sent][1]).toMatchObject({
+      suppressed: calls.length - sent,
+    });
   });
 
   it('reports again once main answered the earlier reports', async () => {

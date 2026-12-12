@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { RenderErrorReport } from '@exawatt/core/desktop-bridge';
+import type { BridgeFailureReport } from '@exawatt/core/desktop-bridge';
 import {
   installBridgeDouble,
   removeBridgeDouble,
@@ -10,11 +10,13 @@ import { callBridge } from './call-bridge';
 function bridge(
   spec: Omit<Parameters<typeof installBridgeDouble>[0], 'app'> = {}
 ) {
-  const reports: RenderErrorReport[] = [];
+  const reports: BridgeFailureReport[] = [];
+  const renderError = vi.fn(async () => undefined);
   installBridgeDouble({
     ...spec,
     app: {
-      reportRenderError: async report => {
+      reportRenderError: renderError,
+      reportBridgeFailure: async report => {
         reports.push(report);
       },
     },
@@ -51,9 +53,8 @@ describe('callBridge', () => {
       error: refusal,
       message: 'This Session already has an operation in progress.',
     });
-    expect(reports).toHaveLength(1);
-    expect(reports[0]).toMatchObject({ kind: 'error', source: 'bridge' });
-    expect(reports[0].message).toContain('pty.closeSession');
+    expect(reports).toEqual([{ label: 'pty.closeSession' }]);
+    expect(window.electron!.app.reportRenderError).not.toHaveBeenCalled();
   });
 
   it('maps a call main never answers to unanswered, never to failed or to an empty answer', async () => {
@@ -75,16 +76,15 @@ describe('callBridge', () => {
       status: 'unanswered',
       timeout: { channel: 'pty:close-session', deadlineMs: 2_000 },
     });
-    expect(reports).toHaveLength(1);
-    expect(reports[0].message).toContain('pty.closeSession');
-    expect(reports[0].message).toContain('pty:close-session');
+    expect(reports).toEqual([]);
+    expect(window.electron!.app.reportRenderError).not.toHaveBeenCalled();
   });
 
   it('keeps what the call was given out of the report', async () => {
     const reports = bridge({
       pty: {
         copyText: (text: string) =>
-          Promise.reject(new Error(`cannot copy ${typeof text}`)),
+          Promise.reject(new Error(`cannot copy ${text}`)),
       },
     });
     await callBridge('pty.copyText', () =>
@@ -103,10 +103,19 @@ describe('callBridge', () => {
     expect(reports).toHaveLength(1);
   });
 
+  it('classifies an unreadable rejection without rejecting the caller', async () => {
+    const reports = bridge();
+    const unreadable = Object.create(null);
+    await expect(
+      callBridge('pty.list', () => Promise.reject(unreadable))
+    ).resolves.toMatchObject({ status: 'failed' });
+    expect(reports).toEqual([{ label: 'pty.list' }]);
+  });
+
   it('still answers when the report cannot be made', async () => {
     installBridgeDouble({
       app: {
-        reportRenderError: () => {
+        reportBridgeFailure: () => {
           throw new Error('no log');
         },
       },

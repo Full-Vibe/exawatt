@@ -15,7 +15,7 @@ vi.mock('electron', () => ({
 import {
   handleTrusted,
   setTrustedRendererOrigin,
-  trustedHandlersInFlight,
+  trustedChannelActivity,
 } from './ipc-security';
 
 const ORIGIN = 'http://127.0.0.1:3000';
@@ -27,14 +27,45 @@ const trusted = { senderFrame: { url: `${ORIGIN}/workspace` } };
  * on every way a handler can end, or one failure would read as a hold for
  * the rest of the run.
  */
-describe('trustedHandlersInFlight', () => {
+describe('trustedChannelActivity', () => {
   beforeEach(() => {
     handlers.clear();
     setTrustedRendererOrigin(ORIGIN);
   });
 
   it('answers null for a name main handles nothing under', () => {
-    expect(trustedHandlersInFlight('text the page made up')).toBeNull();
+    expect(trustedChannelActivity('text the page made up')).toBeNull();
+  });
+
+  it('records the latest start and latest settlement independently of the outstanding count', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(100);
+      let finish!: () => void;
+      handleTrusted(
+        'pty:list',
+        () =>
+          new Promise(resolve => {
+            finish = () => resolve([]);
+          })
+      );
+      const call = handlers.get('pty:list')!(trusted);
+      expect(trustedChannelActivity('pty:list')).toEqual({
+        inFlight: 1,
+        lastStartedAt: 100,
+        lastSettledAt: null,
+      });
+      vi.setSystemTime(200);
+      finish();
+      await call;
+      expect(trustedChannelActivity('pty:list')).toEqual({
+        inFlight: 0,
+        lastStartedAt: 100,
+        lastSettledAt: 200,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('counts a handler until its promise settles, however it settles', async () => {
@@ -49,20 +80,20 @@ describe('trustedHandlersInFlight', () => {
           pending.push({ resolve, reject });
         })
     );
-    expect(trustedHandlersInFlight('workspace:load')).toBe(0);
+    expect(trustedChannelActivity('workspace:load')?.inFlight).toBe(0);
 
     const invoke = handlers.get('workspace:load')!;
     const first = invoke(trusted) as Promise<unknown>;
     const second = invoke(trusted) as Promise<unknown>;
-    expect(trustedHandlersInFlight('workspace:load')).toBe(2);
+    expect(trustedChannelActivity('workspace:load')?.inFlight).toBe(2);
 
     pending[0].resolve({});
     await first;
-    expect(trustedHandlersInFlight('workspace:load')).toBe(1);
+    expect(trustedChannelActivity('workspace:load')?.inFlight).toBe(1);
 
     pending[1].reject(new Error('disk'));
     await expect(second).rejects.toThrow('disk');
-    expect(trustedHandlersInFlight('workspace:load')).toBe(0);
+    expect(trustedChannelActivity('workspace:load')?.inFlight).toBe(0);
   });
 
   it('counts nothing for a handler that answered or threw at once', () => {
@@ -72,8 +103,8 @@ describe('trustedHandlersInFlight', () => {
     });
     handlers.get('pty:list')!(trusted);
     expect(() => handlers.get('pty:kill')!(trusted, 'pty-1')).toThrow('gone');
-    expect(trustedHandlersInFlight('pty:list')).toBe(0);
-    expect(trustedHandlersInFlight('pty:kill')).toBe(0);
+    expect(trustedChannelActivity('pty:list')?.inFlight).toBe(0);
+    expect(trustedChannelActivity('pty:kill')?.inFlight).toBe(0);
   });
 
   it('counts nothing for a sender it refused', () => {
@@ -81,6 +112,6 @@ describe('trustedHandlersInFlight', () => {
     expect(() =>
       handlers.get('pty:list')!({ senderFrame: { url: 'https://evil.test/' } })
     ).toThrow('untrusted origin');
-    expect(trustedHandlersInFlight('pty:list')).toBe(0);
+    expect(trustedChannelActivity('pty:list')?.inFlight).toBe(0);
   });
 });

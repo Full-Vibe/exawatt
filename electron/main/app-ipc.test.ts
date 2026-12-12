@@ -8,6 +8,7 @@ import type {
   WebContents,
 } from 'electron';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { TrustedChannelActivity } from './ipc-security';
 import type { TrustedChannels } from './ipc-table';
 
 // `appearance` reads `settings-store`, which imports Electron's `app`. Nothing
@@ -205,7 +206,10 @@ describe('createDiagnosticsReports', () => {
 });
 
 describe('appChannels', () => {
-  function app(window: unknown, inFlight: Record<string, number> = {}) {
+  function app(
+    window: unknown,
+    activity: Record<string, TrustedChannelActivity> = {}
+  ) {
     const recorded: Array<{ event: string; fields?: unknown }> = [];
     const table = appChannels({
       buildInfo: () => ({ sha: 'abc' }),
@@ -215,35 +219,41 @@ describe('appChannels', () => {
       },
       record: (event, fields) => recorded.push({ event, fields }),
       windowFor: () => window as never,
-      handlersInFlight: channel =>
-        Object.prototype.hasOwnProperty.call(inFlight, channel)
-          ? inFlight[channel]
+      now: () => 120_000,
+      channelActivity: channel =>
+        Object.prototype.hasOwnProperty.call(activity, channel)
+          ? activity[channel]
           : null,
     });
     return { table, recorded };
   }
 
-  it('records the channel the renderer stopped waiting on, and whether main is still in its handler (BUG-362)', async () => {
+  it('dates a delayed report relative to activity even after the handler settled', async () => {
     const { table, recorded } = app(null, {
-      'workspace:load': 3,
-      'pty:list': 0,
+      'workspace:load': {
+        inFlight: 0,
+        lastStartedAt: 5_000,
+        lastSettledAt: 105_000,
+      },
     });
     await call(table, 'app:bridge-unanswered', {
       channel: 'workspace:load',
-      deadlineMs: 10_000,
-    });
-    await call(table, 'app:bridge-unanswered', {
-      channel: 'pty:list',
-      deadlineMs: 10_000,
+      deadlineMs: 30_000,
+      at: 100_000,
+      suppressed: 1,
     });
     expect(recorded).toEqual([
       {
         event: 'bridge.unanswered',
-        fields: { channel: 'workspace:load', deadlineMs: 10_000, inFlight: 3 },
-      },
-      {
-        event: 'bridge.unanswered',
-        fields: { channel: 'pty:list', deadlineMs: 10_000, inFlight: 0 },
+        fields: {
+          channel: 'workspace:load',
+          deadlineMs: 30_000,
+          inFlight: 0,
+          reportAgeMs: 20_000,
+          startedAgoMs: 115_000,
+          settledAgoMs: 15_000,
+          suppressed: 1,
+        },
       },
     ]);
   });
@@ -255,16 +265,44 @@ describe('appChannels', () => {
       deadlineMs: 'soon',
     });
     await call(table, 'app:bridge-unanswered', 'not an object');
-    const empty = { channel: null, deadlineMs: null, inFlight: null };
+    const empty = {
+      channel: null,
+      deadlineMs: null,
+      inFlight: null,
+      startedAgoMs: null,
+      settledAgoMs: null,
+      reportAgeMs: null,
+      suppressed: null,
+    };
     expect(recorded).toEqual([
       { event: 'bridge.unanswered', fields: empty },
       { event: 'bridge.unanswered', fields: empty },
     ]);
   });
 
-  it('bounds the unanswered reports of a main that answers nothing, apart from render errors', async () => {
-    const { table, recorded } = app(null, { 'workspace:load': 1 });
+  it('keeps failure descriptions out of diagnostics and rejects malformed call labels', async () => {
+    const { table, recorded } = app(null);
+    await call(table, 'app:bridge-failed', {
+      label: 'pty.closeSession',
+      message: 'user text',
+    });
+    await call(table, 'app:bridge-failed', { label: 'user text' });
+    expect(recorded).toEqual([
+      { event: 'bridge.failed', fields: { label: 'pty.closeSession' } },
+      { event: 'bridge.failed', fields: { label: null } },
+    ]);
+  });
+
+  it('budgets failures, unanswered calls and render errors independently', async () => {
+    const { table, recorded } = app(null, {
+      'workspace:load': {
+        inFlight: 1,
+        lastStartedAt: 100,
+        lastSettledAt: null,
+      },
+    });
     for (let i = 0; i < 50; i += 1) {
+      await call(table, 'app:bridge-failed', { label: 'pty.list' });
       await call(table, 'app:bridge-unanswered', {
         channel: 'workspace:load',
         deadlineMs: 10_000,
@@ -272,9 +310,11 @@ describe('appChannels', () => {
     }
     await call(table, 'app:report-render-error', { message: 'boom' });
     const events = recorded.map(r => r.event);
-    expect(
-      events.filter(event => event === 'bridge.unanswered').length
-    ).toBeLessThanOrEqual(10);
+    for (const kind of ['bridge.unanswered', 'bridge.failed']) {
+      const count = events.filter(event => event === kind).length;
+      expect(count).toBeGreaterThan(0);
+      expect(count).toBeLessThan(50);
+    }
     expect(events).toContain('renderer.error-boundary');
   });
 
@@ -570,7 +610,7 @@ describe('registerMainChannels', () => {
         ipcMain: { on: channel => sync.push(channel) },
       } as never,
       handle: channel => trusted.push(channel),
-      handlersInFlight: () => null,
+      channelActivity: () => null,
       assertTrustedSender: () => {},
       build: {
         buildInfo: { sha: 'abc', branch: 'master', delivery: 'dogfood' },

@@ -137,7 +137,7 @@ import type {
   ExawattSettings,
   OperatorProfileStateUpdate,
 } from './settings';
-import type { BridgeTimeout } from './timeout';
+import type { BridgeFailureReport, BridgeUnansweredReport } from './timeout';
 
 /**
  * The desktop bridge's channel table: every channel's name and what crosses
@@ -202,9 +202,10 @@ interface RequestTable {
     SavedDiagnosticsReport
   >;
   'app:report-render-error': Call<[report: RenderErrorReport], void>;
-  /** Preload tells main that it stopped waiting on a channel (BUG-362). Sent
-   *  by preload's `invoke` itself, so it has no `window.electron` member. */
-  'app:bridge-unanswered': Call<[report: BridgeTimeout], void>;
+  /** Preload reports an unanswered call without waiting on main. */
+  'app:bridge-unanswered': Call<[report: BridgeUnansweredReport], void>;
+  /** A bridge call main refused or threw on, as `callBridge` saw it. */
+  'app:bridge-failed': Call<[report: BridgeFailureReport], void>;
   'app:accent-color': Call<[], string | null>;
   'app:appearance': Call<[], OsAppearanceSnapshot>;
   'app:get-update-status': Call<[], ProductUpdateStatus>;

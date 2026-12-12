@@ -26,6 +26,7 @@ import {
   distributionIpcCapabilities,
   type ResolvedDistribution,
 } from './distribution';
+import type { TrustedChannelActivity } from './ipc-security';
 import { registerTrustedChannels, type TrustedChannels } from './ipc-table';
 import type { ElectronAppearancePreferencesV1 } from './settings-store';
 import type {
@@ -201,6 +202,9 @@ interface CapturableWindow {
   }>;
 }
 
+/** A call's name in `bridge.failed`: `pty.closeSession`, never a sentence. */
+const BRIDGE_LABEL_PATTERN = /^[A-Za-z][A-Za-z0-9.:_-]{0,63}$/;
+
 /** The event each caught render error is recorded under. */
 const RENDER_ERROR_EVENTS = {
   boundary: 'renderer.error-boundary',
@@ -213,8 +217,9 @@ export function appChannels(deps: {
   reports: ReturnType<typeof createDiagnosticsReports>;
   record: DiagnosticRecorder;
   windowFor: (sender: WebContents) => CapturableWindow | null;
-  /** `trustedHandlersInFlight`: null for a name main handles nothing under. */
-  handlersInFlight: (channel: string) => number | null;
+  /** `trustedChannelActivity`: null for a name main handles nothing under. */
+  channelActivity: (channel: string) => TrustedChannelActivity | null;
+  now?: () => number;
 }): TrustedChannels {
   // A loop of any one kind leaves room for either of the other two.
   // The shared ceiling also bounds a page looping across all three (BUG-360).
@@ -223,37 +228,68 @@ export function appChannels(deps: {
     { perMinute: 6, perHour: 12, perDay: 24, countRepeats: true },
     { perMinute: 12, perHour: 24, perDay: 48 }
   );
-  // Its own budget: a store that answers nothing makes every poll report,
-  // and that must not spend the render errors' allowance.
+  const now = deps.now ?? Date.now;
+  // Each bridge record has its own budget, apart from render errors': a
+  // store that answers nothing is asked about on every poll, and neither
+  // that nor a call that keeps failing may spend what a real render error
+  // needs.
   const unanswered = boundDiagnosticRecorder(deps.record, {
     perMinute: 10,
     perHour: 50,
     perDay: 200,
   });
+  const failed = boundDiagnosticRecorder(deps.record, {
+    perMinute: 10,
+    perHour: 50,
+    perDay: 200,
+  });
   return {
-    // BUG-362: preload stopped waiting on a channel. The renderer's deadline
-    // is the only place an unanswered call is ever noticed, so this is the
-    // line that names it. `inFlight` says where the hold is: above zero,
-    // main's own handler has not finished; zero, it finished (or threw) and
-    // the answer did not arrive. The channel is logged only when it is one
-    // main handles, so nothing the page made up reaches the log.
+    // Main could have been stalled when the deadline passed. Record the
+    // age of the report alongside the last start and settlement on this
+    // channel. Concurrent calls share it, so this is evidence about the
+    // channel, never a verdict about an individual call.
     'app:bridge-unanswered': (_event, payload?: unknown) => {
       const report =
         payload && typeof payload === 'object'
           ? (payload as Record<string, unknown>)
           : {};
-      const inFlight =
+      const finite = (value: unknown) =>
+        typeof value === 'number' && Number.isFinite(value) ? value : null;
+      const activity =
         typeof report.channel === 'string'
-          ? deps.handlersInFlight(report.channel)
+          ? deps.channelActivity(report.channel)
           : null;
+      const deadlineMs = finite(report.deadlineMs);
+      const at = finite(report.at);
+      const handledAt = now();
+      const reportAgeMs = at === null ? null : Math.max(0, handledAt - at);
+      const ago = (moment: number | null) =>
+        moment === null ? null : Math.max(0, handledAt - moment);
+      const startedAgoMs = ago(activity?.lastStartedAt ?? null);
+      const settledAgoMs = ago(activity?.lastSettledAt ?? null);
       unanswered('bridge.unanswered', {
-        channel: inFlight === null ? null : (report.channel as string),
-        deadlineMs:
-          typeof report.deadlineMs === 'number' &&
-          Number.isFinite(report.deadlineMs)
-            ? report.deadlineMs
+        channel: activity ? (report.channel as string) : null,
+        deadlineMs,
+        reportAgeMs,
+        inFlight: activity?.inFlight ?? null,
+        startedAgoMs,
+        settledAgoMs,
+        suppressed: finite(report.suppressed),
+      });
+    },
+    // A rejection may contain arguments, secrets or user text. Record
+    // only the call's fixed label, never the message.
+    'app:bridge-failed': (_event, payload?: unknown) => {
+      const report =
+        payload && typeof payload === 'object'
+          ? (payload as Record<string, unknown>)
+          : {};
+      failed('bridge.failed', {
+        label:
+          typeof report.label === 'string' &&
+          BRIDGE_LABEL_PATTERN.test(report.label)
+            ? report.label
             : null,
-        inFlight,
       });
     },
     'app:get-build-info': () => deps.buildInfo(),
@@ -508,8 +544,8 @@ export function registerMainChannels(deps: {
   /** The one owner of native dialogs (`native-dialogs.ts`). */
   nativeDialogs: NativeDialogBroker<BrowserWindow>;
   record: DiagnosticRecorder;
-  /** `trustedHandlersInFlight` from the door `handle` registers through. */
-  handlersInFlight: (channel: string) => number | null;
+  /** `trustedChannelActivity` from the door `handle` registers through. */
+  channelActivity: (channel: string) => TrustedChannelActivity | null;
   tables: readonly TrustedChannels[];
   /** Other owners' synchronous reads. */
   syncRegistrations?: ReadonlyArray<
@@ -572,7 +608,7 @@ export function registerMainChannels(deps: {
         }),
         record: deps.record,
         windowFor,
-        handlersInFlight: deps.handlersInFlight,
+        channelActivity: deps.channelActivity,
       }),
       deps.appearance,
       ...deps.tables,

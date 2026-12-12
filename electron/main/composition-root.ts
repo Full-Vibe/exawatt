@@ -51,7 +51,7 @@ import {
   assertTrustedIpcSender,
   handleTrusted,
   setTrustedRendererOrigin,
-  trustedHandlersInFlight,
+  trustedChannelActivity,
 } from './ipc-security';
 import { launchScreenUrl } from './launch-screen';
 import {
@@ -470,7 +470,7 @@ function startCommandSurface(): Promise<void> {
           systemPreferences,
         },
         handle: handleTrusted,
-        handlersInFlight: trustedHandlersInFlight,
+        channelActivity: trustedChannelActivity,
         assertTrustedSender: assertTrustedIpcSender,
         build,
         runtime,

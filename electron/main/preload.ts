@@ -24,27 +24,32 @@ import type {
 
 /**
  * How long the renderer waits for main, per channel class (BUG-362). The
- * classes are described in the contract (`desktop-bridge/timeout.ts`); the
- * numbers sit above main's own bounds for the same work, so the renderer
- * never gives up before main does:
+ * classes are described in the contract (`desktop-bridge/timeout.ts`).
  *
- * - `write` matches what main allows a local save at shutdown (15 s,
- *   `SHUTDOWN_WAITS` in `shutdown-coordinator.ts`).
- * - `probe` is main's 20 s child-command timeout (`pty/agent-models.ts`,
- *   `bus/source-command.ts`) plus resolving the login shell.
- * - `process` covers one start (main expects one within 30 s:
- *   `agents-starting`) or one confirmed stop (22 s to settle the provider
- *   identity, then 10 s for the exit: `pty/session-manager.ts`).
- * - `long` covers a Gateway connect at its ceilings (120 s tunnel, 120 s
- *   command: `ssh-tunnel.ts`, `gateway-bootstrap.ts`) and a model change
- *   (a stop, a catalog probe and a start).
+ * Each leaves room for main's own timeout where it has one. A timeout
+ * releases the caller. It cannot cancel work main may still be doing.
+ *
+ * - `read`, `write` 30 s: main gives a local save 15 s at shutdown
+ *   (`SHUTDOWN_WAITS` in `shutdown-coordinator.ts`), and a read may queue
+ *   behind that save.
+ * - `probe` 60 s: main's child commands time out at 20 s
+ *   (`pty/agent-models.ts`) or 5 s (git, in `roadmap/` and
+ *   `pty/project-resolve.ts`), after resolving the login shell.
+ * - `process` 90 s: one start (main expects one within 30 s:
+ *   `agents-starting`), one confirmed stop (22 s to settle the provider
+ *   identity, then 10 s for the exit: `pty/session-manager.ts`), or one bus
+ *   delivery (a 20 s source command: `bus/source-command.ts`).
+ * - `long` 300 s: a Gateway connect at its ceilings (120 s tunnel, 120 s
+ *   command: `ssh-tunnel.ts`, `gateway-bootstrap.ts`), a Gateway or hosted
+ *   call main does not bound itself, and a model change (a stop, a catalog
+ *   probe and a start, about 82 s).
  * - `operator` waits on the person and has no deadline.
  */
 export const BRIDGE_CLASS_DEADLINE_MS = {
-  read: 10_000,
-  write: 15_000,
-  probe: 30_000,
-  process: 45_000,
+  read: 30_000,
+  write: 30_000,
+  probe: 60_000,
+  process: 90_000,
   long: 300_000,
   operator: null,
 } as const satisfies BridgeClassDeadlines;
@@ -58,10 +63,12 @@ export const BRIDGE_CLASS_DEADLINE_MS = {
  */
 export const BRIDGE_CHANNEL_CLASS = {
   'agent-sources:list': 'probe',
-  'agent-sources:remembered': 'read',
+  // No probe, but its first `defaultShell()` may run `dscl`.
+  'agent-sources:remembered': 'probe',
   'agent-sources:act': 'write',
 
   'analytics:drain-main-events': 'read',
+  // Synchronous: one small device record, minted on first ask.
   'analytics:identity': 'read',
   'analytics:set-opt-out': 'write',
   'analytics:mark-internal': 'write',
@@ -74,6 +81,7 @@ export const BRIDGE_CHANNEL_CLASS = {
   'app:save-diagnostics-report': 'probe',
   'app:report-render-error': 'write',
   'app:bridge-unanswered': 'write',
+  'app:bridge-failed': 'write',
   'app:accent-color': 'read',
   'app:appearance': 'read',
   'app:get-update-status': 'read',
@@ -89,18 +97,32 @@ export const BRIDGE_CHANNEL_CLASS = {
   'app:dismiss-notice': 'write',
   'app:previous-version': 'read',
   'app:move-to-applications-offer': 'read',
-  'app:move-to-applications': 'long',
+  // `moveToApplicationsFolder` is synchronous and can raise macOS's
+  // authorization prompt, which blocks main until the person answers.
+  'app:move-to-applications': 'operator',
 
-  'auth:start-google': 'long',
+  // Builds the authorize URL locally and opens the browser. It does not
+  // wait for the round trip: that arrives on `auth:complete`.
+  'auth:start-google': 'write',
+  // Two hosted calls main does not bound (install the session, ask for the
+  // link URL), then the browser; no wait for the round trip either.
   'auth:link-github': 'long',
+  // One hosted call main does not bound.
   'auth:install-test-session': 'long',
 
-  'bus:send': 'probe',
+  // Awaits delivery: a 20 s source command after the login-shell
+  // environment. It changes state, so it gets the room of a process call.
+  'bus:send': 'process',
   'bus:list': 'read',
   'bus:thread': 'read',
 
+  // `list`, `status`, `agents` and `command-authority` read state main
+  // already holds; `status` and `agents` start a reconnect without awaiting
+  // it. `ssh-aliases` reads SSH config text.
   'connected-sources:list': 'read',
   'connected-sources:ssh-aliases': 'read',
+  // Add, rename and map-agents only change the local store. Connecting
+  // can start an SSH tunnel. Disconnect and detach tear it down.
   'connected-sources:add': 'write',
   'connected-sources:rename': 'write',
   'connected-sources:connect': 'long',
@@ -113,6 +135,8 @@ export const BRIDGE_CHANNEL_CLASS = {
   'connected-sources:request-command-authority': 'long',
   'connected-sources:approve-command-authority': 'long',
   'connected-sources:relinquish-command-authority': 'long',
+  // The conversation and authority calls can wait on a Gateway,
+  // including a remote approval command for a new device.
   'connected-sources:conversation': 'long',
   'connected-sources:send': 'long',
 
@@ -127,18 +151,25 @@ export const BRIDGE_CHANNEL_CLASS = {
   'feedback:set-authenticated': 'write',
   'feedback:capture-screenshot': 'probe',
 
+  // Synchronous: validates the map and rebuilds the menu.
   'menu:sync-accelerators': 'write',
   'menu:sync-availability': 'write',
 
+  // Derives the publication from the usage scan's samples; no command.
   'operator-stats:plan': 'probe',
   'operator-stats:record': 'write',
 
+  // `snapshot` and `refresh` can read every grant from the system.
+  // `ensure` raises the system prompt without waiting for
+  // its answer (it answers `requested`), so it is two such reads.
   'permissions:snapshot': 'probe',
   'permissions:refresh': 'probe',
-  'permissions:ensure': 'operator',
+  'permissions:ensure': 'probe',
   'permissions:open-settings': 'write',
 
   'projects:resolve': 'probe',
+  // `resolve` and `scan-directory` run git with 5 s timeouts per
+  // repository; `suggestions` reads the harness stores from disk.
   'projects:scan-directory': 'probe',
   'projects:suggestions': 'probe',
 
@@ -150,7 +181,9 @@ export const BRIDGE_CHANNEL_CLASS = {
   'pty:engage': 'write',
   'pty:resize': 'write',
   'pty:report-paint': 'write',
-  'pty:kill': 'write',
+  // Signals the process group and waits out its 1.5 s grace
+  // (`pty/process-groups.ts`).
+  'pty:kill': 'process',
   'pty:close-session': 'process',
   'pty:archive-session': 'process',
   'pty:closed-sessions': 'read',
@@ -170,8 +203,11 @@ export const BRIDGE_CHANNEL_CLASS = {
   'pty:buffer-snapshot': 'read',
   'pty:buffer-since': 'read',
   'pty:retained-history-meta': 'read',
+  // Reads the original Session's transcript from its harness store.
   'pty:clone-context': 'probe',
-  'pty:retained-transcript': 'read',
+  // Loads a paused Session's history from disk and renders up to 20,000
+  // lines in main.
+  'pty:retained-transcript': 'probe',
   'pty:clipboard-read': 'read',
   'pty:copy-text': 'write',
   'pty:open-external': 'write',
@@ -179,12 +215,18 @@ export const BRIDGE_CHANNEL_CLASS = {
   'pty:worktree': 'long',
   'pty:list-resume-candidates': 'probe',
   'pty:reconcile-resume-identities': 'read',
+  // Login-shell environment (2 s), then the Codex index or up to 1,000
+  // legacy transcript files.
   'pty:list-recent-conversations': 'probe',
   'pty:enrich-recent-conversations': 'long',
 
   'roadmap:publish-attention': 'write',
   'roadmap:assign-session': 'write',
+  // One local file, read and parsed; `write-state` is one transaction on
+  // the same file. Neither runs a command.
   'roadmap:read': 'read',
+  // Session evidence reads the Git branch and recent commits. Activity
+  // reads Git and the delivery queue. Watch and unwatch change a local watcher.
   'roadmap:session-evidence': 'probe',
   'roadmap:activity': 'probe',
   'roadmap:write-state': 'write',
@@ -231,7 +273,8 @@ export const BRIDGE_CHANNEL_CLASS = {
 } as const satisfies BridgeChannelClasses;
 
 /** Spelled as `bridgeTimeoutMessage` in the contract spells it; the type
- *  holds the two together, and `preload.test.ts` reads one with the other. */
+ *  holds the two together, and `preload.deadline.test.ts` reads one with
+ *  the other. */
 const timeoutMessage = (
   channel: DesktopBridgeRequestChannel,
   deadlineMs: number
@@ -239,28 +282,43 @@ const timeoutMessage = (
   `No answer in time (bridge-timeout ${channel} ${deadlineMs})`;
 
 /**
- * Tells main the renderer stopped waiting, so `logs/main.jsonl` names the
- * channel. Sent raw, without a deadline of its own, or a main that answers
- * nothing would be told about each report's timeout in turn; and at most a
- * few at once, so the same main cannot be handed an unbounded pile.
+ * A sleeping Mac or a frozen renderer can resume far past a timer's due
+ * time. Allow a fresh wait then, but never re-arm indefinitely even with
+ * repeated clock jumps or timer throttling in a background window.
  */
-const MAX_UNANSWERED_REPORTS_IN_FLIGHT = 8;
-let unansweredReportsInFlight = 0;
+const FROZEN_SLACK_MS = 10_000;
+const MAX_REARMS = 4;
+
+/**
+ * A stalled main must not receive an unlimited burst of timeout reports.
+ * A slot is released on either outcome, or reclaimed on the next report
+ * after its write deadline if the reply itself was lost. Report the number
+ * withheld on the next send. Use raw IPC so a report never reports itself.
+ */
+const MAX_REPORTS = 8;
+type TimeoutReport = DesktopBridgeArgs<'app:bridge-unanswered'>[0];
+const activeReports = new Set<TimeoutReport>();
+let suppressed = 0;
 const reportUnanswered = (
   channel: DesktopBridgeRequestChannel,
   deadlineMs: number
-): void => {
-  if (unansweredReportsInFlight >= MAX_UNANSWERED_REPORTS_IN_FLIGHT) return;
-  unansweredReportsInFlight += 1;
-  const settle = () => {
-    unansweredReportsInFlight -= 1;
-  };
+) => {
+  const at = Date.now();
+  for (const report of activeReports) {
+    if (at < report.at || at - report.at >= BRIDGE_CLASS_DEADLINE_MS.write) {
+      activeReports.delete(report);
+    }
+  }
+  if (activeReports.size >= MAX_REPORTS) {
+    suppressed += 1;
+    return;
+  }
+  const report = { channel, deadlineMs, at, suppressed };
+  activeReports.add(report);
+  suppressed = 0;
+  const settle = () => activeReports.delete(report);
   try {
-    const report: DesktopBridgeArgs<'app:bridge-unanswered'>[0] = {
-      channel,
-      deadlineMs,
-    };
-    ipcRenderer
+    void ipcRenderer
       .invoke(
         'app:bridge-unanswered' satisfies DesktopBridgeRequestChannel,
         report
@@ -271,13 +329,7 @@ const reportUnanswered = (
   }
 };
 
-/**
- * One request channel, with the contract's arguments and answer, and its
- * class's deadline. This is the one door, so the deadline holds for every
- * renderer caller. Past it the call rejects with the bridge's timeout
- * (`readBridgeTimeout` recognises it) and main is told; main may still
- * finish the work, and its late answer is dropped.
- */
+/** A late answer cannot change what the caller saw at the deadline. */
 const invoke = <C extends DesktopBridgeRequestChannel>(
   channel: C,
   ...args: DesktopBridgeArgs<C>
@@ -289,11 +341,23 @@ const invoke = <C extends DesktopBridgeRequestChannel>(
   const deadlineMs = BRIDGE_CLASS_DEADLINE_MS[BRIDGE_CHANNEL_CLASS[channel]];
   if (deadlineMs === null) return answer;
   return new Promise<DesktopBridgeResult<C>>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reportUnanswered(channel, deadlineMs);
-      reject(new Error(timeoutMessage(channel, deadlineMs)));
-    }, deadlineMs);
-    answer.then(
+    let timer: ReturnType<typeof setTimeout>;
+    let rearms = 0;
+    const arm = () => {
+      const setAt = Date.now();
+      timer = setTimeout(() => {
+        const late = Date.now() - setAt - deadlineMs;
+        if (late > FROZEN_SLACK_MS && rearms < MAX_REARMS) {
+          rearms += 1;
+          arm();
+          return;
+        }
+        reportUnanswered(channel, deadlineMs);
+        reject(new Error(timeoutMessage(channel, deadlineMs)));
+      }, deadlineMs);
+    };
+    arm();
+    void answer.then(
       value => {
         clearTimeout(timer);
         resolve(value);
@@ -632,6 +696,10 @@ const bridge = {
       invoke('app:save-diagnostics-report', signedIn),
     reportRenderError: report =>
       invoke('app:report-render-error', report)
+        .then(() => undefined)
+        .catch(() => undefined),
+    reportBridgeFailure: report =>
+      invoke('app:bridge-failed', report)
         .then(() => undefined)
         .catch(() => undefined),
     accentColor: () => invoke('app:accent-color'),

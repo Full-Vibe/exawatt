@@ -11,6 +11,7 @@ import type {
   RenderErrorReport,
 } from './app';
 import type { AgentHarness } from '../agent-sources';
+import type { BridgeFailureReport } from './timeout';
 
 /**
  * `window.electron`: the object preload exposes, and the only way the
@@ -322,6 +323,10 @@ interface DesktopAppApi {
   /** A route's error boundary caught a render exception. Written to
    *  `logs/main.jsonl`, redacted and clipped. Never rejects. */
   reportRenderError: (report: RenderErrorReport) => Promise<void>;
+  /** A bridge call main refused or threw on (BUG-362). Written to
+   *  `logs/main.jsonl` as `bridge.failed`, under its own budget. Never
+   *  rejects. */
+  reportBridgeFailure: (report: BridgeFailureReport) => Promise<void>;
   /** The operator's OS highlight color, '#RRGGBB' (D32); null when
    *  unavailable. */
   accentColor: BridgeInvoke<'app:accent-color'>;

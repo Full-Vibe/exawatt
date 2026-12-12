@@ -6,10 +6,10 @@ import {
 /**
  * The renderer's one way to call main and learn how it ended (BUG-362).
  *
- * Every `window.electron` request has a deadline in preload, by channel
- * class. `callBridge` turns the promise into one of three outcomes and
- * reports the two bad ones to `logs/main.jsonl`, so a call site neither
- * hand-rolls a deadline nor decides what a rejection meant:
+ * Preload sets deadlines by channel class, except for operator prompts.
+ * `callBridge` turns the promise into one of three outcomes, so a
+ * call site neither hand-rolls a deadline nor decides what a rejection
+ * meant:
  *
  *     const outcome = await callBridge('pty.closeSession', () =>
  *       window.electron!.pty.closeSession(id)
@@ -19,13 +19,15 @@ import {
  *     else showError(outcome.message);
  *
  * - `answered`: main's answer, in `value`.
- * - `failed`: main refused or threw. Nothing happened beyond what the
- *   message says; `message` is main's sentence without Electron's prefix.
+ * - `failed`: main refused or threw. `message` is main's sentence without
+ *   Electron's prefix.
+ *   Recorded in `logs/main.jsonl` as `bridge.failed` with the label.
  * - `unanswered`: the deadline passed (or, for a channel that waits on the
  *   person and has none, never). Main may still finish the work. A call that
  *   changes state must not show this as "failed" or as an empty result:
  *   keep what is on screen, say it is still going, and re-read when the
- *   answer matters.
+ *   answer matters. Preload has already told main (`bridge.unanswered`), so
+ *   nothing more is recorded here.
  *
  * The promise `callBridge` returns never rejects, and a `call` that throws
  * before it returns a promise (a missing bridge member) is `failed`.
@@ -43,25 +45,15 @@ function failureMessage(error: unknown): string {
 }
 
 /**
- * One line per bad outcome through the render-error door, which is bounded
- * in main. It names the call by `label` and the bridge's own words; no
- * argument and no answer is ever part of it.
+ * One `bridge.failed` line per failure, on its own budget in main: never
+ * through the render-error door, whose allowance real render errors need.
+ * It carries only the label, as a rejection can include user input.
  */
-function report(label: string, outcome: BridgeOutcome<unknown>): void {
-  if (typeof window === 'undefined' || outcome.status === 'answered') return;
-  const detail =
-    outcome.status === 'unanswered'
-      ? `${outcome.timeout.channel} after ${outcome.timeout.deadlineMs} ms`
-      : outcome.message.slice(0, 300);
+function reportFailure(label: string): void {
+  if (typeof window === 'undefined') return;
   try {
     void window.electron?.app
-      ?.reportRenderError?.({
-        kind: 'error',
-        message: `Bridge call ${outcome.status}: ${label}. ${detail}`,
-        stack: null,
-        source: 'bridge',
-        pathname: window.location.pathname,
-      })
+      ?.reportBridgeFailure?.({ label })
       ?.catch(() => undefined);
   } catch {
     // The report is a courtesy; the caller's outcome is the contract.
@@ -76,15 +68,19 @@ export async function callBridge<T>(
   label: string,
   call: () => Promise<T>
 ): Promise<BridgeOutcome<T>> {
-  let outcome: BridgeOutcome<T>;
   try {
-    outcome = { status: 'answered', value: await call() };
+    return { status: 'answered', value: await call() };
   } catch (error) {
-    const timeout = readBridgeTimeout(error);
-    outcome = timeout
-      ? { status: 'unanswered', timeout }
-      : { status: 'failed', error, message: failureMessage(error) };
+    let message: string;
+    try {
+      const timeout = readBridgeTimeout(error);
+      if (timeout) return { status: 'unanswered', timeout };
+      message = failureMessage(error);
+    } catch {
+      // An arbitrary rejection may have a throwing accessor or no toString.
+      message = 'The request failed. Try again.';
+    }
+    reportFailure(label);
+    return { status: 'failed', error, message };
   }
-  report(label, outcome);
-  return outcome;
 }

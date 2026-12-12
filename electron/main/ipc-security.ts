@@ -54,17 +54,26 @@ export function assertTrustedIpcSender(
   }
 }
 
-/** Handlers main is still running, per channel it handles. */
-const handlersInFlight = new Map<string, number>();
-
 /**
- * How many of one channel's handlers have not finished, or null for a name
- * main handles nothing under. When the renderer stops waiting on a channel
- * (`bridge.unanswered`), this is what says whether the hold is in main's
- * handler or the answer was lost on the way back.
+ * What main knows about one channel's handlers: how many it is still
+ * running, and when one last started and last settled (wall clock, null
+ * until it has happened). When the renderer reaches a deadline on a channel
+ * this is what tells a handler that is still running from one that has not
+ * had its time yet, and from an answer that left and did not arrive.
  */
-export function trustedHandlersInFlight(channel: string): number | null {
-  return handlersInFlight.get(channel) ?? null;
+export interface TrustedChannelActivity {
+  inFlight: number;
+  lastStartedAt: number | null;
+  lastSettledAt: number | null;
+}
+
+const channelActivity = new Map<string, TrustedChannelActivity>();
+
+/** One channel's activity, or null for a name main handles nothing under. */
+export function trustedChannelActivity(
+  channel: string
+): Readonly<TrustedChannelActivity> | null {
+  return channelActivity.get(channel) ?? null;
 }
 
 /**
@@ -78,16 +87,23 @@ export function handleTrusted<C extends DesktopBridgeRequestChannel>(
   handler: TrustedHandler<C>,
   boundary?: ArgumentBoundary<C>
 ): void {
-  handlersInFlight.set(channel, 0);
+  const activity: TrustedChannelActivity = {
+    inFlight: 0,
+    lastStartedAt: null,
+    lastSettledAt: null,
+  };
+  channelActivity.set(channel, activity);
   ipcMain.handle(channel, (event, ...args) => {
     assertTrustedIpcSender(event);
     const token = beginMainThreadActivity(channel);
-    handlersInFlight.set(channel, (handlersInFlight.get(channel) ?? 0) + 1);
+    activity.inFlight += 1;
+    activity.lastStartedAt = Date.now();
     let settled = false;
     const close = () => {
       if (settled) return;
       settled = true;
-      handlersInFlight.set(channel, (handlersInFlight.get(channel) ?? 1) - 1);
+      activity.inFlight -= 1;
+      activity.lastSettledAt = Date.now();
       endMainThreadActivity(token);
     };
     try {

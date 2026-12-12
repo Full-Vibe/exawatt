@@ -127,20 +127,23 @@ contract's argument tuple, before a handler runs. The contract lives in core
 because core is already the Electron-free module both processes import by
 package name; it imports nothing outside core.
 
-Every request has a deadline, by channel class (BUG-362). Preload's `invoke`
-is the one door, so the deadline lives there: `BRIDGE_CHANNEL_CLASS` in
-`electron/main/preload.ts` classes every request channel (`read`, `write`,
-`probe`, `process`, `long`, `operator`), and a channel without a class fails
-`tsc`. The numbers sit above main's own bounds for the same work; `operator`
-channels wait on the person and have none. Past its deadline a call rejects
-with a timeout that travels in the Error's message, the only field
-`contextBridge` keeps (`readBridgeTimeout` in the contract recognises it),
-and preload tells main, which records `bridge.unanswered` with the channel,
-the deadline and how many of that channel's handlers main is still running.
-The renderer calls main through `src/lib/bridge`: `callBridge` returns
-`answered`, `failed` or `unanswered` and reports the last two, and
-`usePendingAction` is the hold behind a disabled control. Unanswered is not
-failed: main may still finish the work.
+Preload's `invoke` owns request deadlines (BUG-362). The
+`BRIDGE_CHANNEL_CLASS` table in `electron/main/preload.ts` assigns every
+request a class at compile time. Reads and writes get 30 seconds, probes
+60, process operations 90 and long operations 300. Operator prompts wait
+for a person. A timer that fires far past its deadline after suspension
+can restart the wait a bounded number of times. A missed deadline rejects
+the call without waiting for main. `readBridgeTimeout` recognises the
+error message across `contextBridge`. Main may still finish the work.
+
+Preload reports missed deadlines to main as `bridge.unanswered`, with the
+channel, deadline, report age and most recent handler start and settlement
+ages. Channel activity can include concurrent requests. The renderer's
+`callBridge` in `src/lib/bridge` returns `answered`, `failed` or
+`unanswered`. It reports only failures as `bridge.failed`, with the call
+label alone. Each event has a separate budget from renderer errors.
+`usePendingAction` holds a control until its own call settles, including
+across React effect replays.
 
 Electron main also owns read-only host-power observations (`host-power.ts`):
 revisioned AC/battery, screen-lock, and suspend/resume facts on the same typed

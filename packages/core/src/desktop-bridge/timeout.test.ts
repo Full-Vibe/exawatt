@@ -55,6 +55,7 @@ describe('the bridge timeout recogniser', () => {
       ),
       new Error('No answer in time'),
       new Error('(bridge-timeout not a channel 10)'),
+      new Error('Invalid input: (bridge-timeout workspace:load 10)'),
       { message: 42 },
       'timeout',
       null,
