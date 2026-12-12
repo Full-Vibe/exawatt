@@ -52,6 +52,14 @@ the hosted Exawatt site as its primary renderer or expose PTY preload methods to
 remote content. The hosted interface may share source and normalized UI models,
 but it is a separate delivery and privilege boundary.
 
+Desktop startup can resume after a failure (BUG-365). The launch window
+and native menu offer retry. Each attempt joins pending setup work, reuses
+completed steps and retries failed ones. Update checks and the installed
+build watch start before the first workspace navigation. A health watch
+checks the renderer server on wake, a failed load or a stalled navigation.
+It can replace a wedged server on its original port and offers recovery in
+the launch window when automatic retries run out.
+
 Desktop startup has two explicit phases. Electron creates the real main window
 with a self-contained, CSP-restricted launch document as soon as Chromium is
 ready; that document has no trusted IPC origin and reports only main-owned boot
@@ -1683,7 +1691,11 @@ Built:
   icon, feed, and optional grouped update capability. Developer-ID signing,
   Apple notarization, private source-linked GitHub
   Releases, public Supabase Storage update artifacts, and explicit
-  `electron-updater` restart with live-session impact. Restart to Update
+  `electron-updater` restart with live-session impact. One scheduler checks
+  the feed every four hours, catches up on wake and retries failed checks
+  with backoff. A restart remains bound to the version the operator chose
+  through confirmation, staging and install. A later download requires a
+  new choice. Restart to Update
   hands the download to Squirrel.Mac and waits for it to accept the bundle
   before any Session stops (BUG-286); a refusal is the update-failed notice
   with Squirrel's reason, and an install that still fails after shutdown

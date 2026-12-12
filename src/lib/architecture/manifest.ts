@@ -886,6 +886,7 @@ export const architectureManifest = {
     'DOM and Fleet Operations Board regimes share typed view models and command contracts.',
     'Agent, Team, and Fleet form one navigation continuum while keeping separate renderer boundaries.',
     'React owns discrete semantic state; Chromium compositing, the xterm renderer, and R3F own continuous pixels. Performance changes begin with an attributed gesture trace, preserve existing failure paths, and change the narrowest proven owner.',
+    'Electron can resume startup after a failure. A renderer health check covers wake, stalled navigation and failed loads. Update checks recur throughout a run, and each restart is bound to the selected release.',
     'Appearance is app-global and source-neutral: one validated snapshot feeds DOM, xterm, R3F, and Electron adapters while product-state color channels keep their meanings.',
     'Project identity is opaque, durable, renameable, and folder-optional across Agent, Team, and Fleet; Agents join by Project id, and folder-dependent actions remain absent until a local folder is bound.',
     'The Agent altitude projects current Session tabs as Initiative-shaped work: selected Projects expand, manual inactive disclosure persists, dormant empties stable-partition to the tail, and subagent work aggregates instead of multiplying top-level tabs.',
