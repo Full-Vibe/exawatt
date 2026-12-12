@@ -76,7 +76,10 @@ describe('authenticateBearer', () => {
     ['an unreachable service', () => backendReply.unreachable()],
     ['a 503', () => backendReply.json({ msg: 'upstream down' }, 503)],
     ['a 500', () => backendReply.authError(500, 'unexpected_failure', 'boom')],
-    ['a rate limit', () => backendReply.authError(429, 'over_request_rate_limit', 'slow down')],
+    [
+      'a rate limit',
+      () => backendReply.authError(429, 'over_request_rate_limit', 'slow down'),
+    ],
     ['an unreadable answer', () => new Response('<html>', { status: 520 })],
   ])('reports %s as unavailable, never as a refusal', async (_name, answer) => {
     const backend = supabaseBackend().user(answer);

@@ -126,8 +126,16 @@ describe('runServiceRoute', () => {
       })
     );
 
-    const rejected = await runServiceRoute(post({ name: 'a' }), config(), refused);
-    const unavailable = await runServiceRoute(post({ name: 'a' }), config(), down);
+    const rejected = await runServiceRoute(
+      post({ name: 'a' }),
+      config(),
+      refused
+    );
+    const unavailable = await runServiceRoute(
+      post({ name: 'a' }),
+      config(),
+      down
+    );
 
     expect(rejected.status).toBe(401);
     await expect(rejected.json()).resolves.toMatchObject({ retryable: false });
@@ -137,7 +145,11 @@ describe('runServiceRoute', () => {
       retryable: true,
     });
     expect(refused.records).toMatchObject([
-      { outcome: 'refused', phase: 'authentication', rejection: 'token-refused' },
+      {
+        outcome: 'refused',
+        phase: 'authentication',
+        rejection: 'token-refused',
+      },
     ]);
     expect(down.records).toMatchObject([
       { outcome: 'failed', phase: 'authentication', cause: 'timeout' },
@@ -184,7 +196,7 @@ describe('runServiceRoute', () => {
     expect(edge.records[1].rejected).toBeUndefined();
   });
 
-  it('answers a named problem as given and anything else as the route\'s 503', async () => {
+  it("answers a named problem as given and anything else as the route's 503", async () => {
     const edge = boundary();
 
     const named = await runServiceRoute(
@@ -221,8 +233,36 @@ describe('runServiceRoute', () => {
       retryable: true,
     });
     expect(edge.records).toMatchObject([
-      { outcome: 'refused', phase: 'quota', code: 'capacity_reached', cause: '57014' },
-      { outcome: 'failed', phase: 'save', code: 'thing_unavailable', cause: 'unknown' },
+      {
+        outcome: 'refused',
+        phase: 'quota',
+        code: 'capacity_reached',
+        cause: '57014',
+      },
+      {
+        outcome: 'failed',
+        phase: 'save',
+        code: 'thing_unavailable',
+        cause: 'unknown',
+      },
+    ]);
+  });
+
+  it('stops reading a stalled upload at the deadline and never starts the handler', async () => {
+    vi.useFakeTimers();
+    const edge = boundary();
+    const cancel = vi.fn();
+    const body = new ReadableStream({ cancel });
+    const incoming = post({});
+    Object.defineProperty(incoming, 'body', { value: body });
+    const handle = vi.fn(async () => serviceJson({ saved: true }));
+    const pending = runServiceRoute(incoming, config(handle), edge);
+    await vi.advanceTimersByTimeAsync(SERVICE_ROUTE_DEADLINE_MS);
+    expect((await pending).status).toBe(503);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(handle).not.toHaveBeenCalled();
+    expect(edge.records).toMatchObject([
+      { phase: 'body', outcome: 'deadline' },
     ]);
   });
 
@@ -253,7 +293,12 @@ describe('runServiceRoute', () => {
       retryable: true,
     });
     expect(edge.records).toMatchObject([
-      { outcome: 'deadline', phase: 'slow_write', status: 503, cause: 'timeout' },
+      {
+        outcome: 'deadline',
+        phase: 'slow_write',
+        status: 503,
+        cause: 'timeout',
+      },
     ]);
     // The write the handler was waiting on was cancelled, not left running.
     expect(backend.calls.at(-1)?.signal.aborted).toBe(true);

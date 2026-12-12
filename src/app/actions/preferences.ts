@@ -1,7 +1,7 @@
 'use server';
 
 import type { User } from '@supabase/supabase-js';
-import { failureCause } from '@/lib/server/failure-cause';
+import { recordServerFailure } from '@/lib/server/server-log';
 import { lookUpUser } from '@/lib/server/authenticated-supabase';
 import { accountServerClient } from '@/lib/supabase/server';
 import type { ShortcutOverride } from '@/types/shortcuts';
@@ -47,12 +47,7 @@ async function sessionUser(
   const lookup = await lookUpUser(supabase);
   if (lookup.status === 'ok') return lookup;
   if (lookup.status === 'rejected') return { status: 'signed-out' };
-  console.error(
-    JSON.stringify({
-      event: 'preferences.account-unavailable',
-      cause: failureCause(lookup.cause),
-    })
-  );
+  recordServerFailure('preferences.account-unavailable', lookup.cause);
   return { status: 'error' };
 }
 
@@ -73,7 +68,7 @@ export async function getKeyboardShortcuts(): Promise<RemoteShortcutOverrides> {
   if (error) {
     // No row yet is the ordinary first-sync state, not a failure.
     if (error.code === 'PGRST116') return { status: 'loaded', overrides: [] };
-    console.error('Error fetching keyboard shortcuts:', error);
+    recordServerFailure('preferences.fetching-failed', error);
     return { status: 'error' };
   }
 
@@ -106,8 +101,8 @@ export async function updateKeyboardShortcuts(
   );
 
   if (error) {
-    console.error('Error updating keyboard shortcuts:', error);
-    return { status: 'error', message: error.message };
+    recordServerFailure('preferences.updating-failed', error);
+    return { status: 'error', message: SYNC_UNAVAILABLE };
   }
 
   return { status: 'synced' };
@@ -133,8 +128,8 @@ export async function resetKeyboardShortcuts(): Promise<ShortcutSyncOutcome> {
     .eq('user_id', user.id);
 
   if (error) {
-    console.error('Error resetting keyboard shortcuts:', error);
-    return { status: 'error', message: error.message };
+    recordServerFailure('preferences.resetting-failed', error);
+    return { status: 'error', message: SYNC_UNAVAILABLE };
   }
 
   return { status: 'synced' };

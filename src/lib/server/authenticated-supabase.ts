@@ -25,7 +25,7 @@ import { resolvedDistribution } from '@/lib/distribution/resolved';
  * - `unavailable`: nobody answered. Retryable, and never a verdict on the
  *   credential.
  */
-export type UserLookup =
+type UserLookup =
   | { status: 'ok'; user: User }
   | { status: 'rejected' }
   | { status: 'unavailable'; cause: unknown };
@@ -55,7 +55,7 @@ function isRefusal(error: AuthError): boolean {
   );
 }
 
-export function classifyUserLookup(result: {
+function classifyUserLookup(result: {
   data: { user: User | null };
   error: AuthError | null;
 }): UserLookup {
@@ -67,7 +67,10 @@ export function classifyUserLookup(result: {
   if (result.data.user) return { status: 'ok', user: result.data.user };
   // No user and no error is not something the account service says. Treat it
   // as no answer rather than inventing a refusal.
-  return { status: 'unavailable', cause: new Error('account lookup was empty') };
+  return {
+    status: 'unavailable',
+    cause: new Error('account lookup was empty'),
+  };
 }
 
 /**

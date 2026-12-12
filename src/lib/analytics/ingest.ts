@@ -90,7 +90,7 @@ export function ingestRecordFor(
  * nothing waits on it; without a bound a stalled ingest origin held each
  * server send open until the platform ended the function.
  */
-export const INGEST_TIMEOUT_MS = 5_000;
+const INGEST_TIMEOUT_MS = 5_000;
 
 /**
  * A server-sent batch that did not arrive is a hole in the download funnel
@@ -144,11 +144,11 @@ export async function sendToIngest(
     }
     return response.ok;
   } catch (cause) {
-    // An error's name is a fixed word (TimeoutError, TypeError); its message
-    // can carry the URL, so it is never written.
     reportServerSendFailure(
       records,
-      cause instanceof Error ? cause.name : 'unknown'
+      cause instanceof Error && cause.name === 'TimeoutError'
+        ? 'timeout'
+        : 'network'
     );
     return false;
   }

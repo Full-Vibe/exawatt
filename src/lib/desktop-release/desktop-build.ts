@@ -95,9 +95,8 @@ export const DESKTOP_FEED_REVALIDATE_SECONDS = 60;
  * Reads go through Next's data cache by default. `/download`, the artifact
  * redirect and the changelog check in `src/proxy.ts` each used to read the
  * feed afresh on every request, behind an 8 s timeout: a slow bucket slowed
- * every visitor, and a failing one took the download offer away. Next keeps
- * the last good answer while a refresh fails, and only a read with nothing
- * stored behind it is `unreadable` (BUG-363).
+ * every visitor. The proxy also keeps its own warm-worker cache because
+ * Next's data cache is unavailable in Proxy (BUG-363).
  */
 export async function readDesktopBuild(
   distribution: DistributionContractV2 = resolvedDistribution(),
@@ -112,7 +111,9 @@ export async function readDesktopBuild(
       signal: AbortSignal.timeout(8_000),
     });
     if (!response.ok) {
-      recordServerFailure('desktop-feed.unreadable', { status: response.status });
+      recordServerFailure('desktop-feed.unreadable', {
+        status: response.status,
+      });
       return { status: 'unreadable', reason: `HTTP ${response.status}` };
     }
     const build = parseLatestMacFeed(await response.text(), feedUrl);

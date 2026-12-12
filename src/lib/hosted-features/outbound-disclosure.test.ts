@@ -374,6 +374,9 @@ const OUTBOUND_CALL_SITES: Record<string, string | readonly string[] | null> = {
   'src/lib/operator-stats/public.ts': '## 5. Supabase',
   'src/lib/server/authenticated-supabase.ts': '## 5. Supabase',
   'src/proxy.ts': '## 5. Supabase',
+  'src/lib/supabase/server.ts': '## 5. Supabase',
+  // Scripted HTTP backend for tests. No outbound transport.
+  'src/lib/server/supabase-backend.test-support.ts': null,
 };
 
 /** Comments quote hostnames and describe requests; read code, not prose. */

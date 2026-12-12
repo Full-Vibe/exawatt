@@ -264,9 +264,10 @@ trees: an entrypoint must be declared on exactly one side, and nothing under
 
 The ENG-031 homepage copy contract is public and versioned: five stable scene
 keys and the two homepage action labels. The official hosted page reads one
-anon-readable `homepage_copy_current` snapshot per request, shares it with
-server metadata and the client story, and falls back to checked-in copy when
-the account store is absent or unavailable. The private company overlay owns
+anon-readable `homepage_copy_current` snapshot through Next's data cache and
+shares it with server metadata and the client story. Publish and restore expire
+the cache. A failed refresh leaves the last good snapshot intact. With no
+cached answer, a failed read logs the checked-in fallback as unavailable. The private company overlay owns
 `/admin`, a separate homepage-editor allowlist, request-bound confirmed-user
 checks, named variants, and service-role-only atomic publish/restore operations.
 Only the singleton published document is public; variants and immutable
@@ -304,6 +305,13 @@ abort, a transport failure, a response lost while its body was read, a
 protocol error, or a service problem with its status and `retryable`. A lost
 response is an unknown outcome and retryable; only an answer that arrived and
 does not conform is a protocol error (BUG-356).
+Hosted bearer routes share `runServiceRoute` for version and media checks,
+bounded body reads, a request deadline, private responses and a content-free
+outcome record. A refused credential returns 401. An unavailable account
+service returns a retryable 503. Paid calls claim quota against database time
+and refund failed provider calls through the service role. Feedback limits
+count committed reports so retries can reconcile existing attachments.
+Invites spend a slot and record the redemption in one transaction.
 
 Official release and company dogfood are stricter consumers of the same
 boundary: they refuse an absent or unbranded JSON contract before building,

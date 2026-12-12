@@ -15,7 +15,7 @@
  * - `fetch` rejects with a `DOMException` (`TimeoutError`, `AbortError`) or a
  *   `TypeError`.
  */
-export type FailureCause = string;
+type FailureCause = string;
 
 const SQLSTATE = /^[0-9A-Z]{5}$/;
 const POSTGREST = /^PGRST\d{3}$/;
@@ -28,6 +28,11 @@ function transportWord(text: string): FailureCause | null {
 }
 
 export function failureCause(cause: unknown): FailureCause {
+  return classify(cause, 4);
+}
+
+function classify(cause: unknown, depth: number): FailureCause {
+  if (depth === 0) return 'unknown';
   if (cause === null || cause === undefined) return 'unknown';
   if (typeof cause !== 'object') return 'unknown';
 
@@ -59,7 +64,7 @@ export function failureCause(cause: unknown): FailureCause {
   // storage-js wraps the transport failure; auth-js and storage-js carry the
   // upstream HTTP status.
   if (record.originalError !== undefined) {
-    const inner = failureCause(record.originalError);
+    const inner = classify(record.originalError, depth - 1);
     if (inner !== 'unknown') return inner;
   }
   if (
@@ -76,7 +81,7 @@ export function failureCause(cause: unknown): FailureCause {
   if (name === 'TypeError') return 'network';
 
   if (record.cause !== undefined && record.cause !== cause) {
-    const inner = failureCause(record.cause);
+    const inner = classify(record.cause, depth - 1);
     if (inner !== 'unknown') return inner;
   }
   return 'unknown';

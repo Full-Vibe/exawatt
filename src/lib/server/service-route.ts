@@ -11,7 +11,10 @@ import {
   type Authentication,
 } from './authenticated-supabase';
 import { failureCause } from './failure-cause';
-import { readBoundedRequestBody, RequestBodyTooLargeError } from './request-body';
+import {
+  readBoundedRequestBody,
+  RequestBodyTooLargeError,
+} from './request-body';
 
 /**
  * The one boundary every bearer-authenticated hosted route runs through
@@ -229,7 +232,11 @@ export async function runServiceRoute<Body = undefined>(
       phase = 'body';
       try {
         body = config.body.parse(
-          await readBoundedRequestBody(request, config.body.maxBytes),
+          await readBoundedRequestBody(
+            request,
+            config.body.maxBytes,
+            deadline.signal
+          ),
           request
         );
       } catch (cause) {
@@ -263,6 +270,7 @@ export async function runServiceRoute<Body = undefined>(
 
     phase = 'handler';
     try {
+      deadline.signal.throwIfAborted();
       const response = await config.handle({
         request,
         supabase: authentication.supabase,
@@ -288,8 +296,10 @@ export async function runServiceRoute<Body = undefined>(
     }
   }
 
-  // `respond` settles every failure into an answer, so this cannot reject.
-  const settled = await Promise.race([respond(), expired]);
+  const answer = respond().catch(cause =>
+    problem({ status: 503, retryable: true, ...config.unavailable }, cause)
+  );
+  const settled = await Promise.race([answer, expired]);
   clearTimeout(timer);
   const expiredFirst = settled === null;
   const ending: Ending = settled ?? {

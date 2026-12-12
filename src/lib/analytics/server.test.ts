@@ -4,6 +4,7 @@ import {
   parseDistributionContract,
 } from '@exawatt/core/distribution';
 import { ANALYTICS_ALLOWLIST_VERSION } from './events';
+import { sendToIngest } from './ingest';
 import { captureServerEvent } from './server';
 
 const OFFICIAL = parseDistributionContract({
@@ -54,6 +55,27 @@ describe('download_requested, recorded by the server', () => {
         },
       ]
     );
+  });
+
+  it('bounds the send and reports transport failure without the visitor id', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const send = vi.fn<typeof fetch>(async () => {
+      throw new DOMException(VISITOR, 'TimeoutError');
+    });
+    try {
+      expect(
+        await captureServerEvent(DOWNLOAD, VISITOR, {
+          distribution: OFFICIAL,
+          nodeEnv: 'production',
+          send: (target, records) => sendToIngest(target, records, send),
+        })
+      ).toBe(false);
+      expect(send.mock.calls[0][1]?.signal).toBeInstanceOf(AbortSignal);
+      expect(log).toHaveBeenCalledOnce();
+      expect(JSON.stringify(log.mock.calls)).not.toContain(VISITOR);
+    } finally {
+      log.mockRestore();
+    }
   });
 
   it('records nothing without a visitor id, which an opted-out browser never sends', async () => {

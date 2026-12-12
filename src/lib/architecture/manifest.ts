@@ -780,7 +780,7 @@ export const architectureManifest = {
           id: 'supabase-data',
           label: 'Configured Account + Hosted Data',
           summary:
-            'Optional account auth plus private hosted adapters for quota, feedback, operator aggregates, app data, artifacts, signed updates, and homepage copy editing. The homepage reads one public published snapshot through a versioned contract, with a checked-in Community fallback; private variants, history, and atomic writes require the separately authorized homepage-editor capability. Public callers consume source-neutral DTOs and server-derived capabilities rather than database schemas or browser allowlists.',
+            'Optional account auth plus private hosted adapters for quota, feedback, operator aggregates, app data, artifacts, signed updates, and homepage copy editing. One hosted request boundary separates rejected credentials from outages, enforces deadlines and records each outcome. Paid calls refund provider failures, feedback counts committed reports and invite redemption is atomic. The homepage reads a cached publication with a checked-in Community fallback. Private variants, history, and atomic writes require the separately authorized homepage-editor capability. Public callers consume source-neutral DTOs and server-derived capabilities rather than database schemas or browser allowlists.',
           layer: 'infrastructure',
           status: 'implemented',
           x: 760,

@@ -148,7 +148,13 @@ function walkShipped(): string[] {
         continue;
       }
       if (!/\.tsx?$/.test(entry)) continue;
-      if (/\.(test|spec|test-support)\.tsx?$/.test(entry)) continue;
+      if (/\.(test|spec)\.tsx?$/.test(entry)) continue;
+      // A real SDK client over a scripted fetch, imported exclusively by tests.
+      if (
+        path.relative(REPO_ROOT, child) ===
+        'src/lib/server/supabase-backend.test-support.ts'
+      )
+        continue;
       if (/\.d\.ts$/.test(entry)) continue;
       found.push(path.relative(REPO_ROOT, child));
     }

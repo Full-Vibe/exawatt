@@ -42,7 +42,7 @@ export interface BackendCall {
 }
 
 /** Return a response, or throw to fail the transport. */
-export type BackendResponder = (
+type BackendResponder = (
   call: BackendCall
 ) => Response | Promise<Response>;
 
@@ -109,9 +109,12 @@ export const backendReply = {
     );
   },
   authError(status: number, code: string, message: string): Response {
-    return Response.json({ code: status, error_code: code, msg: message }, {
-      status,
-    });
+    return Response.json(
+      { code: status, error_code: code, msg: message },
+      {
+        status,
+      }
+    );
   },
   bytes(bytes: Uint8Array, contentType: string): Response {
     return new Response(Uint8Array.from(bytes), {

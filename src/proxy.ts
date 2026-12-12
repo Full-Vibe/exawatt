@@ -1,5 +1,6 @@
 import { createServerClient } from '@supabase/ssr';
-import { isAuthRetryableFetchError } from '@supabase/supabase-js';
+import { boundedFetch, lookUpUser } from '@/lib/server/authenticated-supabase';
+import { recordServerFailure } from '@/lib/server/server-log';
 import { NextResponse, type NextRequest } from 'next/server';
 import { isUnreleasedVersion } from '@/lib/changelog/changelog.mjs';
 import { readPublishedVersion } from '@/lib/changelog/published-version';
@@ -173,8 +174,7 @@ export async function proxy(request: NextRequest) {
       global: {
         // Bound the validation round-trip so a dead network degrades to
         // fail-open instead of hanging the navigation.
-        fetch: (input, init) =>
-          fetch(input, { ...init, signal: AbortSignal.timeout(4000) }),
+        fetch: boundedFetch(fetch, 4000),
       },
       cookies: {
         getAll() {
@@ -195,21 +195,12 @@ export async function proxy(request: NextRequest) {
     }
   );
 
-  try {
-    const {
-      data: { user },
-      error,
-    } = await supabase.auth.getUser();
-    // Network failure with a session cookie present: fail open. The page's
-    // own data loads surface the offline state; a redirect to sign-in here
-    // would strand a signed-in user who is merely offline. (supabase-js
-    // reports network failures as a retryable error, it does not throw.)
-    if (!user && !isAuthRetryableFetchError(error)) {
-      return signInRedirect(request);
-    }
-  } catch {
-    // Unexpected throw (e.g. abort surfacing directly): same fail-open rule.
-  }
+  // Protected pages and actions check authorization themselves. An outage
+  // here should not send their signed-in user back to sign-in.
+  const lookup = await lookUpUser(supabase);
+  if (lookup.status === 'rejected') return signInRedirect(request);
+  if (lookup.status === 'unavailable')
+    recordServerFailure('proxy.account-unavailable', lookup.cause);
 
   return supabaseResponse;
 }

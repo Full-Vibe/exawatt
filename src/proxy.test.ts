@@ -191,6 +191,17 @@ describe('proxy offline authority', () => {
     expect(response.headers.get('location')).toBeNull();
   });
 
+  it.each([429, 500])(
+    'does not sign the caller out when auth answers %s',
+    async status => {
+      vi.stubGlobal('fetch', async () =>
+        Response.json({ msg: 'try later' }, { status })
+      );
+      const response = await proxy(request('/admin', sessionCookie()));
+      expect(response.headers.get('location')).toBeNull();
+    }
+  );
+
   it('still redirects when validation succeeds and reports no user', async () => {
     const fetchSpy = vi.fn(() =>
       Promise.resolve(

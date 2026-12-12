@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { readBoundedRequestBody, RequestBodyTooLargeError } from './request-body';
+import {
+  readBoundedRequestBody,
+  RequestBodyTooLargeError,
+} from './request-body';
 
 describe('readBoundedRequestBody', () => {
   it('stops reading a streamed request once its byte budget is exceeded', async () => {
