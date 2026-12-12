@@ -1203,7 +1203,13 @@ is in the ledger as unconfirmed, not missing; a message the ledger cannot
 take is refused and handed to nobody. A door has 30 s to answer: past that
 the delivery reads `unknown`, the recipient's line moves on to the next
 message, and what the door says later is logged as the next delivery change.
-Ledger and deadline failures are `bus.*` lines in `logs/main.jsonl`. As the
+The dispatcher rechecks the recipient after waiting in line and before
+typing. It never presses Enter into a question that opened during the paste.
+A queued answer arms the turn watcher before its delivery update reaches
+disk. Ledger calls have a 10 s deadline. A file with stalled I/O refuses
+new work until that operation settles. A failed prune cannot undo an append
+and blocks growth until maintenance succeeds. Ledger and deadline failures
+are `bus.*` lines in `logs/main.jsonl`. As the
 core hands a message to a door it tells the attention monitor whose turn the
 message opens (`expectTurn`: the operator for an operator message, the peer
 for a peer's note) and what a message delivered into a running turn becomes,
@@ -1561,8 +1567,11 @@ Built:
   `unattended-command.ratchet.test.ts` fails on any other main-process file
   that imports `child_process` and on any spawn or exec call that passes
   Node's `timeout`; the SSH tunnel and its remote exec are the two listed
-  exceptions. Stopping a Session's process groups starts no process at all:
-  it signals the group first and verifies with `kill(-pgid, 0)`;
+  exceptions. Stopping a Session signals and verifies the PTY root group
+  with `kill(-pgid, 0)` without forking. That check covers only members of
+  the root group. A job in an independent process group may outlive it.
+  A process tree snapshot alone is insufficient proof of ownership for
+  signalling another group. This scope is exercised in `process-groups.test.ts`.
 - standing main-thread stall instrumentation
   (`electron/main/main-thread-stall-trace.ts`). A beachball is a main process
   not servicing its run loop, and it freezes every window and every IPC reply.

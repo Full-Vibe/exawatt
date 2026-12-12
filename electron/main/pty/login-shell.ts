@@ -136,8 +136,9 @@ export function createDefaultShellResolver(
 
   return async () => {
     if (known) return known;
+    const now = sources.now();
     const waiting =
-      failedAt !== null && sources.now() - failedAt < sources.retryMs;
+      failedAt !== null && now >= failedAt && now - failedAt < sources.retryMs;
     if (!waiting) {
       const named = await askDirectory();
       if (named) return named;

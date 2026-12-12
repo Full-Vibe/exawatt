@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawn } from 'child_process';
+import { once } from 'events';
 import { stopProcessGroups } from './process-groups';
 
 /** The process table, read by the test alone: an oracle the code under test
@@ -74,6 +75,42 @@ describe.runIf(process.platform !== 'win32')('stopProcessGroups', () => {
     expect(signals[0]).toEqual([-child.pid, 'SIGHUP']);
     // Everything it did, it did to that one group.
     expect(signals.every(([pid]) => pid === -child.pid!)).toBe(true);
+  });
+
+  it('limits the stop to the owned group when a child starts an independent job', async () => {
+    const root = spawn(
+      process.execPath,
+      [
+        '-e',
+        `
+      const job = require('child_process').spawn('/bin/sleep', ['30'], {
+        detached: true, stdio: 'ignore'
+      });
+      console.log(job.pid);
+    `,
+      ],
+      { detached: true, stdio: ['ignore', 'pipe', 'ignore'] }
+    );
+    if (!root.pid) throw new Error('No child pid');
+    let job = 0;
+    try {
+      const [bytes] = await once(root.stdout, 'data');
+      job = Number(String(bytes).trim());
+      expect(job).toBeGreaterThan(1);
+      expect(processTable()).toContainEqual({ pid: job, pgid: job });
+      await stopProcessGroups([root.pid], () => {});
+      const remaining = processTable();
+      expect(remaining.some(item => item.pgid === root.pid)).toBe(false);
+      expect(remaining).toContainEqual({ pid: job, pgid: job });
+    } finally {
+      root.kill('SIGKILL');
+      if (job > 1) {
+        process.kill(job, 'SIGKILL');
+        await expect
+          .poll(() => processTable().some(item => item.pid === job))
+          .toBe(false);
+      }
+    }
   });
 
   it('asks the process itself when its pid names no group', async () => {

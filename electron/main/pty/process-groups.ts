@@ -7,7 +7,9 @@
  * `ps` hung, nothing was signalled at all and the stop never answered
  * (BUG-357). Now the group is signalled first and asked afterwards, both
  * through `kill(2)`, which cannot hang: signal 0 to a group answers whether
- * any member is left.
+ * any member is left. This covers only the group led by each PTY root.
+ * A job-control shell may create other groups. Exawatt has no authority
+ * over their lifetime merely because it launched that shell.
  */
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -66,9 +68,9 @@ export async function stopProcessGroups(
     if (sent !== 'sent') fallback(pid, 'SIGHUP');
   }
 
-  const deadline = Date.now() + graceMs;
+  const deadline = performance.now() + graceMs;
   let unresolved = remaining(groups);
-  while (unresolved.size > 0 && Date.now() < deadline) {
+  while (unresolved.size > 0 && performance.now() < deadline) {
     await sleep(75);
     unresolved = remaining(unresolved);
   }

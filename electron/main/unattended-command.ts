@@ -37,6 +37,7 @@ import {
   type ChildProcess,
   type ChildProcessWithoutNullStreams,
 } from 'child_process';
+import { once } from 'events';
 import { signalChildProcess } from './child-process-lifecycle';
 import type { DiagnosticRecorder } from './diagnostics-log';
 
@@ -103,7 +104,7 @@ function reportFailure(
 ): void {
   const now = Date.now();
   const last = reported.get(label);
-  if (last && now - last.at < REPORT_INTERVAL_MS) {
+  if (last && now >= last.at && now - last.at < REPORT_INTERVAL_MS) {
     last.unreported += 1;
     return;
   }
@@ -214,8 +215,9 @@ export function runCommand(
      * so wait for one whole I/O pass that brings nothing, then answer.
      */
     const awaitQuietPipes = () => {
+      if (settled) return;
+      const seen = chunks;
       quiet = setTimeout(() => {
-        const seen = chunks;
         // `setImmediate` runs after this loop turn's I/O phase.
         setImmediate(() => {
           if (settled) return;
@@ -301,11 +303,11 @@ export async function commandOutput(
  * confirms the exit. Detached here means "own group", never `unref`: the
  * child reads its stdin, which closes when Exawatt is gone.
  */
-export function startCommand(
+export async function startCommand(
   file: string,
   args: readonly string[],
-  options: { cwd?: string; env?: NodeJS.ProcessEnv }
-): ChildProcessWithoutNullStreams {
+  options: { label: string; cwd?: string; env?: NodeJS.ProcessEnv }
+): Promise<ChildProcessWithoutNullStreams> {
   const child = spawn(file, [...args], {
     cwd: options.cwd,
     env: options.env,
@@ -313,5 +315,18 @@ export function startCommand(
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   absorbStreamErrors(child);
+  // Node reports ENOENT/EAGAIN asynchronously, with no pid and no exit.
+  // Listen in the spawn turn, before a pending launch can be superseded.
+  // Only hand off a real process whose exit the client can wait for.
+  child.on('error', error => {
+    reportFailure(
+      options.label,
+      child.pid === undefined ? 'not-started' : 'child-error',
+      {
+        code: errorCode(error),
+      }
+    );
+  });
+  await once(child, 'spawn');
   return child;
 }

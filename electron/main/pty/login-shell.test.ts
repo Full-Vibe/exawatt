@@ -356,6 +356,18 @@ describe('the default shell (BUG-357)', () => {
     expect(await defaultShell()).toBe('/opt/homebrew/bin/fish');
   });
 
+  it('retries a failed read after a backwards clock change', async () => {
+    const { defaultShell, reads, advance } = resolver();
+    const first = defaultShell();
+    reads[0](null);
+    await first;
+    advance(-1);
+    const retry = defaultShell();
+    expect(reads).toHaveLength(2);
+    reads[1]('/bin/fish');
+    expect(await retry).toBe('/bin/fish');
+  });
+
   it('degrades past a shell that directory services names but that cannot run', async () => {
     const { defaultShell, reads } = resolver('');
     const asked = defaultShell();

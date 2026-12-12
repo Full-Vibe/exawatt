@@ -378,6 +378,7 @@ async function launchCodexAppServer(): Promise<ChildProcessWithoutNullStreams> {
   // Its own process group: the login shell is only a wrapper (fish does not
   // `exec` its last command), and a stop has to reach the app-server itself.
   return startCommand(launch.file, launch.args, {
+    label: 'codex.app-server',
     cwd: launch.cwd,
     env: { ...process.env, SHELL: shell },
   });
@@ -488,6 +489,9 @@ export class CodexAppServerClient implements CodexDelegationProtocol {
 
   private async open(generation: number): Promise<void> {
     const child = await this.launch();
+    child.on('error', error => {
+      if (this.process === child) this.fail(error);
+    });
     if (this.generation !== generation) {
       this.stop(child);
       throw new Error('Codex app-server connection superseded');
@@ -510,9 +514,6 @@ export class CodexAppServerClient implements CodexDelegationProtocol {
     child.stderr.on('data', chunk => {
       if (this.process !== child) return;
       this.stderrTail = `${this.stderrTail}${String(chunk)}`.slice(-4_096);
-    });
-    child.on('error', error => {
-      if (this.process === child) this.fail(error);
     });
     child.on('exit', (code, signal) => {
       if (this.process !== child) return;

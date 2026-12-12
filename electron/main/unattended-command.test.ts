@@ -1,4 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
+import { EventEmitter } from 'events';
+import { PassThrough } from 'stream';
 import {
   CommandFailed,
   commandOutput,
@@ -16,6 +19,11 @@ import { stopChildProcess } from './child-process-lifecycle';
  * milliseconds, and a run that must time out can never finish early.
  */
 
+vi.mock('child_process', async importOriginal => {
+  const original = await importOriginal<typeof import('child_process')>();
+  return { ...original, spawn: vi.fn(original.spawn) };
+});
+
 const SH = '/bin/sh';
 const options = { label: 'test.command', timeoutMs: 30_000, maxBuffer: 4096 };
 
@@ -26,7 +34,10 @@ beforeEach(() => {
     recorded.push([event, fields])
   );
 });
-afterEach(() => configureCommandDiagnostics(() => {}));
+afterEach(() => {
+  vi.useRealTimers();
+  configureCommandDiagnostics(() => {});
+});
 
 describe.runIf(process.platform !== 'win32')('runCommand', () => {
   it('answers with the exit status and output of a command that ran', async () => {
@@ -77,6 +88,40 @@ describe.runIf(process.platform !== 'win32')('runCommand', () => {
     expect(recorded).toEqual([
       ['command.failed', { label: 'test.command', outcome: 'pipes-held' }],
     ]);
+  });
+
+  it('allows a full quiet interval after bytes that arrive during the post-exit drain', async () => {
+    vi.useFakeTimers();
+    const child = Object.assign(new EventEmitter(), {
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      exitCode: 0,
+      signalCode: null,
+    });
+    vi.mocked(spawn).mockReturnValueOnce(
+      child as unknown as ChildProcessWithoutNullStreams
+    );
+    const run = runCommand(SH, [], options);
+    child.emit('exit', 0, null);
+    await vi.advanceTimersByTimeAsync(120);
+    child.stdout.write('first');
+    await vi.advanceTimersByTimeAsync(60);
+    child.stdout.write('second');
+    child.emit('close', 0, null);
+    expect(await run).toMatchObject({ kind: 'exited', stdout: 'firstsecond' });
+    expect(recorded).toEqual([]);
+  });
+
+  it('reports again after the wall clock moves backwards', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const missing = () =>
+      runCommand('/nonexistent/exawatt-no-such-tool', [], options);
+    await missing();
+    await missing();
+    vi.setSystemTime(Date.now() - 1);
+    await missing();
+    expect(recorded).toHaveLength(2);
+    expect(recorded[1][1]).toMatchObject({ unreported: 1 });
   });
 
   it('reads everything a command printed before it exited', async () => {
@@ -161,8 +206,20 @@ describe.runIf(process.platform !== 'win32')('commandOutput', () => {
 });
 
 describe.runIf(process.platform !== 'win32')('startCommand', () => {
+  it('rejects the launch of a missing server without waiting for an impossible exit', async () => {
+    await expect(
+      startCommand('/nonexistent/exawatt-no-such-server', [], options)
+    ).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(recorded).toEqual([
+      [
+        'command.failed',
+        { label: options.label, outcome: 'not-started', code: 'ENOENT' },
+      ],
+    ]);
+  });
+
   it('starts a child in its own process group, on pipes, that a group stop ends', async () => {
-    const child = startCommand(SH, ['-c', 'sleep 30 & cat'], {});
+    const child = await startCommand(SH, ['-c', 'sleep 30 & cat'], options);
     try {
       expect(child.pid).toBeGreaterThan(1);
       // A write to a child that has gone is an `error` event on stdin; the

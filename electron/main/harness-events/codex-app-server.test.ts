@@ -52,6 +52,7 @@ const session = (over: Partial<PtySessionRecord> = {}): PtySessionRecord => ({
   startedAt: 1,
   exited: false,
   exitCode: null,
+  exitSignal: null,
   lastDataAt: 1,
   harnessSessionId: ROOT,
   ...over,
@@ -239,7 +240,8 @@ describe('Codex 0.147 protocol shape', () => {
  * with `exit`, as a real child does. `ignores` scripts one that does not.
  */
 function fakeChild(ignores: NodeJS.Signals[] = []) {
-  return Object.assign(new EventEmitter(), {
+  const events = new EventEmitter();
+  return Object.assign(events, {
     stdin: new PassThrough(),
     stdout: new PassThrough(),
     stderr: new PassThrough(),
@@ -252,7 +254,7 @@ function fakeChild(ignores: NodeJS.Signals[] = []) {
       this.signals.push(signal);
       if (ignores.includes(signal) || this.signalCode) return true;
       this.signalCode = signal;
-      queueMicrotask(() => this.emit('exit', null, signal));
+      queueMicrotask(() => events.emit('exit', null, signal));
       return true;
     },
   });
@@ -274,6 +276,7 @@ function fakeAppServer(ignores: NodeJS.Signals[] = []) {
     );
   });
   return process as unknown as ChildProcessWithoutNullStreams & {
+    stdout: PassThrough;
     signals: NodeJS.Signals[];
   };
 }
@@ -365,6 +368,7 @@ describe('Codex app-server connection custody', () => {
       'rejected',
     ]);
     expect(child.killed).toBe(true);
+    expect(() => child.emit('error', new Error('superseded'))).not.toThrow();
   });
 });
 
@@ -972,7 +976,7 @@ describe('CodexDelegationObserver', () => {
     const h = harness();
     let resolve!: (value: {
       turn: null;
-      questions: string[];
+      questions: { id: string; turnId: string | null }[];
       answered: string[];
     }) => void;
     let started!: () => void;
