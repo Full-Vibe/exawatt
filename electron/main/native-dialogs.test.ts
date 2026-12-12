@@ -461,6 +461,28 @@ describe('native dialog broker: folder requests', () => {
     await expect(request).resolves.toEqual({ status: 'picked', path: '/p' });
   });
 
+  it('recovers a lost folder panel on platforms without sheet events and discards its late answer', async () => {
+    vi.useFakeTimers();
+    const { dialogs, native, record } = broker({ platform: 'linux' });
+    const parent = window(1);
+    const first = dialogs.openDirectory(parent);
+    await vi.runOnlyPendingTimersAsync();
+    expect(record).toHaveBeenCalledWith(
+      'native-dialog.turn-released',
+      expect.objectContaining({ kind: 'open-directory' })
+    );
+    await expect(first).resolves.toMatchObject({ status: 'failed' });
+    const second = dialogs.openDirectory(parent);
+    expect(native.panels).toHaveLength(2);
+    native.panels[0].answer(picked('/lost'));
+    native.panels[1].answer(picked('/new'));
+    await expect(second).resolves.toEqual({ status: 'picked', path: '/new' });
+    expect(record).toHaveBeenCalledWith(
+      'native-dialog.late-answer',
+      expect.objectContaining({ kind: 'open-directory' })
+    );
+  });
+
   it('falls back to the default title for an unusable one', async () => {
     const { dialogs, native } = broker();
     const parent = window(1);
@@ -691,6 +713,43 @@ describe('native dialog broker: a question the operator is waiting on', () => {
     expect(native.boxes).toHaveLength(1);
   });
 
+  it('handles a synchronous throw after the sheet deadline as a typed failure', async () => {
+    vi.useFakeTimers();
+    const { dialogs, native, record } = broker();
+    const prompt = dialogs.messageBox(window(1), QUIT);
+    native.showMessageBox.mockImplementationOnce(() => {
+      throw new Error('modal unavailable');
+    });
+    await vi.advanceTimersByTimeAsync(SHEET_PRESENTATION_DEADLINE_MS);
+    await expect(prompt).resolves.toEqual({
+      status: 'failed',
+      detail: 'modal unavailable',
+    });
+    expect(record).toHaveBeenCalledWith(
+      'native-dialog.failed',
+      expect.objectContaining({ reason: 'error' })
+    );
+  });
+
+  it('releases a withdrawn window turn even if the native call ignores abort', async () => {
+    const { dialogs, native } = broker({ platform: 'linux' });
+    const parent = window(1);
+    const controller = new AbortController();
+    native.showMessageBox.mockImplementationOnce(
+      () => new Promise(() => undefined)
+    );
+    const prompt = dialogs.messageBox(parent, {
+      ...QUIT,
+      signal: controller.signal,
+    });
+    controller.abort();
+    await expect(prompt).resolves.toEqual({ status: 'withdrawn' });
+    const retry = dialogs.messageBox(parent, QUIT);
+    expect(native.showMessageBox).toHaveBeenCalledTimes(2);
+    native.boxes[0].answer(pressed(1));
+    await expect(retry).resolves.toEqual(answered(1));
+  });
+
   it('turns a thrown native call into a failure, and keeps the window moving', async () => {
     const { dialogs, native, record } = broker();
     const parent = window(1);
@@ -752,6 +811,22 @@ describe('native dialog broker: a question main raises on its own', () => {
     await expect(prompt).resolves.toEqual(answered(1));
   });
 
+  it.each(['hidden', 'minimized'] as const)(
+    'defers an unattended prompt on a %s parent without asking or focusing',
+    async state => {
+      const { dialogs, native } = broker();
+      const parent = window(1);
+      parent.state.visible = state !== 'hidden';
+      parent.state.minimized = state === 'minimized';
+      const prompt = dialogs.messageBoxOnWindow(parent, {
+        message: 'Recover?',
+      });
+      expect(native.showMessageBox).not.toHaveBeenCalled();
+      expect(parent.focus).not.toHaveBeenCalled();
+      await expect(prompt).resolves.toMatchObject({ status: 'not-shown' });
+    }
+  );
+
   it('is not shown, and never app-modal, when its sheet does not begin', async () => {
     vi.useFakeTimers();
     const { dialogs, native, record } = broker();
@@ -761,7 +836,6 @@ describe('native dialog broker: a question main raises on its own', () => {
       return new Promise(() => {});
     });
     const parent = window(1);
-    parent.state.minimized = true;
     const prompt = dialogs.messageBoxOnWindow(parent, {
       message: 'Reload?',
       buttons: ['Reload', 'Quit'],
@@ -784,7 +858,7 @@ describe('native dialog broker: a question main raises on its own', () => {
         kind: 'message-box',
         reason: 'not-presented',
         asked: true,
-        windowMinimized: true,
+        windowMinimized: false,
       })
     );
     // Nothing holds the control that asked for a folder either, and no

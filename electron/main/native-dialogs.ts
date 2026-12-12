@@ -122,6 +122,11 @@ export const SHEET_PRESENTATION_DEADLINE_MS = 2_000;
  */
 export const UNSETTLED_CALL_HOLD_MS = 10_000;
 
+// Without sheet events a lost picker and a person browsing folders look
+// identical. Allow a long browse, then release the caller and ignore any
+// late selection. Electron gives openDirectory no signal for withdrawal.
+const UNOBSERVABLE_PICKER_HOLD_MS = 10 * 60_000;
+
 const DEFAULT_DIRECTORY_TITLE = 'Open project directory';
 
 type DialogKind = 'open-directory' | 'message-box';
@@ -141,7 +146,7 @@ interface DialogRequest<W extends DialogParent> {
   expire(asked: boolean, line: Line<W>): void;
   /** Its window closed before it was answered. */
   windowGone(): void;
-  /** Its turn was taken back from a call with nothing on screen. */
+  /** Its turn was taken back from a call with no observable dialog. */
   abandoned(): void;
 }
 
@@ -151,7 +156,7 @@ interface NativeCall<W extends DialogParent> {
   readonly askedAt: number;
   /** Its own sheet began. */
   begun: boolean;
-  /** Runs while the call has nothing on screen. */
+  /** Runs while the call has no observable dialog on screen. */
   hold: ReturnType<typeof setTimeout> | null;
 }
 
@@ -230,8 +235,8 @@ interface Line<W extends DialogParent> {
  * records are how the next one will say.
  *
  * Other platforms announce no sheets, so a dialog there counts as on screen
- * from the moment it is asked: the wait for a turn is bounded the same way,
- * and there is nothing to observe after it.
+ * from the moment it is asked. A caller may withdraw a message box.
+ * A picker has no withdrawal signal so it has a generous separate bound.
  */
 export function createNativeDialogBroker<W extends DialogParent>(deps: {
   platform: NodeJS.Platform;
@@ -311,7 +316,7 @@ export function createNativeDialogBroker<W extends DialogParent>(deps: {
     call.hold = null;
   }
 
-  function startHold(line: Line<W>, call: NativeCall<W>) {
+  function startHold(line: Line<W>, call: NativeCall<W>, duration = holdMs) {
     stopHold(call);
     call.hold = setTimeout(() => {
       call.hold = null;
@@ -328,7 +333,7 @@ export function createNativeDialogBroker<W extends DialogParent>(deps: {
         call.request.abandoned();
       }
       pump(line);
-    }, holdMs);
+    }, duration);
   }
 
   // --- lines --------------------------------------------------------------
@@ -402,6 +407,16 @@ export function createNativeDialogBroker<W extends DialogParent>(deps: {
         request.windowGone();
         continue;
       }
+      // Check at the turn, too. The window may have been hidden while
+      // the question was waiting behind another sheet.
+      if (
+        request.kind === 'message-box' &&
+        (!line.parent.isVisible() || line.parent.isMinimized())
+      ) {
+        stopClock(request);
+        request.expire(false, line);
+        continue;
+      }
       const call: NativeCall<W> = {
         request,
         askedAt: Date.now(),
@@ -416,6 +431,9 @@ export function createNativeDialogBroker<W extends DialogParent>(deps: {
         startHold(line, call);
       } else {
         stopClock(request);
+        if (request.kind === 'open-directory') {
+          startHold(line, call, UNOBSERVABLE_PICKER_HOLD_MS);
+        }
       }
       line.parent.focus();
       void request.ask(line.parent, call).finally(() => {
@@ -494,7 +512,26 @@ export function createNativeDialogBroker<W extends DialogParent>(deps: {
         resolve(outcome);
       };
       /** Its sheet, if it has one, closes with the caller's signal. */
-      const withdraw = () => settle({ status: 'withdrawn' });
+      const withdraw = () => {
+        const line = requested && lines.get(requested.id);
+        settle({ status: 'withdrawn' });
+        if (!line) return;
+        const queued = line.waiting.indexOf(request);
+        if (queued !== -1) line.waiting.splice(queued, 1);
+        if (line.active?.request !== request) return;
+        // Electron may never report a result, even after abort. A visible
+        // Mac sheet still owns its slot until sheet-end; other platforms
+        // have no such event to wait for.
+        const call = line.active;
+        stopHold(call);
+        line.active = null;
+        deps.record('native-dialog.turn-released', {
+          kind: request.kind,
+          reason: 'withdrawn',
+          heldMs: Date.now() - call.askedAt,
+        });
+        pump(line);
+      };
       /** What a native call's return means. Electron answers an aborted
        *  sheet with the cancel button, so the signal is read first. */
       const outcomeOf = (
@@ -519,7 +556,7 @@ export function createNativeDialogBroker<W extends DialogParent>(deps: {
       };
 
       /** Rule 4: with no window to depend on. */
-      const askAppModal = (
+      const askAppModal = async (
         why: string,
         asked: boolean,
         line: Line<W> | null
@@ -535,10 +572,17 @@ export function createNativeDialogBroker<W extends DialogParent>(deps: {
         }
         leaveWindow();
         if (asked) presentation.abort();
-        void deps.showMessageBox(null, options).then(
-          result => settle(outcomeOf(result)),
-          error => settle(failure(messageOf(error)))
-        );
+        try {
+          const result = await deps.showMessageBox(null, options);
+          if (!settled) settle(outcomeOf(result));
+          else
+            deps.record('native-dialog.late-answer', {
+              kind: request.kind,
+              appModal: true,
+            });
+        } catch (error) {
+          settle(failure(messageOf(error)));
+        }
       };
       const notShown = (
         reason: 'no-window' | 'not-presented',
@@ -579,15 +623,15 @@ export function createNativeDialogBroker<W extends DialogParent>(deps: {
           }
         },
         expire(asked, line) {
-          if (attended) askAppModal('not-presented', asked, line);
+          if (attended) void askAppModal('not-presented', asked, line);
           else notShown('not-presented', asked, line);
         },
         windowGone() {
-          if (attended) askAppModal('window-closed', false, null);
+          if (attended) void askAppModal('window-closed', false, null);
           else notShown('no-window', false, null);
         },
         abandoned() {
-          if (attended) askAppModal('no-answer', false, null);
+          if (attended) void askAppModal('no-answer', false, null);
           else settle(failure('The message box closed without an answer.'));
         },
       };
@@ -600,26 +644,25 @@ export function createNativeDialogBroker<W extends DialogParent>(deps: {
 
       const parent = live(requested);
       if (!parent) {
-        if (attended) askAppModal('no-window', false, null);
+        if (attended) void askAppModal('no-window', false, null);
         else notShown('no-window', false, null);
         return;
       }
       const line = lineFor(parent);
-      if (!attended) {
-        // AppKit decides whether a hidden window's sheet begins; the clock
-        // says whether it did.
-        enqueue(line, request, deadline);
+      if (!parent.isVisible() || parent.isMinimized()) {
+        if (attended) void askAppModal('window-hidden', false, line);
+        else notShown('not-presented', false, line);
         return;
       }
-      if (!parent.isVisible()) {
-        askAppModal('window-hidden', false, line);
+      if (!attended) {
+        enqueue(line, request, deadline);
         return;
       }
       // A window that has not been free for the deadline already is not
       // about to be, and the operator is waiting.
       const busyForMs =
         line.busySince === null ? 0 : Date.now() - line.busySince;
-      if (busyForMs >= deadline) askAppModal('window-busy', false, line);
+      if (busyForMs >= deadline) void askAppModal('window-busy', false, line);
       else enqueue(line, request, deadline - busyForMs);
     });
   }
@@ -703,7 +746,7 @@ export function createNativeDialogBroker<W extends DialogParent>(deps: {
           abandoned() {
             answer(() =>
               failed('error', {
-                detail: 'The folder dialog closed without an answer.',
+                detail: 'The folder dialog returned no answer.',
               })
             );
           },

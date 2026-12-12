@@ -76,7 +76,7 @@ function failureMessage(outcome: DirectoryPickOutcome): string | null {
     case 'unavailable':
       return 'Open the desktop app to browse folders.';
     case 'error':
-      return 'The folder picker could not be opened.';
+      return 'The folder picker failed. Try again.';
   }
 }
 
