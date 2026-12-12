@@ -98,8 +98,9 @@ function sourceStore(): ConnectedSourceStore {
  * Each budget refills (BUG-360): a server that stays away for weeks used to
  * spend the run's 600 lines and leave the rest of the run unrecorded. The
  * phase tracker already sums a reconnect ladder into a handful of lines, so
- * an hour of 120 holds many episodes. A day at both ceilings is 1,200 lines
- * of about 300 bytes, a fifth of the 2 MB this log's rotation keeps.
+ * an hour of 120 holds many episodes. Both 24-hour windows at their
+ * ceilings allow 1,200 records, plus notices and counts. A sliding day
+ * can cross a refill and include twice as many records.
  */
 const SOURCE_LOG_BUDGET: DiagnosticBudget = {
   perMinute: 30,
@@ -110,19 +111,15 @@ let diagnostics: {
   acts: DiagnosticRecorder;
   phases: DiagnosticRecorder;
 } | null = null;
-function sourceDiagnostics(): {
-  acts: DiagnosticRecorder;
-  phases: DiagnosticRecorder;
-} {
-  if (diagnostics) return diagnostics;
+function openSourceDiagnostics(logDirectory: string): void {
+  if (diagnostics) return;
   const file = createDiagnosticsLog(
-    path.join(app.getPath('userData'), 'logs', 'connected-sources.jsonl')
+    path.join(logDirectory, 'connected-sources.jsonl')
   );
   diagnostics = {
     acts: boundDiagnosticRecorder(file, SOURCE_LOG_BUDGET),
     phases: boundDiagnosticRecorder(file, SOURCE_LOG_BUDGET),
   };
-  return diagnostics;
 }
 
 function writeLine(
@@ -131,7 +128,7 @@ function writeLine(
   fields: DiagnosticFields
 ): void {
   try {
-    sourceDiagnostics()[budget](event, fields);
+    diagnostics?.[budget](event, fields);
   } catch {
     // Never load-bearing: a diagnostic that throws must not fail the act.
   }
@@ -308,7 +305,9 @@ function readSendOptions(value: unknown): SendToAgentOptions {
   };
 }
 
-export function registerConnectedSourcesIPC(): void {
+export function registerConnectedSourcesIPC(logDirectory: string): void {
+  // Reuse the known log directory. No path lookup can fail on the error path.
+  openSourceDiagnostics(logDirectory);
   handleTrusted('connected-sources:list', async () =>
     sourceStore().listViews()
   );
@@ -526,7 +525,6 @@ export function registerConnectedSourcesIPC(): void {
       result => describeOk(sourceId, result)
     );
   });
-
 }
 
 /**

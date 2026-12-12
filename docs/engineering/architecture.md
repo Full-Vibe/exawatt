@@ -1522,20 +1522,17 @@ Built:
   instrumentation may never become the reason the app is slow. Lateness
   between the system's `suspend` and `resume` is sleep, not a stall, since
   every clock Node exposes on macOS counts through sleep (BUG-223);
-- one bounded recorder for every source that can repeat
-  (`boundDiagnosticRecorder`, `electron/main/diagnostics-log.ts`), and its
-  budget refills. A source gets a burst per minute and a ceiling per hour and
-  per day, chosen from its real rate; no budget lasts the run, because a run
-  lasts weeks and a run-long budget went dark on exactly the failures it was
-  for (BUG-360). A stretch that was dropped leaves one `<label>.suppressed`
-  line saying what, how many and over how long, so a rotated log still shows
-  that records are missing; a failure line that repeats is counted and
-  rewritten in full once an hour. Rotation, not the budgets, bounds the disk:
-  two generations of the log's byte cap. A log that cannot be written keeps
-  its newest hundred lines in memory, retries every thirty seconds, writes
-  `diagnostics.log-recovered` and the kept lines when it can, and answers
-  `diagnosticsLogHealth` meanwhile. Modules record through an injected
-  `DiagnosticRecorder`; that file's header is the one place that says how;
+- main records failures through an injected `DiagnosticRecorder`.
+  `boundDiagnosticRecorder` in `electron/main/diagnostics-log.ts` refills
+  fixed minute, hour and day budgets, including after a clock rollback
+  (BUG-360). Render errors share a ceiling across their individual budgets.
+  The first held event immediately writes `<label>.suppressing`. A trailing
+  `<label>.suppressed` line counts the holds through refill or quit.
+  Repeated failures are compared after redaction and clipping, and counted
+  together even if distinct failures intervene. Rotation keeps two generations.
+  An unwritable log holds its newest hundred lines in memory, retries every
+  thirty seconds, and writes `diagnostics.log-recovered` after draining them.
+  `diagnosticsLogHealth` exposes this backlog in process without a file path.
 - one egress for those logs: the diagnostics bundle
   (`electron/main/diagnostics-report.ts`) is the only artifact that carries
   them off the machine, and it replaces every id Exawatt derives from a

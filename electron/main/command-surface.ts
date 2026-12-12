@@ -295,7 +295,8 @@ export async function bootstrapCommandSurface(
   runtime.safeAuthError = modules.auth.safeElectronAuthError;
   runtime.isLinkOutcome = modules.auth.isElectronAuthLinkOutcome;
 
-  const authLogPath = path.join(userDataPath(), 'logs', 'auth.jsonl');
+  const logDirectory = path.join(userDataPath(), 'logs');
+  const authLogPath = path.join(logDirectory, 'auth.jsonl');
   const recordAuthDiagnostic =
     modules.authDiagnostics.createPersistentAuthDiagnostics({
       logPath: authLogPath,
@@ -368,7 +369,8 @@ export async function bootstrapCommandSurface(
     },
     {
       id: 'connected-sources',
-      register: () => modules.connectedSourcesIpc.registerConnectedSourcesIPC(),
+      register: () =>
+        modules.connectedSourcesIpc.registerConnectedSourcesIPC(logDirectory),
     },
     {
       id: 'pty',

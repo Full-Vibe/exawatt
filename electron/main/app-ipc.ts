@@ -213,15 +213,13 @@ export function appChannels(deps: {
   record: DiagnosticRecorder;
   windowFor: (sender: WebContents) => CapturableWindow | null;
 }): TrustedChannels {
-  // Each kind spends its own budget, so a page looping on one cannot
-  // silence the other two, and every window refills (BUG-360). One error
-  // repeating is counted, not rewritten.
-  const renderErrors = boundDiagnosticRecorderPerEvent(deps.record, {
-    perMinute: 10,
-    perHour: 30,
-    perDay: 120,
-    countRepeats: true,
-  });
+  // A loop of any one kind leaves room for either of the other two.
+  // The shared ceiling also bounds a page looping across all three (BUG-360).
+  const renderErrors = boundDiagnosticRecorderPerEvent(
+    deps.record,
+    { perMinute: 6, perHour: 12, perDay: 24, countRepeats: true },
+    { perMinute: 12, perHour: 24, perDay: 48 }
+  );
   return {
     'app:get-build-info': () => deps.buildInfo(),
     // ENG-025 F5. `signedIn` is renderer-supplied because the Supabase session

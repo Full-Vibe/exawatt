@@ -315,6 +315,23 @@ describe('appChannels', () => {
       ]);
     });
 
+    it('bounds a single page across every kind of render failure', async () => {
+      const { table, recorded } = app(null);
+      for (let i = 0; i < 24; i += 1) {
+        for (const kind of ['error', 'boundary', 'unhandled-rejection']) {
+          await call(table, 'app:report-render-error', {
+            kind,
+            message: String(i),
+          });
+        }
+        vi.advanceTimersByTime(DAY / 24);
+      }
+      const writes = recorded.filter(r => !r.event.includes('.suppress'));
+      expect(writes.length).toBeLessThan(3 * 24);
+      expect(new Set(writes.map(r => r.event)).size).toBe(3);
+      expect(recorded.some(r => r.event.endsWith('.suppressed'))).toBe(true);
+    });
+
     it('records an error on day 25 as readily as on day one', async () => {
       const { table, recorded } = app(null);
       for (let day = 0; day < 25; day += 1) {
@@ -349,12 +366,14 @@ describe('appChannels', () => {
         message: 'a different failure',
       });
 
+      vi.advanceTimersByTime(DAY);
       expect(recorded.map(r => r.event)).toEqual([
         'renderer.error',
-        'renderer.error.suppressed',
+        'renderer.error.suppressing',
         'renderer.error',
+        'renderer.error.suppressed',
       ]);
-      expect(recorded[1].fields).toMatchObject({ repeats: 299, suppressed: 0 });
+      expect(recorded[3].fields).toMatchObject({ repeats: 299, suppressed: 0 });
     });
   });
 

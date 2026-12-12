@@ -91,10 +91,12 @@ describe('RendererErrorReporter', () => {
       const reports = installReporter();
       windowError('same');
       windowError('same');
+      vi.setSystemTime(new Date('2026-12-09T11:59:00.000Z'));
+      windowError('same');
       // A window lasts weeks. The error comes back with nothing in between.
       vi.advanceTimersByTime(20 * 24 * 60 * 60_000);
       windowError('same');
-      expect(reports.map(r => r.message)).toEqual(['same', 'same']);
+      expect(reports.map(r => r.message)).toEqual(['same', 'same', 'same']);
     } finally {
       vi.useRealTimers();
     }

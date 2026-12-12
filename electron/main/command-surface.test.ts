@@ -165,7 +165,8 @@ function fakeModules() {
       instrumentAuthFetch: (transport: typeof fetch) => transport,
     },
     connectedSourcesIpc: {
-      registerConnectedSourcesIPC: () => log.push('ipc:connected-sources'),
+      registerConnectedSourcesIPC: (_logDirectory: string) =>
+        log.push('ipc:connected-sources'),
       disposeConnectedSources: async () =>
         void log.push('dispose:connected-sources'),
     },
@@ -239,6 +240,21 @@ beforeEach(() => {
 });
 
 describe('bootstrapCommandSurface', () => {
+  it('gives source diagnostics an established directory before a source can fail', async () => {
+    const modules = fakeModules();
+    const register = vi.spyOn(
+      modules.connectedSourcesIpc,
+      'registerConnectedSourcesIPC'
+    );
+    const { deps } = dependencies({
+      loadRuntime: async () => modules as never,
+    });
+    await bootstrapCommandSurface(deps);
+    expect(register).toHaveBeenCalledWith(
+      `${deps.electron.app.getPath('userData')}/logs`
+    );
+  });
+
   it('registers every IPC module in one order, then enters the workspace', async () => {
     const { deps } = dependencies();
 

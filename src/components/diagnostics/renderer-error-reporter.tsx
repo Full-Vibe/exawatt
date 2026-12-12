@@ -56,12 +56,12 @@ export function RendererErrorReporter() {
     ) => {
       if (!message || NOISE.some(pattern => pattern.test(message))) return;
       const now = Date.now();
-      if (now - minuteStartedAt >= 60_000) {
+      if (now < minuteStartedAt || now - minuteStartedAt >= 60_000) {
         minuteStartedAt = now;
         sentThisMinute = 0;
         lastKey = '';
       }
-      const key = `${kind}\n${message}`;
+      const key = `${kind}\n${message.slice(0, 400)}`;
       if (key === lastKey) return;
       if (sentThisMinute >= MAX_PER_MINUTE) return;
       sentThisMinute += 1;
