@@ -63,11 +63,11 @@ export const UPDATE_CHECK_POLICY = {
  * which is a claim about the build.
  */
 export const UPDATES_NOT_STARTED_DIALOG = {
-  type: 'info',
+  type: 'info' as const,
   message: 'Updates can be checked once startup finishes.',
   detail: 'If startup failed, choose View > Retry Startup.',
   buttons: ['OK'],
-} as const;
+};
 
 /** One finished check, as its owner hears it. */
 export interface UpdateCheckFinished {

@@ -342,7 +342,8 @@ export function registerProductUpdater(
   liveSessionCount = registration.countLiveSessions;
   if (registered) return;
   substituted = registration.double ?? null;
-  const autoUpdater = registration.double?.updater ?? electronUpdater;
+  const autoUpdater: ProductUpdaterBoundary['updater'] =
+    registration.double?.updater ?? electronUpdater;
 
   const logPath = path.join(app.getPath('userData'), 'logs', 'updater.jsonl');
   const updaterLog = createDiagnosticsLog(logPath);

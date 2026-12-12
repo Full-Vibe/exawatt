@@ -529,8 +529,9 @@ export function createRendererServer(
     const origin = rendererOrigin;
     if (!served || !origin) return 'not-started';
     const child = rendererServer;
+    if (!child) return 'down';
     const gone = () => rendererServer !== child || child.exitCode !== null;
-    if (!child || gone()) return 'down';
+    if (gone()) return 'down';
     for (let asked = 0; asked < HEALTH_PROBES; asked += 1) {
       if (asked > 0) await clock.sleep(HEALTH_PROBE_GAP_MS);
       const answered = await probe(`${origin}/workspace`);
