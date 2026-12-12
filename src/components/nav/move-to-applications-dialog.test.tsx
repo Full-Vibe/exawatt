@@ -19,7 +19,7 @@ afterEach(removeBridgeDouble);
 function installMain(options: {
   offer?: MoveToApplicationsOffer | null;
   dismissals?: Record<string, string>;
-  outcome?: MoveToApplicationsOutcome;
+  outcome?: MoveToApplicationsOutcome | Promise<MoveToApplicationsOutcome>;
 }) {
   const main = {
     dismissals: { ...options.dismissals },
@@ -109,6 +109,47 @@ describe('MoveToApplicationsDialog', () => {
     expect(main.dismissals).toEqual({});
   });
 
+  it('says when the move did not happen and allows trying again', async () => {
+    installMain({ offer: OFFER, outcome: 'not-moved' });
+    render(<MoveToApplicationsDialog />);
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    const button = dialog()!.querySelector<HTMLButtonElement>(
+      '[data-slot="dialog-primary-action"]'
+    )!;
+    fireEvent.click(button);
+    await waitFor(() =>
+      expect(
+        dialog()!.querySelector('[data-move-result="not-moved"]')
+      ).not.toBeNull()
+    );
+    expect(button.disabled).toBe(false);
+  });
+
+  it('can leave a pending authorization without recording a decline or losing a late refusal', async () => {
+    let answer!: (value: MoveToApplicationsOutcome) => void;
+    const main = installMain({
+      offer: OFFER,
+      outcome: new Promise(resolve => {
+        answer = resolve;
+      }),
+    });
+    render(<MoveToApplicationsDialog />);
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    const button = dialog()!.querySelector<HTMLButtonElement>(
+      '[data-slot="dialog-primary-action"]'
+    )!;
+    fireEvent.click(button);
+    expect(button.disabled).toBe(true);
+    fireEvent.keyDown(dialog()!, { key: 'Escape' });
+    expect(dialog()).toBeNull();
+    expect(main.dismissals).toEqual({});
+    await act(async () => answer('other-copy-open'));
+    expect(
+      document.querySelector('[data-move-result="other-copy-open"]')
+    ).not.toBeNull();
+    expect(main.moves).toBe(1);
+  });
+
   it('a move that relaunches leaves the dialog to the closing window', async () => {
     const main = installMain({ offer: OFFER, outcome: 'moving' });
     render(<MoveToApplicationsDialog />);
@@ -119,7 +160,7 @@ describe('MoveToApplicationsDialog', () => {
     await waitFor(() => expect(main.moves).toBe(1));
     expect(
       dialog()!.querySelector<HTMLButtonElement>(
-        '[data-move-to-applications-decline]'
+        '[data-slot="dialog-primary-action"]'
       )!.disabled
     ).toBe(true);
   });

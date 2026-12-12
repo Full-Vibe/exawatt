@@ -15,6 +15,9 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import { callBridge, usePendingAction } from '@/lib/bridge';
+import { NoticeLaneItem } from '@/components/ui/notice-lane';
+import { OperationReceipt } from '@/components/ui/operation-receipt';
 import { useLatestRequest } from '@/hooks/use-latest-request';
 import {
   isDismissed,
@@ -22,7 +25,11 @@ import {
 } from '@/lib/notices/notice-identity';
 
 /** What stopped a move, in the words that say what to do next. */
-const STAYED: Partial<Record<MoveToApplicationsOutcome, string>> = {
+type Stayed = Exclude<MoveToApplicationsOutcome, 'moving'> | 'unanswered';
+const STAYED: Record<Stayed, string> = {
+  'not-moved':
+    'The app stayed where it was. Check the copy in Applications before trying again.',
+  unanswered: 'Check Applications before trying the move again.',
   'other-copy-open':
     'Quit the {product} open from Applications, then try again.',
   failed: "{product} couldn't move itself. Drag it to Applications in Finder.",
@@ -38,8 +45,11 @@ export function MoveToApplicationsDialog() {
   const [productName, setProductName] = useState('Exawatt');
   const [offer, setOffer] = useState<MoveToApplicationsOffer | null>(null);
   const [dismissals, setDismissals] = useState<NoticeDismissals | null>(null);
-  const [pending, setPending] = useState(false);
-  const [stayed, setStayed] = useState<MoveToApplicationsOutcome | null>(null);
+  const action = usePendingAction();
+  const [moving, setMoving] = useState(false);
+  const pending = action.pending || moving;
+  const [hidden, setHidden] = useState(false);
+  const [stayed, setStayed] = useState<Stayed | null>(null);
 
   const offerReads = useLatestRequest();
   const dismissalReads = useLatestRequest();
@@ -48,29 +58,24 @@ export function MoveToApplicationsDialog() {
     const api = window.electron?.app;
     if (!api?.moveToApplicationsOffer) return;
     const offerRead = offerReads.begin();
-    void api
-      .getBuildInfo()
-      .then(info => {
-        if (offerRead.current) {
-          setProductName(info.distribution.identity.productName);
-        }
-      })
-      .catch(() => undefined);
-    void api
-      .moveToApplicationsOffer()
-      .then(next => {
-        if (offerRead.current) setOffer(next);
-      })
-      .catch(() => undefined);
-    // A push supersedes a read still in flight, so an older answer never
-    // puts a declined offer back.
+    void callBridge('app.getBuildInfo', () => api.getBuildInfo()).then(info => {
+      if (offerRead.current && info.status === 'answered')
+        setProductName(info.value.distribution.identity.productName);
+    });
+    void callBridge('app.moveOffer', () => api.moveToApplicationsOffer()).then(
+      next => {
+        if (offerRead.current && next.status === 'answered')
+          setOffer(next.value);
+      }
+    );
+    // A push supersedes a read still in flight.
     const dismissalRead = dismissalReads.begin();
-    void api
-      .noticeDismissals()
-      .then(next => {
-        if (dismissalRead.current) setDismissals(next);
-      })
-      .catch(() => undefined);
+    void callBridge('app.noticeDismissals', () => api.noticeDismissals()).then(
+      next => {
+        if (dismissalRead.current && next.status === 'answered')
+          setDismissals(next.value);
+      }
+    );
     const off = api.onNoticeDismissalsChanged(next => {
       dismissalReads.begin();
       setDismissals(next);
@@ -88,29 +93,44 @@ export function MoveToApplicationsDialog() {
   if (!notice) return null;
 
   const decline = () => {
-    if (pending) return;
+    // Closing while macOS is asking permission does not decline the offer.
+    if (pending) {
+      setHidden(true);
+      return;
+    }
     // Hidden at once; main's record makes it hold everywhere.
     dismissalReads.begin();
     setDismissals(current => ({ ...current, [notice.id]: notice.version }));
-    void window.electron?.app
-      ?.dismissNotice(notice.id, notice.version)
-      .catch(() => undefined);
+    void callBridge('app.dismissNotice', () =>
+      window.electron!.app.dismissNotice(notice.id, notice.version)
+    );
   };
-  const move = () => {
-    setPending(true);
+  const move = async () => {
+    if (pending) return;
     setStayed(null);
-    void (
-      window.electron?.app?.moveToApplications() ?? Promise.resolve('failed')
-    )
-      .catch((): MoveToApplicationsOutcome => 'failed')
-      .then(outcome => {
-        // A move relaunches the app from Applications; this window is closing.
-        if (outcome === 'moving') return;
-        setPending(false);
-        setStayed(outcome);
-      });
+    const outcome = await action.run('app.moveToApplications', () =>
+      window.electron!.app.moveToApplications()
+    );
+    if (outcome.status === 'busy') return;
+    const result =
+      outcome.status === 'answered' ? outcome.value : outcome.status;
+    if (result === 'moving') setMoving(true);
+    else setStayed(result);
   };
-  const stayedLine = stayed ? STAYED[stayed] : undefined;
+  const stayedLine = stayed
+    ? STAYED[stayed].replaceAll('{product}', productName)
+    : undefined;
+  if (hidden)
+    return stayedLine ? (
+      <NoticeLaneItem lane="hint">
+        <OperationReceipt
+          state="error"
+          data-move-result={stayed ?? undefined}
+          title={stayedLine}
+          onDismiss={() => setStayed(null)}
+        />
+      </NoticeLaneItem>
+    ) : null;
 
   return (
     <Dialog open={open} onOpenChange={next => !next && decline()}>
@@ -120,7 +140,7 @@ export function MoveToApplicationsDialog() {
         data-move-to-applications=""
         primaryAction={{
           label: 'Move to Applications',
-          run: move,
+          run: () => void move(),
           disabled: pending,
         }}
       >
@@ -128,21 +148,19 @@ export function MoveToApplicationsDialog() {
           <DialogTitle className="text-base">
             Move {productName} to Applications?
           </DialogTitle>
-          <DialogDescription>
-            {stayedLine
-              ? stayedLine.replaceAll('{product}', productName)
-              : `${productName} keeps itself up to date from the Applications folder.`}
+          <DialogDescription data-move-result={stayed ?? undefined}>
+            {stayedLine ??
+              `${productName} keeps itself up to date from the Applications folder.`}
           </DialogDescription>
         </DialogHeader>
         <DialogFooter>
           <Button
             type="button"
             variant="outline"
-            disabled={pending}
             data-move-to-applications-decline=""
             onClick={decline}
           >
-            Not Now
+            {pending ? 'Close' : 'Not Now'}
           </Button>
         </DialogFooter>
       </DialogContent>
