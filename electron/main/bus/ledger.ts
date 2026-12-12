@@ -36,6 +36,7 @@
  */
 import { createHash } from 'crypto';
 import fs from 'fs';
+import type { DiagnosticRecorder } from '../diagnostics-log';
 import path from 'path';
 import {
   isBusDeliveryState,
@@ -260,9 +261,27 @@ function fold(text: string): Folded {
   };
 }
 
+export const LEDGER_DEADLINE_MS = 10_000;
+
+/** The disk may still finish an append after the caller has stopped
+ * waiting. Keep that result so a refused message can be retracted. */
+export class LedgerTimeout extends Error {
+  readonly code = 'timed-out';
+  constructor(readonly completion: Promise<void>) {
+    super('The message log did not answer in time');
+    // Only an expired message write has a caller interested in late success.
+    void completion.catch(() => {});
+  }
+}
+
 export class JsonlBusStore implements BusStore {
   /** One write chain per file: appends and prunes never interleave. */
   private chains = new Map<string, Promise<void>>();
+  /** Timed-out I/O still owns the file. Never start a second writer or
+   * accumulate a queue of abandoned calls behind it. */
+  private blocked = new Set<string>();
+  /** Recheck failed maintenance before allowing the file to grow. */
+  private needsPrune = new Set<string>();
   /** Messages per file, learned on first touch and kept on every write. */
   private counts = new Map<string, number>();
   /** Files known to end in a newline: checked once, kept by every write. */
@@ -274,7 +293,8 @@ export class JsonlBusStore implements BusStore {
       messages: number;
       bytes: number;
       lowWater: number;
-    } = BUS_LEDGER_BOUNDS
+    } = BUS_LEDGER_BOUNDS,
+    private readonly record: DiagnosticRecorder = () => {}
   ) {}
 
   /** A Project id is a path; the file name is a digest of it. */
@@ -302,7 +322,23 @@ export class JsonlBusStore implements BusStore {
 
   async read(projectId: string): Promise<BusLedgerRead> {
     const file = this.fileFor(projectId);
-    await this.chains.get(file);
+    try {
+      const read = await this.serial(file, () => this.readFile(file));
+      if (!read.ok)
+        this.record('bus.ledger-read-failed', { reason: 'unreadable' });
+      return read;
+    } catch (error) {
+      this.record('bus.ledger-read-failed', {
+        reason: (error as NodeJS.ErrnoException).code ?? 'error',
+      });
+      return {
+        ok: false,
+        reason: 'The message log is not responding. Try again shortly.',
+      };
+    }
+  }
+
+  private async readFile(file: string): Promise<BusLedgerRead> {
     let text: string;
     try {
       text = await fs.promises.readFile(file, 'utf8');
@@ -320,17 +356,66 @@ export class JsonlBusStore implements BusStore {
       : { ok: false, reason: folded.reason };
   }
 
+  /** Serialize file access even after a deadline. A timeout releases the
+   * caller, never the file. Work that expired in line never starts. */
+  private serial<T>(
+    file: string,
+    work: (committed: (value: T) => void) => Promise<T>
+  ): Promise<T> {
+    if (this.blocked.has(file))
+      return Promise.reject(
+        Object.assign(
+          new Error('The message log is still busy. Try again shortly.'),
+          { code: 'EBUSY' }
+        )
+      );
+    const previous = this.chains.get(file) ?? Promise.resolve();
+    let expired = false;
+    let committed: { value: T } | undefined;
+    const result = previous.then(async () => {
+      if (expired) throw new Error('The message log did not answer in time');
+      return work(value => {
+        committed = { value };
+      });
+    });
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        expired = true;
+        this.blocked.add(file);
+        if (committed) {
+          this.record('bus.ledger-maintenance-failed', { reason: 'timed-out' });
+          resolve(committed.value);
+          return;
+        }
+        // A late commit can only be corrected once this queue drains.
+        const drained = this.chains.get(file)!;
+        reject(new LedgerTimeout(drained.then(() => result).then(() => {})));
+      }, LEDGER_DEADLINE_MS);
+      timer.unref?.();
+      const tail = result.then(resolve, reject).finally(() => {
+        clearTimeout(timer);
+        if (this.chains.get(file) === tail) {
+          this.chains.delete(file);
+          this.blocked.delete(file);
+        }
+      });
+      this.chains.set(file, tail);
+    });
+  }
+
   private write(
     projectId: string,
     line: LedgerLine,
     addsMessage: 0 | 1
   ): Promise<void> {
     const file = this.fileFor(projectId);
-    const previous = this.chains.get(file) ?? Promise.resolve();
-    const next = previous.then(async () => {
+    return this.serial<void>(file, async committed => {
       await fs.promises.mkdir(this.root, { recursive: true, mode: 0o700 });
       await this.repairTail(file);
-      const count = await this.countOf(file);
+      if (!this.counts.has(file)) this.needsPrune.add(file);
+      await this.countOf(file);
+      if (this.needsPrune.has(file)) await this.pruneIfOver(file);
+      const count = this.counts.get(file) ?? 0;
       try {
         await fs.promises.appendFile(file, `${JSON.stringify(line)}\n`, {
           encoding: 'utf8',
@@ -341,15 +426,20 @@ export class JsonlBusStore implements BusStore {
         this.terminated.delete(file);
         throw error;
       }
+      committed();
       this.counts.set(file, count + addsMessage);
-      await this.pruneIfOver(file);
+      // Maintenance cannot revoke a committed write. If it fails, check
+      // again before allowing the file to grow, including after restart.
+      this.needsPrune.add(file);
+      try {
+        await this.pruneIfOver(file);
+        this.needsPrune.delete(file);
+      } catch (error) {
+        this.record('bus.ledger-maintenance-failed', {
+          reason: (error as NodeJS.ErrnoException).code ?? 'error',
+        });
+      }
     });
-    // The chain survives a failed write; the caller still sees the failure.
-    this.chains.set(
-      file,
-      next.catch(() => {})
-    );
-    return next;
   }
 
   /**
@@ -407,13 +497,20 @@ export class JsonlBusStore implements BusStore {
   }
 
   private async pruneIfOver(file: string): Promise<void> {
-    const size = (await fs.promises.stat(file)).size;
+    let size: number;
+    try {
+      size = (await fs.promises.stat(file)).size;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
+    }
     const count = this.counts.get(file) ?? 0;
     if (size <= this.bounds.bytes && count <= this.bounds.messages) return;
     const folded = fold(await fs.promises.readFile(file, 'utf8'));
     // Never rewrite a damaged log: pruning would discard what the read
     // refuses to interpret, and the operator may still want it.
-    if (!folded.ok) return;
+    if (!folded.ok)
+      throw Object.assign(new Error(folded.reason), { code: 'damaged' });
     const byteTarget = this.bounds.bytes * this.bounds.lowWater;
     const countTarget = Math.floor(this.bounds.messages * this.bounds.lowWater);
     const kept: string[][] = [];

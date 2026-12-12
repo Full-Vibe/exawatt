@@ -18,7 +18,7 @@ import type { PtySessionRecord } from '@exawatt/core/desktop-bridge';
 import { BusDirectory } from './directory';
 import { BUS_MCP_SEND_TOOL } from './mcp-server';
 import { BusDispatcher, type BusDoors, type BusReplyDoor } from './dispatch';
-import { JsonlBusStore, type BusStore } from './ledger';
+import { LEDGER_DEADLINE_MS, JsonlBusStore, type BusStore } from './ledger';
 import type { RecipientStateSource } from './recipient-state';
 import { BUS_MAX_TEXT_CHARS } from './stamping';
 import type {
@@ -35,6 +35,14 @@ import { recordingTerminal } from './transports/fixtures.test-support';
  * The bus core against fixture doors: addressing, refusal, stamping, the
  * ledger, holding a message across a turn, and the settle a queue declares.
  */
+
+function gate() {
+  let release!: () => void;
+  const waiting = new Promise<void>(resolve => {
+    release = resolve;
+  });
+  return { waiting, release };
+}
 
 const roots: string[] = [];
 afterAll(() => {
@@ -132,12 +140,14 @@ function world(
 ) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bus-dispatch-'));
   roots.push(root);
-  const store = new JsonlBusStore(root);
+  /** What reached `logs/main.jsonl`. */
+  const recorded: Array<[string, Record<string, unknown> | undefined]> = [];
+  const store = new JsonlBusStore(root, undefined, (event, fields) =>
+    recorded.push([event, fields])
+  );
   const live = recipients(states);
   const terminal = recordingTerminal(true);
   const pushed: MessageRecord[] = [];
-  /** What reached `logs/main.jsonl`. */
-  const recorded: Array<[string, Record<string, unknown> | undefined]> = [];
   /** What the turn truth was told, in order, with every door's hand-over:
    *  `expect <pty> <initiator>` and `door <pty>`. */
   const turns: string[] = [];
@@ -496,6 +506,75 @@ describe('an operator message (the user’s turn)', () => {
     expect(read.ok && read.records[0].from).toEqual(operator);
   });
 
+  it.each(['blocked', 'running'] as const)(
+    'holds in FIFO order if the recipient becomes %s while logging',
+    async state => {
+      const { dispatcher, live, terminal, pushed } = world(sessions, {
+        claude: { agent: null, operator: operatorDoor },
+      });
+      const send = (text: string) =>
+        dispatcher.send({
+          from: operator,
+          projectId: '/work/app',
+          to: ['session-pty-2'],
+          text,
+        });
+      const entered = gate();
+      const disk = gate();
+      const append = fs.promises.appendFile;
+      const spy = vi
+        .spyOn(fs.promises, 'appendFile')
+        .mockImplementationOnce(async (...args) => {
+          entered.release();
+          await disk.waiting;
+          await append(...args);
+        });
+      try {
+        const first = send('first');
+        await entered.waiting;
+        live.set('pty-2', state);
+        const second = send('second');
+        disk.release();
+        for (const sent of await Promise.all([first, second]))
+          expect(deliveryOf(sent).state).toBe('queued');
+        expect(terminal.writes).toEqual([]);
+        live.set('pty-2', 'ready');
+        await expect
+          .poll(
+            () =>
+              pushed.filter(
+                item => item.deliveries[0].delivery.state === 'delivered'
+              ).length
+          )
+          .toBe(2);
+        expect(terminal.writes).toEqual([
+          '\x1b[200~first\x1b[201~',
+          '\r',
+          '\x1b[200~second\x1b[201~',
+          '\r',
+        ]);
+      } finally {
+        disk.release();
+        spy.mockRestore();
+      }
+    }
+  );
+
+  it('never submits a paste into a question that opened during the echo', async () => {
+    const { dispatcher, live, terminal } = world(sessions, {
+      claude: { agent: null, operator: operatorDoor },
+    });
+    terminal.door.settled = async () => live.set('pty-2', 'blocked');
+    const result = await dispatcher.send({
+      from: operator,
+      projectId: '/work/app',
+      to: ['session-pty-2'],
+      text: 'yes',
+    });
+    expect(deliveryOf(result).state).toBe('unknown');
+    expect(terminal.writes).toEqual(['\x1b[200~yes\x1b[201~']);
+  });
+
   it('is never typed into an open question', async () => {
     const { dispatcher, live, terminal, pushed } = world(
       sessions,
@@ -588,6 +667,7 @@ describe('an operator message (the user’s turn)', () => {
   });
 
   it('refuses a held message its log write failed, and still delivers the one behind it', async () => {
+    const accepted = gate();
     let failNext = true;
     const { dispatcher, live, terminal, pushed } = world(
       sessions,
@@ -598,9 +678,10 @@ describe('an operator message (the user’s turn)', () => {
           if (failNext) {
             failNext = false;
             // Slow, then fails: the second send is accepted meanwhile.
-            await new Promise(resolve => setTimeout(resolve, 20));
+            await accepted.waiting;
             throw new Error('disk full');
           }
+          accepted.release();
           return store.append(record);
         },
         appendDelivery: (...args) => store.appendDelivery(...args),
@@ -1250,31 +1331,145 @@ describe('a door or a ledger that does not answer (BUG-357)', () => {
     expect(door.handed).toHaveLength(1);
   });
 
-  it('refuses a send whose log never answers, at its deadline, and the next send goes through', async () => {
+  it('quarantines an unanswered write, bounds reads, then retracts the late append and recovers', async () => {
     vi.useFakeTimers();
     const door = fixtureDoor('claude-socket');
-    const ledger = controlledStore();
-    const { dispatcher, recorded } = world(
-      sessions,
-      { claude: { agent: door.transport, operator: null } },
-      {},
-      () => ledger.store,
-      undefined,
-      deadlines
-    );
-    ledger.control.append = () => new Promise(() => {});
-    const stuck = send(dispatcher, 'stuck');
-    ledger.control.append = null;
-    const next = send(dispatcher, 'next');
-    await vi.advanceTimersByTimeAsync(deadlines.ledgerMs);
-    expect(refusalOf(await stuck).reason).toMatch(/could not log/);
-    expect(recorded).toContainEqual([
-      'bus.ledger-write-failed',
-      { write: 'message', reason: 'timed-out', recipients: 1 },
-    ]);
-    // Behind it in the same Agent's line, and not held by it.
-    expect(deliveryOf(await next).state).toBe('delivered');
-    expect(door.handed).toHaveLength(1);
+    const { dispatcher, recorded, store } = world(sessions, {
+      claude: { agent: door.transport, operator: null },
+    });
+    const entered = gate();
+    const disk = gate();
+    const corrected = gate();
+    const append = fs.promises.appendFile;
+    const spy = vi
+      .spyOn(fs.promises, 'appendFile')
+      .mockImplementationOnce(async (...args) => {
+        entered.release();
+        await disk.waiting;
+        await append(...args);
+      })
+      .mockImplementationOnce(async (...args) => {
+        await append(...args);
+        corrected.release();
+      });
+    try {
+      const stuck = send(dispatcher, 'stuck');
+      await entered.waiting;
+      const next = send(dispatcher, 'next');
+      const read = store.read('/work/app');
+      await vi.advanceTimersByTimeAsync(LEDGER_DEADLINE_MS);
+      expect((await stuck).ok).toBe(false);
+      expect((await next).ok).toBe(false);
+      expect((await read).ok).toBe(false);
+      expect((await store.read('/work/app')).ok).toBe(false);
+      expect((await send(dispatcher, 'refuse now')).ok).toBe(false);
+      expect(recorded).toContainEqual([
+        'bus.ledger-write-failed',
+        { write: 'message', reason: 'timed-out', recipients: 1 },
+      ]);
+      expect(recorded).toContainEqual([
+        'bus.ledger-write-failed',
+        { write: 'message', reason: 'EBUSY', recipients: 1 },
+      ]);
+      expect(door.handed).toEqual([]);
+      expect(spy).toHaveBeenCalledTimes(1);
+      disk.release();
+      await corrected.waiting;
+      expect(await historyOf(store)).toEqual([['unknown', 'undeliverable']]);
+      expect(deliveryOf(await send(dispatcher, 'recovered')).state).toBe(
+        'delivered'
+      );
+      expect(door.handed).toHaveLength(1);
+    } finally {
+      disk.release();
+      spy.mockRestore();
+    }
+  });
+
+  it('delivers a committed message even when its size check fails', async () => {
+    const door = fixtureDoor('claude-socket');
+    const { dispatcher, recorded, store } = world(sessions, {
+      claude: { agent: door.transport, operator: null },
+    });
+    await send(dispatcher, 'warm');
+    const spy = vi
+      .spyOn(fs.promises, 'stat')
+      .mockRejectedValueOnce(
+        Object.assign(new Error('private path'), { code: 'EIO' })
+      );
+    try {
+      expect(deliveryOf(await send(dispatcher, 'kept')).state).toBe(
+        'delivered'
+      );
+      expect(recorded).toContainEqual([
+        'bus.ledger-maintenance-failed',
+        { reason: 'EIO' },
+      ]);
+      expect((await historyOf(store)).at(-1)).toEqual(['unknown', 'delivered']);
+      expect(door.handed).toHaveLength(2);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it.each([
+    ['turn-start', 'delivered'],
+    ['exit', 'unknown'],
+  ] as const)(
+    'observes %s during the queue status write',
+    async (signal, expected) => {
+      const door = fixtureDoor(
+        'codex-queue',
+        { state: 'queued' },
+        { queuedUntilTurnStart: true }
+      );
+      const { dispatcher, store, live } = world(sessions, {
+        claude: { agent: door.transport, operator: null },
+      });
+      const disk = gate();
+      const entered = gate();
+      const append = fs.promises.appendFile;
+      const spy = vi
+        .spyOn(fs.promises, 'appendFile')
+        .mockImplementationOnce(append)
+        .mockImplementationOnce(async (...args) => {
+          entered.release();
+          await disk.waiting;
+          await append(...args);
+        });
+      try {
+        const sending = send(dispatcher, 'queued');
+        await entered.waiting;
+        if (signal === 'turn-start') live.turnStart('pty-2');
+        else live.set('pty-2', 'ended');
+        disk.release();
+        expect(deliveryOf(await sending).state).toBe(expected);
+        live.turnStart('pty-2');
+        expect(await historyOf(store)).toEqual([
+          ['unknown', 'queued', expected],
+        ]);
+      } finally {
+        disk.release();
+        spy.mockRestore();
+      }
+    }
+  );
+
+  it('settles a queue answer after exit as unknown even before registration', async () => {
+    const door = gatedDoor('codex-queue');
+    const { dispatcher, store, live } = world(sessions, {
+      claude: {
+        agent: { ...door.transport, queuedUntilTurnStart: true },
+        operator: null,
+      },
+    });
+    const sending = send(dispatcher, 'queued');
+    await expect.poll(() => door.open.length).toBe(1);
+    live.set('pty-2', 'ended');
+    door.open[0]({ state: 'queued', adapter: 'codex-queue' });
+    expect(deliveryOf(await sending).state).toBe('unknown');
+    live.turnStart('pty-2');
+    expect(await historyOf(store)).toEqual([['unknown', 'unknown']]);
   });
 
   it('records a delivery change the ledger could not take, and still answers the sender', async () => {

@@ -21,8 +21,6 @@ import { harnessEventChannel } from '../harness-events/channel';
 import { delegationMonitor } from '../harness-events/delegation-monitor';
 import { attentionMonitor } from '../pty/attention-monitor';
 import { harnessDescriptor } from '../pty/harness-registry';
-import { loginModelEnvironment } from '../pty/harness-homes';
-import { defaultShell } from '../pty/login-shell';
 import { ptySessions } from '../pty/session-manager';
 import { BusDirectory } from './directory';
 import { BusDispatcher, type BusReplyDoor } from './dispatch';
@@ -31,7 +29,7 @@ import { BUS_MCP_SERVER_NAME } from './mcp-server';
 import { createBusHttpHandler } from './http';
 import { JsonlBusStore } from './ledger';
 import { createRecipientStateSource } from './recipient-state';
-import { runSourceCommand } from './source-command';
+import { runSourceCommand, sourceEnvironment } from './source-command';
 import { createTerminalDoors } from './terminal-doors';
 
 /** The operator, as every message from Direct or "Send as operator" is
@@ -58,7 +56,7 @@ export function registerBusIPC(
   record: DiagnosticRecorder
 ): void {
   const root = path.join(userData, 'bus');
-  const store = new JsonlBusStore(root);
+  const store = new JsonlBusStore(root, undefined, record);
   const directory = new BusDirectory(ptySessions);
 
   // The door's Enter opens the turn its message expected (`expectTurn`
@@ -119,21 +117,6 @@ export function registerBusIPC(
     },
   });
 
-  // Each Session's login-shell environment, resolved once per process: a
-  // launch's environment does not change while it runs.
-  const sourceEnvironments = new Map<string, Promise<NodeJS.ProcessEnv>>();
-  const sourceEnvironmentOf = (target: { ptyId: string; cwd: string }) => {
-    let environment = sourceEnvironments.get(target.ptyId);
-    if (!environment) {
-      environment = defaultShell().then(shell =>
-        loginModelEnvironment(shell, target.cwd)
-      );
-      sourceEnvironments.set(target.ptyId, environment);
-    }
-    return environment;
-  };
-  ptySessions.on('exit', (id: string) => sourceEnvironments.delete(id));
-
   // How each Session can answer, recorded from what its launch actually
   // received; a Session with no record is offered the command alone.
   const replyDoors = new Map<string, BusReplyDoor>();
@@ -148,7 +131,7 @@ export function registerBusIPC(
       terminal: terminals.doorFor(target.ptyId),
       runSourceCommand: (executable, args) =>
         runSourceCommand(target.cwd, process.env, executable, args),
-      sourceEnvironment: () => sourceEnvironmentOf(target),
+      sourceEnvironment: () => sourceEnvironment(target.cwd),
     }),
     harnessLabel,
     expectTurn: (ptyId, initiator, midTurn) =>

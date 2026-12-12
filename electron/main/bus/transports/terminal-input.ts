@@ -63,6 +63,15 @@ export function terminalInputTransport(
       );
       if (!pasted) return exited;
       await terminal.settled();
+      // The paste cannot be undone or safely repeated. Do not let its
+      // Enter answer a question that opened during the echo.
+      if (context.blocked())
+        return {
+          state: 'unknown',
+          reason:
+            'A question opened after the paste. Check the tab before pressing Enter.',
+          adapter: 'terminal-input',
+        };
       if (!terminal.submit()) return exited;
       return { state: options.delivered, adapter: 'terminal-input' };
     },

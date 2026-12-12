@@ -343,5 +343,17 @@ describe('JsonlBusStore', () => {
     const text = fs.readFileSync(store.fileFor('/work/app'), 'utf8');
     expect(text).toContain('not json');
     expect(text).toContain('"id":"m1"');
+    for (const writer of [
+      store,
+      new JsonlBusStore(path.dirname(store.fileFor('/work/app')), bounds),
+    ]) {
+      await expect(writer.append(record('m4', 4))).rejects.toMatchObject({
+        code: 'damaged',
+      });
+      await expect(writer.append(record('m5', 5))).rejects.toMatchObject({
+        code: 'damaged',
+      });
+      expect(fs.readFileSync(store.fileFor('/work/app'), 'utf8')).toBe(text);
+    }
   });
 });

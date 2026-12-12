@@ -76,6 +76,7 @@ export function context(
   return {
     text: '[Exawatt] Message from @codex-2 …\n\nhello',
     terminal: null,
+    blocked: () => false,
     runSourceCommand: async (
       executable,
       args

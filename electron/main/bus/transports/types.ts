@@ -55,6 +55,8 @@ export interface BusDeliveryContext {
   text: string;
   /** Null when the Session has no terminal Exawatt can write to. */
   terminal: TerminalDoor | null;
+  /** An operator question may open while the terminal echoes a paste. */
+  blocked(): boolean;
   /** Run the source's own CLI the way its launch resolved it: the login
    *  shell, the launch environment, the Session's directory. */
   runSourceCommand(

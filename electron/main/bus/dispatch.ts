@@ -46,7 +46,7 @@ import {
 } from '@exawatt/core';
 import type { DiagnosticRecorder } from '../diagnostics-log';
 import type { BusAddressee, BusDirectory } from './directory';
-import type { BusStore } from './ledger';
+import { LEDGER_DEADLINE_MS, LedgerTimeout, type BusStore } from './ledger';
 import type { RecipientStateSource } from './recipient-state';
 import {
   BUS_MAX_TEXT_CHARS,
@@ -69,8 +69,6 @@ import { undeliverableTransport } from './transports/undeliverable';
  * terminal by its echo bound); this is the bound on a door that does not.
  */
 const DELIVERY_DEADLINE_MS = 30_000;
-/** How long the ledger has to take a line before a send stops waiting. */
-const LEDGER_DEADLINE_MS = 10_000;
 /** A hand-over still unanswered after this long is shown as it stands,
  *  instead of every message flashing "not confirmed" on its way through. */
 const SLOW_HANDOVER_MS = 2_000;
@@ -145,7 +143,7 @@ interface BusDispatchDeps {
   /** How the recipient Session can answer, as its launch recorded it. */
   replyDoorOf(target: BusTarget): BusReplyDoor | undefined;
   /** What a transport is handed besides the text. */
-  contextFor(target: BusTarget): Omit<BusDeliveryContext, 'text'>;
+  contextFor(target: BusTarget): Omit<BusDeliveryContext, 'text' | 'blocked'>;
   /** A harness as the operator reads it (`Claude Code`, `Codex`). */
   harnessLabel(harness: AgentHarness | 'operator'): string;
   /** Called as a message is handed to a recipient's door: the turn it
@@ -193,10 +191,6 @@ interface Recipient {
 interface HeldMessage {
   record: MessageRecord;
   recipient: Recipient;
-  /** False until its message line is in the ledger: a message takes its
-   *  place in the queue the moment it is accepted, so a send that logs
-   *  sooner can never pass it, and nothing types it before it is logged. */
-  logged: boolean;
 }
 
 /** A `queued` delivery waiting for its recipient's next turn. */
@@ -323,12 +317,10 @@ export class BusDispatcher {
       this.recipientOf(envelope, addressee, senderHarness)
     );
 
-    // Held recipients take their place in their queues, and the rest their
-    // place in their door's order, with no await in between: two concurrent
-    // sends reach every shared recipient in the order they were accepted.
-    // No door is used until the message is in the ledger (`logged`).
+    // Reserve every recipient's place before the first await. A held
+    // message joins the hold queue only in its reserved turn: a later send
+    // that saw the dialog first cannot pass an earlier, still logging one.
     const record: MessageRecord = { ...envelope, deliveries: [] };
-    const held: HeldMessage[] = [];
     const handed: Promise<void>[] = [];
     let ledgerAnswered!: (logged: boolean) => void;
     const logged = new Promise<boolean>(resolve => {
@@ -340,50 +332,35 @@ export class BusDispatcher {
     for (const recipient of recipients) {
       const { target, transport } = recipient;
       const state = this.deps.recipients.state(target.ptyId);
-      const mustHold =
-        transport.holdWhile.length > 0 &&
-        (!!this.held.get(target.ptyId)?.length ||
-          (transport.holdWhile as readonly string[]).includes(state));
-      let first: DeliveryResult;
-      if (mustHold) {
-        const message: HeldMessage = { record, recipient, logged: false };
-        this.heldQueue(target.ptyId).push(message);
-        held.push(message);
-        first = {
-          state: 'queued',
-          reason: holdReason(recipient.handle, state),
-          adapter: transport.kind,
-        };
-      } else {
-        // Accepted, not yet confirmed: what the ledger says if the door
-        // never answers or Exawatt dies while it is asked.
-        first = {
-          state: 'unknown',
-          reason: `Handing it to @${recipient.handle}`,
-          adapter: transport.kind,
-        };
-        handed.push(
-          this.inOrder(target.ptyId, async () => {
-            if (!(await logged)) return null;
-            // The state is read again once this message's turn in line
-            // comes: a recipient that ended meanwhile is never handed to a
-            // door, which could not tell (a queue to an ended thread is
-            // accepted and never read).
-            return this.deps.recipients.state(target.ptyId) === 'ended'
-              ? ({
-                  state: 'undeliverable',
-                  reason: `@${recipient.handle} ended before it could read this`,
-                  adapter: transport.kind,
-                } satisfies DeliveryResult)
-              : this.deliver(record, recipient);
-          }).then(async result => {
-            // Null: the message was never logged, so never handed over.
-            if (!result) return;
-            await this.update(record, target.sessionId, result, announced);
-            this.awaitTurnIfQueued(recipient, record);
-          })
-        );
-      }
+      const first: DeliveryResult = this.mustHold(recipient, state)
+        ? this.queued(recipient, state)
+        : {
+            state: 'unknown',
+            reason: `Handing it to @${recipient.handle}`,
+            adapter: transport.kind,
+          };
+      handed.push(
+        this.inOrder(target.ptyId, async () => {
+          if (!(await logged)) return;
+          // Neither the state at acceptance nor a state read before waiting
+          // for an earlier delivery can authorise a paste now.
+          const current = this.deps.recipients.state(target.ptyId);
+          if (current === 'ended') {
+            await this.ended(record, recipient, announced);
+          } else if (this.mustHold(recipient, current)) {
+            this.heldQueue(target.ptyId).push({ record, recipient });
+            if (first.state !== 'queued')
+              await this.update(
+                record,
+                target.sessionId,
+                this.queued(recipient, current),
+                announced
+              );
+          } else {
+            await this.deliver(record, recipient, () => announced);
+          }
+        })
+      );
       const event: DeliveryEvent = { ...first, at: this.now() };
       record.deliveries.push({
         sessionId: target.sessionId,
@@ -398,10 +375,6 @@ export class BusDispatcher {
       // Nothing was handed to a door, and nothing will be: what waited
       // behind this message in each recipient's line may go now.
       ledgerAnswered(false);
-      for (const message of held) {
-        this.unhold(message.recipient.target.ptyId, message);
-        this.release(message.recipient.target.ptyId);
-      }
       // The refusal does not wait for each recipient's line to reach this
       // message: there is nothing in it to hand over.
       this.deps.record('bus.ledger-write-failed', {
@@ -410,6 +383,8 @@ export class BusDispatcher {
         recipients: recipients.length,
       });
       if (write.status === 'timed-out') this.retractIfLogged(record, append);
+      else if (write.reason instanceof LedgerTimeout)
+        this.retractIfLogged(record, write.reason.completion);
       return refused(
         `Exawatt could not log the message (${
           write.status === 'timed-out'
@@ -417,11 +392,6 @@ export class BusDispatcher {
             : String(write.reason)
         })`
       );
-    }
-    for (const message of held) {
-      if (!this.held.get(message.recipient.target.ptyId)?.includes(message))
-        continue;
-      message.logged = true;
     }
     ledgerAnswered(true);
     const announce = () => {
@@ -434,8 +404,6 @@ export class BusDispatcher {
     await Promise.all(handed);
     clearTimeout(slow);
     announce();
-    // A state may already allow a held message (a change raced this send).
-    for (const message of held) this.release(message.recipient.target.ptyId);
     return { ok: true, record: this.copy(record) };
   }
 
@@ -519,8 +487,9 @@ export class BusDispatcher {
    */
   private async deliver(
     record: MessageRecord,
-    recipient: Recipient
-  ): Promise<DeliveryResult> {
+    recipient: Recipient,
+    announced: () => boolean = () => true
+  ): Promise<void> {
     const { transport, target, text } = recipient;
     // Before the door, never after: a door may open the turn as it delivers
     // (a terminal's Enter), and that turn is the sender's, not the operator's.
@@ -532,6 +501,7 @@ export class BusDispatcher {
     const door: Promise<DeliveryResult> = (async () =>
       transport.deliver(record, target, {
         ...this.deps.contextFor(target),
+        blocked: () => this.deps.recipients.state(target.ptyId) === 'blocked',
         text,
       }))().catch(
       (error: unknown): DeliveryResult => ({
@@ -563,7 +533,7 @@ export class BusDispatcher {
     // claim dies with it rather than waiting for some later, unrelated turn.
     if (result.state === 'undeliverable' || result.state === 'unknown')
       withdraw?.();
-    return result;
+    await this.answer(record, recipient, result, announced());
   }
 
   /** A door's answer after its deadline: the recipient's next delivery. */
@@ -576,8 +546,40 @@ export class BusDispatcher {
       adapter: recipient.transport.kind,
       state: result.state,
     });
-    await this.update(record, recipient.target.sessionId, result);
-    this.awaitTurnIfQueued(recipient, record);
+    await this.answer(record, recipient, result);
+  }
+
+  /** Arm the turn watcher synchronously with the answer. A start or exit
+   * during the ledger write must follow this queue event in the log. */
+  private answer(
+    record: MessageRecord,
+    recipient: Recipient,
+    result: DeliveryResult,
+    announce = true
+  ): Promise<void> {
+    const { target, transport } = recipient;
+    if (result.state === 'queued' && transport.queuedUntilTurnStart) {
+      const state = this.deps.recipients.state(target.ptyId);
+      if (state === 'ended') result = this.noTurn(result.adapter);
+      else {
+        const list = this.awaitingTurn.get(target.ptyId) ?? [];
+        list.push({
+          record,
+          sessionId: target.sessionId,
+          ran: state === 'running',
+        });
+        this.awaitingTurn.set(target.ptyId, list);
+      }
+    }
+    return this.update(record, target.sessionId, result, announce);
+  }
+
+  private noTurn(adapter: string): DeliveryResult {
+    return {
+      state: 'unknown',
+      reason: 'The Session ended before its next turn started',
+      adapter,
+    };
   }
 
   private inOrder<T>(ptyId: string, work: () => Promise<T>): Promise<T> {
@@ -628,39 +630,66 @@ export class BusDispatcher {
     if (announce) this.deps.onRecord?.(this.copy(record));
   }
 
-  private awaitTurnIfQueued(recipient: Recipient, record: MessageRecord): void {
-    const { transport, target } = recipient;
-    if (
-      !transport.queuedUntilTurnStart ||
-      entryOf(record, target.sessionId).delivery.state !== 'queued'
-    )
-      return;
-    const list = this.awaitingTurn.get(target.ptyId) ?? [];
-    list.push({
-      record,
-      sessionId: target.sessionId,
-      ran: this.deps.recipients.state(target.ptyId) === 'running',
-    });
-    this.awaitingTurn.set(target.ptyId, list);
-  }
-
   private settleAwaiting(ptyId: string, turnStarted: boolean): void {
     const list = this.awaitingTurn.get(ptyId);
     if (!list?.length) return;
     const state = this.deps.recipients.state(ptyId);
     const settled = list.filter(item => {
       if (state === 'running') item.ran = true;
-      return turnStarted || (item.ran && state === 'ready');
+      return (
+        state === 'ended' || turnStarted || (item.ran && state === 'ready')
+      );
     });
     if (!settled.length) return;
     const waiting = list.filter(item => !settled.includes(item));
     if (waiting.length) this.awaitingTurn.set(ptyId, waiting);
     else this.awaitingTurn.delete(ptyId);
-    for (const { record, sessionId } of settled)
-      void this.update(record, sessionId, {
-        state: 'delivered',
-        adapter: entryOf(record, sessionId).delivery.adapter,
-      });
+    for (const { record, sessionId } of settled) {
+      const adapter = entryOf(record, sessionId).delivery.adapter;
+      void this.update(
+        record,
+        sessionId,
+        state === 'ended'
+          ? this.noTurn(adapter)
+          : { state: 'delivered', adapter }
+      );
+    }
+  }
+
+  private mustHold(
+    { target, transport }: Recipient,
+    state: RecipientState
+  ): boolean {
+    return (
+      transport.holdWhile.length > 0 &&
+      (!!this.held.get(target.ptyId)?.length ||
+        transport.holdWhile.some(held => held === state))
+    );
+  }
+
+  private queued(recipient: Recipient, state: RecipientState): DeliveryResult {
+    return {
+      state: 'queued',
+      reason: holdReason(recipient.handle, state),
+      adapter: recipient.transport.kind,
+    };
+  }
+
+  private ended(
+    record: MessageRecord,
+    recipient: Recipient,
+    announce = true
+  ): Promise<void> {
+    return this.update(
+      record,
+      recipient.target.sessionId,
+      {
+        state: 'undeliverable',
+        reason: `@${recipient.handle} ended before it could read this`,
+        adapter: recipient.transport.kind,
+      },
+      announce
+    );
   }
 
   /** The recipient's one hold queue, made on first use. */
@@ -673,56 +702,19 @@ export class BusDispatcher {
     return queue;
   }
 
-  /** Take one message out of its queue, and the queue away once empty. */
-  private unhold(ptyId: string, message: HeldMessage): void {
-    const queue = this.held.get(ptyId);
-    if (!queue) return;
-    const index = queue.indexOf(message);
-    if (index >= 0) queue.splice(index, 1);
-    if (!queue.length) this.held.delete(ptyId);
-  }
-
   /** Type every held message its door now allows, in order. */
   private release(ptyId: string): void {
-    if (!this.held.get(ptyId)?.length && !this.awaitingTurn.get(ptyId)?.length)
-      return;
+    if (!this.held.get(ptyId)?.length) return;
     void this.inOrder(ptyId, async () => {
-      // Read at each step, never kept across an await: a send may add to
-      // the queue while a message is being typed.
-      for (;;) {
-        const head = this.held.get(ptyId)?.[0];
-        // Not logged yet: its send releases again once it is.
-        if (!head || !head.logged) break;
-        const { recipient, record } = head;
-        const sessionId = recipient.target.sessionId;
+      const queue = this.held.get(ptyId);
+      while (queue?.length) {
+        const { recipient, record } = queue[0];
         const state = this.deps.recipients.state(ptyId);
-        if (state === 'ended') {
-          this.unhold(ptyId, head);
-          await this.update(record, sessionId, {
-            state: 'undeliverable',
-            reason: `@${recipient.handle} ended before it could read this`,
-            adapter: recipient.transport.kind,
-          });
-          continue;
-        }
-        if (
-          (recipient.transport.holdWhile as readonly string[]).includes(state)
-        )
-          break;
-        this.unhold(ptyId, head);
-        const result = await this.deliver(record, recipient);
-        await this.update(record, sessionId, result);
-        this.awaitTurnIfQueued(recipient, record);
-      }
-      if (this.deps.recipients.state(ptyId) === 'ended') {
-        const orphaned = this.awaitingTurn.get(ptyId) ?? [];
-        this.awaitingTurn.delete(ptyId);
-        for (const { record, sessionId } of orphaned)
-          await this.update(record, sessionId, {
-            state: 'unknown',
-            reason: 'The Session ended before its next turn started',
-            adapter: entryOf(record, sessionId).delivery.adapter,
-          });
+        if (recipient.transport.holdWhile.some(held => held === state)) break;
+        queue.shift();
+        if (!queue.length) this.held.delete(ptyId);
+        if (state === 'ended') await this.ended(record, recipient);
+        else await this.deliver(record, recipient);
       }
     });
   }

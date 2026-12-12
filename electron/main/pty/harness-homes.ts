@@ -195,9 +195,14 @@ export class LoginEnvironmentResolver {
     const entry = this.entryFor(shell, cwd);
     const retrying =
       entry.failedAt !== null &&
+      now >= entry.failedAt &&
       now - entry.failedAt < LOGIN_ENVIRONMENT_RETRY_MS;
     if (entry.answer) {
-      if (now - entry.answer.at >= LOGIN_ENVIRONMENT_TTL_MS && !retrying) {
+      if (
+        (now < entry.answer.at ||
+          now - entry.answer.at >= LOGIN_ENVIRONMENT_TTL_MS) &&
+        !retrying
+      ) {
         void this.probe(entry, shell, cwd, now);
       }
       return overProcessEnvironment(entry.answer.variables);

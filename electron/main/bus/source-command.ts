@@ -8,8 +8,17 @@
  * and is referenced as `"$NAME"`, so no shell's quoting rules can alter it.
  */
 import path from 'path';
+import { loginModelEnvironment } from '../pty/harness-homes';
 import { defaultShell, runLoginShell, shellQuote } from '../pty/login-shell';
 import type { SourceCommandArg, SourceCommandResult } from './transports/types';
+
+/** Share only the login resolver's in-flight probe. A fallback after a
+ * timeout must not become the answer for every later send in a Session. */
+export async function sourceEnvironment(
+  cwd: string
+): Promise<NodeJS.ProcessEnv> {
+  return loginModelEnvironment(await defaultShell(), cwd);
+}
 
 const SOURCE_COMMAND_TIMEOUT_MS = 20_000;
 const ENV_NAME = /^[A-Z][A-Z0-9_]*$/;
