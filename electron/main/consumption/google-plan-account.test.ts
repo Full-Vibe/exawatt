@@ -494,6 +494,22 @@ describe('GooglePlanAccountService', () => {
       expect(snapshot.planWindows).toEqual([]);
     });
 
+    it('reports a failed presence probe without launching Antigravity and recovers on the next check', async () => {
+      const run = runnerOf(good());
+      const loop = path.join(stateDir, 'loop');
+      fs.symlinkSync(loop, loop);
+      const svc = service({ run, antigravityHome: loop });
+      const composite = new ProviderPlanCompositeSource(scanner(), [svc]);
+      expect((await composite.snapshot()).providerPlanAccounts).toMatchObject([
+        { source: 'antigravity', status: 'unavailable' },
+      ]);
+      expect(run).not.toHaveBeenCalled();
+      fs.unlinkSync(loop);
+      fs.mkdirSync(loop);
+      await composite.snapshot();
+      expect(run).toHaveBeenCalledTimes(1);
+    });
+
     it('asks a machine with Antigravity and carries the account with its windows', async () => {
       const run = runnerOf(good());
       const svc = service({ run });

@@ -32,7 +32,7 @@ import type {
 } from '@exawatt/core';
 import { derivePlanWindowRates, idleScanState } from '@exawatt/core';
 import type { ConsumptionScannerLike } from '../consumption-ipc';
-import type { PlanAccountSource } from './plan-account-service';
+import type { PlanAccountSource, PlanAccountView } from './plan-account-service';
 
 export class ProviderPlanCompositeSource implements ConsumptionScannerLike {
   /** Last RAW scanner scan state (its own revision, never the composed one). */
@@ -61,13 +61,22 @@ export class ProviderPlanCompositeSource implements ConsumptionScannerLike {
     if ((this.emptySources as readonly string[]).includes(account.source)) {
       return false;
     }
-    return account.installed?.() !== false;
+    return !account.installed || account.installed() === true;
   }
 
   /** Accounts carried on the snapshot: every ledgered one (the renderer
    *  judges its state), and a ledgerless one only where its harness is. */
-  private carried(): PlanAccountSource[] {
-    return this.accounts.filter(account => account.installed?.() !== false);
+  private carried(): PlanAccountView[] {
+    return this.accounts.flatMap(source => {
+      const installed = source.installed?.();
+      if (installed === false) return [];
+      const view = source.view();
+      if (installed === 'unreadable' && view.account.status !== 'disabled') {
+        // A previous observation remains useful at its true age.
+        return [{ ...view, account: { ...view.account, status: 'unavailable' as const } }];
+      }
+      return [view];
+    });
   }
 
   private accountRevision(): number {
@@ -81,7 +90,7 @@ export class ProviderPlanCompositeSource implements ConsumptionScannerLike {
     this.lastScanState = snapshot.scanState;
     this.emptySources = snapshot.emptySources;
     this.refreshAccounts();
-    const views = this.carried().map(account => account.view());
+    const views = this.carried();
     // Every account's revision, carried or not, so the sum stays monotonic
     // when a harness appears mid-launch.
     const revision = snapshot.scanState.revision + this.accountRevision();

@@ -92,9 +92,10 @@ export interface PlanAccountSource {
    * machine. The composite learns a LEDGERED harness's presence from the
    * corpus; an account with no ledger states it here, so a machine without
    * that harness is never asked and never carries the account. Absent means
-   * the corpus decides.
+   * the corpus decides. A failed probe cannot authorize a CLI read, but
+   * the account remains visible as unavailable.
    */
-  installed?(): boolean;
+  installed?(): boolean | 'unreadable';
 }
 
 interface PlanAccountServiceOptions {

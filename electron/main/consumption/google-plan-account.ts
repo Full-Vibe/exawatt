@@ -30,6 +30,7 @@ import type { DiagnosticRecorder } from '../diagnostics-log';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { recordStoreDiagnostic, storeErrorCode } from '../atomic-json-file';
 import type { PlanAccountFailureCause, PlanWindow } from '@exawatt/core';
 import {
   COMMAND_NOT_FOUND,
@@ -264,6 +265,7 @@ interface GooglePlanAccountOptions {
 export class GooglePlanAccountService extends PlanAccountService {
   private readonly antigravityHome: string;
   private present = false;
+  private lastProbeFailure: string | null = null;
 
   constructor(options: GooglePlanAccountOptions) {
     const now = options.now ?? Date.now;
@@ -294,13 +296,23 @@ export class GooglePlanAccountService extends PlanAccountService {
    * mid-launch is picked up and one who removes it keeps the last reading at
    * its true age until the next read says why it failed.
    */
-  installed(): boolean {
+  installed(): boolean | 'unreadable' {
     if (this.present) return true;
     try {
       this.present = fs.statSync(this.antigravityHome).isDirectory();
-    } catch {
-      this.present = false;
+    } catch (error) {
+      const code = storeErrorCode(error);
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        if (this.lastProbeFailure !== code)
+          recordStoreDiagnostic('plan-account.presence-unreadable', {
+            source: this.source,
+            code,
+          });
+        this.lastProbeFailure = code;
+        return 'unreadable';
+      }
     }
+    this.lastProbeFailure = null;
     return this.present;
   }
 }
