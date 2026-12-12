@@ -233,7 +233,8 @@ export interface ShutdownStatus {
   intent: ShutdownIntent | null;
   /** Set once a wait has taken long enough to be worth naming. */
   waitingOn: ShutdownWait | null;
-  /** True while cancelling still leaves every Session running. */
+  /** True while cancelling still leaves every Session running. With no
+   *  named wait this withdraws an unanswered confirmation. */
   cancellable: boolean;
   /** How the last shutdown asked for in this run ended, when it left the
    *  app open. Null until one does, and again once the next begins. */

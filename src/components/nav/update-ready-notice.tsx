@@ -150,7 +150,8 @@ export function UpdateReadyNotice() {
   const shutdownActive =
     shutdown &&
     !installRefused &&
-    (shutdown.phase === 'preparing' ||
+    ((shutdown.phase === 'confirming' && shutdown.cancellable) ||
+      shutdown.phase === 'preparing' ||
       shutdown.phase === 'checkpointing' ||
       shutdown.phase === 'stopping' ||
       shutdown.phase === 'finalizing');
@@ -217,13 +218,15 @@ export function UpdateReadyNotice() {
       : null;
 
   const message = shutdownActive
-    ? shutdown.phase === 'preparing'
-      ? `Preparing ${productName} ${status?.availableVersion ?? 'update'}…`
-      : shutdown.phase === 'checkpointing'
-        ? 'Saving Session state…'
-        : shutdown.phase === 'stopping'
-          ? `Stopping ${shutdown.agents} ${shutdown.agents === 1 ? 'agent' : 'agents'}${shutdown.shells > 0 ? ` and ${shutdown.shells} ${shutdown.shells === 1 ? 'shell' : 'shells'}` : ''}…`
-          : `Closing ${productName}…`
+    ? shutdown.cancellable && !shutdown.waitingOn
+      ? 'Waiting for your confirmation…'
+      : shutdown.phase === 'preparing'
+        ? `Preparing ${productName} ${status?.availableVersion ?? 'update'}…`
+        : shutdown.phase === 'checkpointing'
+          ? 'Saving Session state…'
+          : shutdown.phase === 'stopping'
+            ? `Stopping ${shutdown.agents} ${shutdown.agents === 1 ? 'agent' : 'agents'}${shutdown.shells > 0 ? ` and ${shutdown.shells} ${shutdown.shells === 1 ? 'shell' : 'shells'}` : ''}…`
+            : `Closing ${productName}…`
     : showLocal
       ? 'New local build installed. Restart when convenient.'
       : news
@@ -270,11 +273,13 @@ export function UpdateReadyNotice() {
             ? 'Cancel did not go through. Try again.'
             : waitingOn
               ? WAITING_ON[waitingOn]
-              : !shutdownActive &&
-                  !news &&
-                  (showLocal || status?.phase === 'downloaded')
-                ? 'Tabs, purpose, read status and unanswered requests are saved, and so is where you are. Agents reopen paused; you choose when to resume.'
-                : undefined
+              : shutdownActive && shutdown.cancellable
+                ? 'If the dialog is missing, cancel and try again.'
+                : !shutdownActive &&
+                    !news &&
+                    (showLocal || status?.phase === 'downloaded')
+                  ? 'Tabs, purpose, read status and unanswered requests are saved, and so is where you are. Agents reopen paused; you choose when to resume.'
+                  : undefined
         }
         actions={
           shutdownActive && shutdown.cancellable ? (

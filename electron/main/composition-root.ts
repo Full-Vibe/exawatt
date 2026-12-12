@@ -100,11 +100,7 @@ import {
 } from './window';
 import { resolveWindowLaunchMode } from './window-launch-mode';
 import { createNativeDialogBroker } from './native-dialogs';
-import {
-  loadWorkspace,
-  mergeHarnessIdentities,
-  saveWorkspace,
-} from './workspace-store';
+import { checkpointWorkspaceHarnessIdentities } from './workspace-store';
 
 /**
  * Electron main's composition root. It decides nothing itself: it reads the
@@ -335,11 +331,7 @@ const shutdownSequence = createShutdownSequence({
     rendererRecovery.shutdownCancelled(BrowserWindow.getAllWindows());
   },
   checkpoints,
-  workspace: {
-    load: loadWorkspace,
-    mergeHarnessIdentities,
-    save: saveWorkspace,
-  },
+  checkpointWorkspaceHarnessIdentities,
   closing: [
     { name: 'services', run: () => runtime.disposeServices() },
     { name: 'roadmap-watchers', run: () => runtime.disposeRoadmapWatchers() },

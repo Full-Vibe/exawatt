@@ -1,3 +1,4 @@
+import { SHEET_PRESENTATION_DEADLINE_MS } from './native-dialogs';
 import type {
   ShutdownIntent,
   ShutdownPhase,
@@ -40,8 +41,9 @@ import type {
  * by naming its wait, and awaited only through it.
  *
  * The operator's own answers (the confirmations) are questions, not waits:
- * they end when he answers. A confirmation that could not be asked is not an
- * answer (BUG-355): it is its own ending, `could-not-ask`.
+ * the decision has no deadline. A missing dialog can be withdrawn from
+ * the notice or replaced by asking to quit again, even if Electron never
+ * settles the call. An unasked confirmation is never a decision (BUG-355).
  *
  * Every way a shutdown that was asked for ends with the app still open goes
  * through one place (`ShutdownCoordinator.request`): new work resumes, one
@@ -171,12 +173,9 @@ interface ShutdownSteps {
     intent: ShutdownIntent,
     signal: AbortSignal
   ) => Promise<string | null>;
-  /** The install failed after everything stopped: keep the reason for the
-   *  next launch and come back on the current version. */
-  relaunchAfterFailedInstall: (
-    reason: string,
-    signal: AbortSignal
-  ) => Promise<void>;
+  /** Keep the reason for the next launch without holding up the relaunch. */
+  recordInstallFailure: (reason: string, signal: AbortSignal) => Promise<void>;
+  relaunchAfterFailedInstall: (signal: AbortSignal) => Promise<void>;
 }
 
 type StepName = keyof ShutdownSteps;
@@ -198,6 +197,7 @@ const STEP_WAITS: Readonly<Record<StepName, ShutdownWait>> = {
   stopProcesses: 'processes-stopping',
   markClean: 'run-recording',
   handOff: 'installer',
+  recordInstallFailure: 'run-recording',
   relaunchAfterFailedInstall: 'relaunching',
 };
 
@@ -211,6 +211,7 @@ export type CheckpointResult = 'saved' | 'failed' | 'unanswered';
 export type Confirmation =
   | { status: 'confirmed' }
   | { status: 'declined' }
+  | { status: 'withdrawn' }
   /** He could not be asked. */
   | { status: 'unasked'; detail: string };
 
@@ -218,9 +219,13 @@ export interface ShutdownDependencies extends ShutdownSteps {
   countLive: () => LiveProcessCounts;
   confirm: (
     intent: ShutdownIntent,
-    counts: LiveProcessCounts
+    counts: LiveProcessCounts,
+    signal: AbortSignal
   ) => Promise<Confirmation>;
-  confirmWithoutCheckpoint: (intent: ShutdownIntent) => Promise<Confirmation>;
+  confirmWithoutCheckpoint: (
+    intent: ShutdownIntent,
+    signal: AbortSignal
+  ) => Promise<Confirmation>;
   /** The update did not go ahead; the notice shows why (BUG-286). */
   updateRefused: (reason: string) => void;
   pauseNewWork: () => void;
@@ -249,7 +254,7 @@ const stop = (
 const unconfirmed = (confirmation: Confirmation): ShutdownEnd =>
   confirmation.status === 'unasked'
     ? stop('could-not-ask', confirmation.detail)
-    : stop('declined');
+    : stop(confirmation.status === 'withdrawn' ? 'cancelled' : 'declined');
 
 type WaitOutcome<T> =
   | { kind: 'done'; value: T }
@@ -384,8 +389,10 @@ export class ShutdownCoordinator {
       )(...args, signal);
     this.script = {
       countLive: () => deps.countLive(),
-      confirm: (intent, counts) => deps.confirm(intent, counts),
-      confirmWithoutCheckpoint: intent => deps.confirmWithoutCheckpoint(intent),
+      confirm: (intent, counts) =>
+        this.question(signal => deps.confirm(intent, counts, signal)),
+      confirmWithoutCheckpoint: intent =>
+        this.question(signal => deps.confirmWithoutCheckpoint(intent, signal)),
       step: (name, ...args) =>
         this.wait(STEP_WAITS[name], signal => runStep(name, args, signal)),
       closing: () =>
@@ -427,11 +434,23 @@ export class ShutdownCoordinator {
   /**
    * True once the app is going away. False is every other ending, and each
    * one leaves the app as it was, a `shutdown.stopped` record, and its
-   * reason on the idle status. A request made while one is running joins
-   * it; nothing here waits on anything but the phases themselves.
+   * reason on the idle status. Concurrent requests join it except when
+   * the operator asks again after the confirmation's presentation deadline.
    */
   request(intent: ShutdownIntent): Promise<boolean> {
-    if (this.active) return this.active;
+    if (this.active) {
+      const current = this.active;
+      // A repeated Quit is also a way out when the renderer is gone.
+      // Immediate duplicates still join the same question.
+      if (
+        this._status.cancellable &&
+        !this._status.waitingOn &&
+        this.cancel()
+      ) {
+        return current.then(() => this.request(intent));
+      }
+      return current;
+    }
     this.active = this.run(intent).finally(() => {
       this.active = null;
     });
@@ -477,6 +496,38 @@ export class ShutdownCoordinator {
   private publish(status: ShutdownStatus): void {
     this._status = status;
     this.publishStatus(status);
+  }
+
+  /** Only the escape hatch is timed. A real decision can take any length
+   * of time. Cancel resolves independently of Electron honouring abort. */
+  private async question(
+    ask: (signal: AbortSignal) => Promise<Confirmation>
+  ): Promise<Confirmation> {
+    const controller = new AbortController();
+    const withdrawn = new Promise<Confirmation>(resolve => {
+      controller.signal.addEventListener(
+        'abort',
+        () => resolve({ status: 'withdrawn' }),
+        { once: true }
+      );
+    });
+    const show = this.timers.setTimeout(() => {
+      this.cancelCurrentWait = () => {
+        this.cancelCurrentWait = null;
+        controller.abort();
+      };
+      this.publish({ ...this._status, cancellable: true });
+    }, SHEET_PRESENTATION_DEADLINE_MS);
+    try {
+      const answer = await Promise.race([withdrawn, ask(controller.signal)]);
+      return controller.signal.aborted ? { status: 'withdrawn' } : answer;
+    } finally {
+      this.timers.clearTimeout(show);
+      this.cancelCurrentWait = null;
+      if (this._status.cancellable) {
+        this.publish({ ...this._status, cancellable: false });
+      }
+    }
   }
 
   /**
@@ -695,7 +746,16 @@ async function runShutdown(
           : null;
   if (failure !== null) {
     io.record('shutdown.install-failed', { reason: failure });
-    const relaunched = await io.step('relaunchAfterFailedInstall', failure);
+    const savedFailure = await io.step('recordInstallFailure', failure);
+    if (savedFailure.kind !== 'done') {
+      io.record('shutdown.install-record-failed', {
+        outcome: savedFailure.kind,
+        ...(savedFailure.kind === 'failed'
+          ? { message: messageOf(savedFailure.error) }
+          : {}),
+      });
+    }
+    const relaunched = await io.step('relaunchAfterFailedInstall');
     if (relaunched.kind === 'failed') {
       io.record('shutdown.relaunch-failed', {
         message: messageOf(relaunched.error),

@@ -1,6 +1,9 @@
 import type { IpcMainInvokeEvent, MessageBoxOptions } from 'electron';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { MessageBoxOutcome } from './native-dialogs';
+import {
+  SHEET_PRESENTATION_DEADLINE_MS,
+  type MessageBoxOutcome,
+} from './native-dialogs';
 import {
   SHUTDOWN_WAITS,
   ShutdownCoordinator,
@@ -61,6 +64,8 @@ function world(
     env?: NodeJS.ProcessEnv;
     responses?: string[];
     dialogResponse?: number;
+    ask?: ShutdownSequenceDependencies['showMessageBox'];
+    saveInstallFailure?: (reason: string) => Promise<void>;
     /** Per-dialog answers, in order; `dialogResponse` answers the rest. */
     dialogResponses?: number[];
     /** How a dialog ends when it is not the operator pressing a button. */
@@ -86,7 +91,7 @@ function world(
       true
     );
   }
-  let stored = options.storedLayout ?? { tabs: [] };
+  const stored = options.storedLayout ?? { tabs: [] };
   const deps: ShutdownSequenceDependencies = {
     productName: 'Exawatt',
     env: {
@@ -98,6 +103,7 @@ function world(
     showMessageBox: async dialogOptions => {
       dialogs.push(dialogOptions);
       log.push(`dialog:${dialogOptions.title}`);
+      if (options.ask) return options.ask(dialogOptions);
       return (
         options.dialogOutcome ?? {
           status: 'answered',
@@ -112,27 +118,19 @@ function world(
     allWindows: () => [window],
     shutdownCancelled: () => void log.push('shutdown-cancelled'),
     checkpoints: broker,
-    workspace: {
-      load: async () => {
-        log.push('workspace:load');
-        return stored;
-      },
-      mergeHarnessIdentities: (state, ids) => {
-        const tabs = (state as { tabs: FakeSession[] }).tabs;
-        let changed = false;
-        for (const tab of tabs) {
-          const id = ids.get(tab.durableSessionId);
-          if (id && tab.harnessSessionId !== id) {
-            tab.harnessSessionId = id;
-            changed = true;
-          }
+    checkpointWorkspaceHarnessIdentities: async (ids, signal) => {
+      signal?.throwIfAborted();
+      log.push('workspace:load');
+      const tabs = (stored as { tabs: FakeSession[] }).tabs;
+      let changed = false;
+      for (const tab of tabs) {
+        const id = ids.get(tab.durableSessionId);
+        if (id && tab.harnessSessionId !== id) {
+          tab.harnessSessionId = id;
+          changed = true;
         }
-        return changed;
-      },
-      save: async state => {
-        log.push('workspace:save');
-        stored = state;
-      },
+      }
+      if (changed) log.push('workspace:save');
     },
     closing: [
       {
@@ -166,8 +164,9 @@ function world(
       saveHeldState: async held =>
         void log.push(`held:${JSON.stringify(held)}`),
       previousHeldState: () => options.previousHeld ?? null,
-      saveInstallFailure: async reason =>
-        void log.push(`install-failure:${reason}`),
+      saveInstallFailure:
+        options.saveInstallFailure ??
+        (async reason => void log.push(`install-failure:${reason}`)),
     },
     assertTrustedSender: event => {
       if ((event as unknown as { untrusted?: boolean }).untrusted) {
@@ -247,6 +246,12 @@ describe('the shutdown sequence', () => {
       'finalize:quit',
     ]);
     expect(coordinator.allowsFinalExit).toBe(true);
+  });
+
+  it('checkpoints the store even with no current harness ids', async () => {
+    const { coordinator, log } = world();
+    await expect(coordinator.request('quit')).resolves.toBe(true);
+    expect(log.filter(item => item === 'workspace:load')).toHaveLength(2);
   });
 
   it('BUG-050: quits from a non-workspace surface with only stopped Sessions and opens no native dialog', async () => {
@@ -367,6 +372,70 @@ describe('the shutdown sequence', () => {
     expect(bounds).toEqual([SHUTDOWN_WAITS['agents-starting'].deadlineMs]);
     expect(log.some(line => line.includes('checkpoint-failed'))).toBe(false);
     expect(log).toContain('mark-clean:quit');
+  });
+
+  it.each(['confirming', 'checkpointing'] as const)(
+    'can withdraw a lost %s prompt and ignores the late approval',
+    async phase => {
+      vi.useFakeTimers();
+      let approve!: () => void;
+      const lost = new Promise<MessageBoxOutcome>(resolve => {
+        approve = () =>
+          resolve({ status: 'answered', response: 1, checkboxChecked: false });
+      });
+      const { dependencies, dialogs, log, records } = world({
+        sessions: phase === 'confirming' ? [agent('a')] : [],
+        env: {},
+        ask: () => lost,
+      });
+      const coordinator = new ShutdownCoordinator({
+        ...dependencies,
+        checkpoint: async () => 'failed',
+      });
+      const quitting = coordinator.request('quit');
+      await vi.advanceTimersByTimeAsync(SHEET_PRESENTATION_DEADLINE_MS * 5);
+      expect(coordinator.status).toMatchObject({ phase, cancellable: true });
+      expect(log.includes('pause')).toBe(phase === 'checkpointing');
+      expect(coordinator.cancel()).toBe(true);
+      await expect(quitting).resolves.toBe(false);
+      expect(dialogs[0].signal?.aborted).toBe(true);
+      expect(log).toContain('resume');
+      expect(coordinator.status).toMatchObject({
+        phase: 'idle',
+        stopped: { reason: 'cancelled' },
+      });
+      approve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(records.filter(r => r.event === 'shutdown.stopped')).toHaveLength(
+        1
+      );
+      expect(log).not.toContain('stop-all');
+    }
+  );
+
+  it('retries a lost confirmation on another Quit even without a renderer', async () => {
+    vi.useFakeTimers();
+    const { coordinator, dialogs, log } = world({
+      sessions: [agent('a')],
+      env: {},
+      ask: vi
+        .fn<ShutdownSequenceDependencies['showMessageBox']>()
+        .mockImplementationOnce(() => new Promise(() => undefined))
+        .mockResolvedValue({
+          status: 'answered',
+          response: 0,
+          checkboxChecked: false,
+        }),
+    });
+    const first = coordinator.request('quit');
+    await vi.advanceTimersByTimeAsync(SHEET_PRESENTATION_DEADLINE_MS * 5);
+    const retry = coordinator.request('quit');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dialogs).toHaveLength(2);
+    expect(dialogs[0].signal?.aborted).toBe(true);
+    await expect(first).resolves.toBe(false);
+    await expect(retry).resolves.toBe(false);
+    expect(log).not.toContain('stop-all');
   });
 
   // BUG-355: the quit confirmation never appeared and read as Cancel.
@@ -522,6 +591,42 @@ describe('the shutdown sequence', () => {
       'finalize:relaunch',
       'finalize:quit',
     ]);
+  });
+
+  it('reopens once after an install failure even with the run record blocked behind held state', async () => {
+    vi.useFakeTimers();
+    let finish!: () => void;
+    const held = new Promise<void>(resolve => {
+      finish = resolve;
+    });
+    const { dependencies, log, records } = world({
+      saveInstallFailure: () =>
+        held.then(() => {
+          log.push('late-write');
+        }),
+    });
+    const coordinator = new ShutdownCoordinator({
+      ...dependencies,
+      closing: [],
+      captureHeldState: () => held,
+      markClean: () => held,
+      handOff: async () => 'refused',
+    });
+    const updating = coordinator.request('update');
+    await vi.advanceTimersByTimeAsync(
+      SHUTDOWN_WAITS['window-saving'].deadlineMs +
+        2 * SHUTDOWN_WAITS['run-recording'].deadlineMs
+    );
+    const exits = () => log.filter(value => value.startsWith('finalize:'));
+    expect(exits()).toEqual(['finalize:relaunch', 'finalize:quit']);
+    expect(records).toContainEqual(
+      expect.objectContaining({ event: 'shutdown.install-record-failed' })
+    );
+    await expect(updating).resolves.toBe(true);
+    finish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(log).toContain('late-write');
+    expect(exits()).toEqual(['finalize:relaunch', 'finalize:quit']);
   });
 
   // BUG-260: held state is captured from whichever window is open, owner or

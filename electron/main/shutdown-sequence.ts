@@ -225,14 +225,10 @@ export interface ShutdownSequenceDependencies {
    */
   shutdownCancelled?: () => void;
   checkpoints: CheckpointBroker;
-  workspace: {
-    load(): Promise<unknown | null>;
-    mergeHarnessIdentities(
-      state: unknown,
-      harnessIds: ReadonlyMap<string, string>
-    ): boolean;
-    save(state: unknown): Promise<void>;
-  };
+  checkpointWorkspaceHarnessIdentities(
+    live: ReadonlyMap<string, string>,
+    signal?: AbortSignal
+  ): Promise<void>;
   /** Released in this order once every Session has stopped; each one is
    *  bounded by the lifecycle owner and skipped past its deadline. */
   closing: ReadonlyArray<ClosingStep>;
@@ -378,7 +374,8 @@ export function createShutdownSequence(
   }
 
   async function confirmWithoutCheckpoint(
-    intent: ShutdownIntent
+    intent: ShutdownIntent,
+    signal: AbortSignal
   ): Promise<Confirmation> {
     if (deps.env.EXAWATT_TEST === '1') {
       const answer = deps.env.EXAWATT_TEST_CHECKPOINT_FAILURE;
@@ -386,6 +383,7 @@ export function createShutdownSequence(
       if (answer === 'cancel') return { status: 'declined' };
     }
     const outcome = await nativeDialog('checkpoint-failed', {
+      signal,
       type: 'warning',
       title: `${productName} couldn't save the latest Session state`,
       message: `${productName} couldn't save the latest Session state`,
@@ -418,7 +416,8 @@ export function createShutdownSequence(
 
     async function confirmShutdown(
       intent: ShutdownIntent,
-      counts: LiveProcessCounts
+      counts: LiveProcessCounts,
+      signal: AbortSignal
     ): Promise<Confirmation> {
       if (deps.env.EXAWATT_TEST === '1') {
         const response =
@@ -427,6 +426,7 @@ export function createShutdownSequence(
       }
       const copy = runtime.shutdownCopy(intent, counts, productName);
       const outcome = await nativeDialog('confirm-quit', {
+        signal,
         type: 'warning',
         title: copy.title,
         message: copy.title,
@@ -455,7 +455,9 @@ export function createShutdownSequence(
      * session ids cannot survive a quit that never reaches the renderer
      * checkpoint.
      */
-    async function refreshPersistedHarnessIdentities(): Promise<CheckpointResult> {
+    async function refreshPersistedHarnessIdentities(
+      signal: AbortSignal
+    ): Promise<CheckpointResult> {
       try {
         const live = new Map<string, string>();
         for (const session of ptySessions.list()) {
@@ -463,12 +465,13 @@ export function createShutdownSequence(
             live.set(session.durableSessionId, session.harnessSessionId);
           }
         }
-        if (live.size === 0) return 'saved';
-        const state = await deps.workspace.load();
-        if (!deps.workspace.mergeHarnessIdentities(state, live)) return 'saved';
-        await deps.workspace.save(state);
+        await deps.checkpointWorkspaceHarnessIdentities(live, signal);
         return 'saved';
       } catch (error) {
+        deps.record?.('shutdown.identity-checkpoint-failed', {
+          aborted: signal.aborted,
+          error: error instanceof Error ? error.name : 'unknown',
+        });
         logError('[shutdown] harness identity refresh failed', error);
         return 'failed';
       }
@@ -483,9 +486,10 @@ export function createShutdownSequence(
       // Workspace state is mutable only while the workspace hook is mounted;
       // otherwise the store on disk holds the layout and main lands the
       // settled harness identities itself.
-      if (!win || win.isDestroyed()) return refreshPersistedHarnessIdentities();
+      if (!win || win.isDestroyed())
+        return refreshPersistedHarnessIdentities(signal);
       if (!deps.checkpoints.owns(win.webContents.id)) {
-        return refreshPersistedHarnessIdentities();
+        return refreshPersistedHarnessIdentities(signal);
       }
       return await deps.checkpoints.request(win, intent, stage, signal);
     }
@@ -554,14 +558,13 @@ export function createShutdownSequence(
         deps.handOff.quit();
         return null;
       },
-      relaunchAfterFailedInstall: async reason => {
+      recordInstallFailure: reason => deps.runRecord.saveInstallFailure(reason),
+      relaunchAfterFailedInstall: async () => {
         try {
-          await deps.runRecord.saveInstallFailure(reason);
-        } catch (error) {
-          logError('[shutdown] install failure was not saved', error);
+          deps.handOff.relaunch();
+        } finally {
+          deps.handOff.quit();
         }
-        deps.handOff.relaunch();
-        deps.handOff.quit();
       },
       failure: reportShutdownFailure,
       status: broadcastShutdown,

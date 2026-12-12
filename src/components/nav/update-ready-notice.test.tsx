@@ -697,6 +697,21 @@ describe('cancelling a shutdown', () => {
   const cancel = () =>
     document.querySelector<HTMLButtonElement>('[data-update-action="cancel"]');
 
+  it.each(['confirming', 'checkpointing'] as const)(
+    'offers a way out when a %s question is missing',
+    async phase => {
+      installApi();
+      render(<UpdateReadyNotice />);
+      await act(async () => undefined);
+      act(() => emitShutdown?.(shutdownAt({ phase, cancellable: true })));
+      expect(receipt()).not.toBeNull();
+      await act(async () => {
+        fireEvent.click(cancel() as HTMLButtonElement);
+      });
+      expect(main.cancelled).toBe(1);
+    }
+  );
+
   it('shows what main says when Cancel came too late', async () => {
     installApi();
     render(<UpdateReadyNotice />);

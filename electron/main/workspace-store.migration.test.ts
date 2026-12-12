@@ -26,7 +26,11 @@ vi.mock('electron', () => ({
   app: { getPath: () => electronState.userData },
 }));
 
-import { loadWorkspace, saveWorkspace } from './workspace-store';
+import {
+  checkpointWorkspaceHarnessIdentities,
+  loadWorkspace,
+  saveWorkspace,
+} from './workspace-store';
 import { hydrateGoalVisual, setGoalVisualStore } from './goal-visual-store';
 
 const DATA_URL_A = `data:image/jpeg;base64,${'QUJD'.repeat(40_000)}`;
@@ -134,6 +138,51 @@ describe('loadWorkspace migration', () => {
 
   it('returns null for a layout that was never written', async () => {
     await expect(loadWorkspace()).resolves.toBeNull();
+  });
+});
+
+describe('shutdown without a workspace renderer', () => {
+  const live = new Map([['a', 'new-id']]);
+  const layout = {
+    v: 7,
+    projects: [
+      {
+        dir: '/a',
+        tabs: [
+          {
+            id: 't',
+            durableSessionId: 'a',
+            harness: 'codex',
+            cwd: '/a',
+            title: 'old',
+          },
+        ],
+      },
+    ],
+  };
+
+  it('keeps the newer layout if a save arrives during identity refresh', async () => {
+    fs.writeFileSync(layoutFile(), JSON.stringify(layout));
+    const checkpoint = checkpointWorkspaceHarnessIdentities(live);
+    const newer = { v: 7, projects: [] };
+    await Promise.all([checkpoint, saveWorkspace(newer)]);
+    await expect(loadWorkspace()).resolves.toEqual(newer);
+  });
+
+  it('leaves the layout alone when the checkpoint is cancelled before its turn', async () => {
+    fs.writeFileSync(layoutFile(), JSON.stringify(layout));
+    const controller = new AbortController();
+    const checkpoint = checkpointWorkspaceHarnessIdentities(
+      live,
+      controller.signal
+    );
+    controller.abort();
+    await expect(checkpoint).rejects.toThrow();
+    await expect(loadWorkspace()).resolves.toEqual(layout);
+    await checkpointWorkspaceHarnessIdentities(live);
+    await expect(loadWorkspace()).resolves.toMatchObject({
+      projects: [{ tabs: [{ harnessSessionId: live.get('a') }] }],
+    });
   });
 });
 

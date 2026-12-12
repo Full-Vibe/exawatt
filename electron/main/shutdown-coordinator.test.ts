@@ -39,8 +39,8 @@ function dependencies(overrides: Partial<ShutdownDependencies> = {}) {
     markClean: async () => void order.push('clean'),
     closing: [{ name: 'services', run: () => void order.push('close') }],
     handOff: async intent => (order.push(`handoff:${intent}`), null),
-    relaunchAfterFailedInstall: async reason =>
-      void order.push(`relaunch:${reason}`),
+    recordInstallFailure: async reason => void order.push(`record:${reason}`),
+    relaunchAfterFailedInstall: async () => void order.push('relaunch'),
     status: status => void statuses.push(status),
     ...overrides,
   };
@@ -473,9 +473,10 @@ describe('ShutdownCoordinator', () => {
     await expect(new ShutdownCoordinator(deps).request('update')).resolves.toBe(
       true
     );
-    expect(order.at(-1)).toBe(
-      'relaunch:Code signature did not pass validation'
-    );
+    expect(order.slice(-2)).toEqual([
+      'record:Code signature did not pass validation',
+      'relaunch',
+    ]);
   });
 
   it('relaunches the current version when the installer never ends the app', async () => {
@@ -484,9 +485,10 @@ describe('ShutdownCoordinator', () => {
     const result = new ShutdownCoordinator(deps).request('update');
     await vi.advanceTimersByTimeAsync(SHUTDOWN_WAITS.installer.deadlineMs);
     await expect(result).resolves.toBe(true);
-    expect(order.at(-1)).toMatch(
-      /^relaunch:Installing the update did not finish/
+    expect(order.at(-2)).toMatch(
+      /^record:Installing the update did not finish/
     );
+    expect(order.at(-1)).toBe('relaunch');
   });
 
   it('keeps going without held state when capturing it fails', async () => {

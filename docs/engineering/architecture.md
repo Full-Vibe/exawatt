@@ -92,10 +92,12 @@ channel name, all registered through `handleTrusted`. Native dialogs have one
 owner on each side: `native-dialogs.ts` is main's only caller of `dialog.*`,
 lines up every dialog per window (holding the line while any sheet,
 Chromium's own included, is up, and for a native call that has not settled
-only while something is on screen or for a bounded hold), and settles every
-request within a deadline whose clock never pauses (a macOS sheet that never
-begins is `not-presented`). A message box the broker could not show is
-`not-shown`, never a button: a question the operator is waiting on is asked
+only while something is on screen or for a bounded hold). Waiting for a
+turn and waiting for a macOS sheet to appear have separate deadlines. Other
+platforms have no sheet events. A picker there has a ten-minute limit,
+after which its caller can retry and a late selection is discarded. A macOS
+sheet that never begins is `not-presented`. A message box the broker could
+not show is `not-shown`. A question the operator is waiting on is asked
 app-modal instead, and one main raises on its own is left for its caller to
 retry (BUG-355). The renderer asks only through
 `src/lib/native-dialog`, whose requests never reject, which takes and returns
@@ -1633,11 +1635,20 @@ Built:
   (`shutdown.stopped`) and on the published status (`ShutdownStatus.stopped`:
   declined, cancelled, could not ask, update refused, timed out, failed),
   which the notice lane shows for the endings the operator did not choose; a
-  confirmation that could not be asked is never a decline, and the Sessions
-  a checkpoint parked stay parked only for that attempt (BUG-355). The run
+  confirmation that could not be asked is never a decline. A confirmation
+  can be withdrawn from the notice or replaced by asking to quit again after
+  the presentation deadline, even when Electron never answers. Neither
+  confirmation imposes a time limit on the operator. The Sessions a checkpoint
+  parked stay parked only for that attempt, and a late Session list cannot
+  commit a cancelled checkpoint. When the workspace unmounts before a
+  checkpoint is submitted, the unmount flush saves the current layout
+  (BUG-355). Without an owning renderer, main
+  refreshes identities in one serialized layout transaction. The run
   record (`run-state.ts`) is the one record of how the app went away: the
   clean exit's intent, the held state a restart or update saved, and a
-  failed install's reason. Held state is what the layout cannot carry: any
+  failed install's reason. Recording an install failure has its own deadline
+  so a stalled write cannot prevent the current version from reopening.
+  Held state is what the layout cannot carry: any
   window answers the owner's request from registered holders
   (`src/lib/app-lifecycle/held-state.ts`: the run's `exawatt:` session
   storage such as the Fleet camera, and an unsent feedback report), and the

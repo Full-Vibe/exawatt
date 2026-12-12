@@ -166,6 +166,19 @@ export function mergeSessionRoadmapAssignments(
   return changed;
 }
 
+/** A quit without a renderer takes one turn for the read and rewrite.
+ * A later layout save must never be overwritten with our earlier read. */
+export async function checkpointWorkspaceHarnessIdentities(
+  live: ReadonlyMap<string, string>,
+  signal?: AbortSignal
+): Promise<void> {
+  signal?.throwIfAborted();
+  await store().load(async state => {
+    signal?.throwIfAborted();
+    return mergeHarnessIdentities(state, live);
+  });
+}
+
 /** Serialize a command's metadata checkpoint with pending layout replacements. */
 export async function checkpointWorkspaceSessionMetadata(): Promise<void> {
   await store().load(async state =>
