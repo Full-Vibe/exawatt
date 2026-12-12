@@ -90,16 +90,32 @@ describe('Usage tabs', () => {
 function installBridge(options: {
   phase?: 'starting' | 'ready' | 'paused';
   snapshotRejects?: boolean;
+  spendable?: boolean;
+  useReset?: () => Promise<'reset'>;
 }) {
   let changed = () => {};
   const { phase } = options;
   installBridgeDouble({
     consumption: {
+      useReset: options.useReset,
       snapshot: async () => {
         if (options.snapshotRejects) {
           throw new Error("No handler registered for 'consumption:snapshot'");
         }
-        return emptyLiveConsumptionSnapshot(Date.now());
+        const snapshot = emptyLiveConsumptionSnapshot(Date.now());
+        if (options.spendable)
+          snapshot.providerPlanAccounts = [
+            {
+              source: 'codex',
+              status: 'ok',
+              observedAt: new Date().toISOString(),
+              planType: 'pro',
+              spend: null,
+              canUseReset: true,
+              resets: { available: 2, credits: null },
+            },
+          ];
+        return snapshot;
       },
       rescan: async () => {},
       cancelScan: async () => {},
@@ -159,6 +175,7 @@ describe('Usage tells the three read states apart', () => {
         ?.getAttribute('data-consumption-read');
     await act(() => vi.advanceTimersByTimeAsync(0));
     expect(notice()).toBe('retrying');
+    expect(view.container.querySelector('[data-usage-empty]')).toBeNull();
     options.snapshotRejects = false;
     await act(() => vi.advanceTimersByTimeAsync(5_000));
     expect(notice()).toBeUndefined();
@@ -169,6 +186,52 @@ describe('Usage tells the three read states apart', () => {
     options.snapshotRejects = false;
     await act(() => vi.advanceTimersByTimeAsync(5_000));
     expect(notice()).toBeUndefined();
+  });
+
+  it('withholds burn and spending from stale accounts without losing a pending receipt', async () => {
+    vi.useFakeTimers();
+    let answer!: (result: 'reset') => void;
+    const useReset = vi.fn(
+      () =>
+        new Promise<'reset'>(resolve => {
+          answer = resolve;
+        })
+    );
+    const options = { snapshotRejects: false, spendable: true, useReset };
+    const changed = installBridge(options);
+    const view = render(<UsageClient />);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    const spend = view.container.querySelector<HTMLButtonElement>(
+      '[data-usage-use-reset]'
+    )!;
+    expect(spend.disabled).toBe(false);
+    fireEvent.click(spend);
+    fireEvent.click(
+      document.querySelector('[data-slot="dialog-primary-action"]')!
+    );
+    fireEvent.keyDown(document, { key: 'Escape' });
+    options.snapshotRejects = true;
+    changed();
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
+    expect(
+      view.container.querySelector('[data-usage-burn="unread"]')
+    ).not.toBeNull();
+    expect(
+      view.container.querySelector('[data-usage-reset-pending]')
+    ).not.toBeNull();
+    await act(async () => answer('reset'));
+    expect(
+      view.container.querySelector('[data-usage-reset-outcome="reset"]')
+    ).not.toBeNull();
+    expect(spend.disabled).toBe(true);
+    fireEvent.click(spend);
+    expect(useReset).toHaveBeenCalledOnce();
+    options.snapshotRejects = false;
+    await act(() => vi.advanceTimersByTimeAsync(5_000));
+    expect(spend.disabled).toBe(false);
+    expect(
+      view.container.querySelector('[data-usage-burn-total]')
+    ).not.toBeNull();
   });
 
   it('shows neither banner once the local read answers', async () => {

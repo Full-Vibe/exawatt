@@ -28,7 +28,8 @@ export function UsageClient() {
   // authored, so it reads; a live view reads only once a pull has applied
   // and while the engine is up, because a zero computed from samples nobody
   // is reading any more is not a reading (E16).
-  const burnRead = !tenant.live || !(tenant.pending || tenant.stopped);
+  const burnRead =
+    !tenant.live || !(tenant.pending || tenant.stopped || tenant.stale);
   return (
     <UsageShell tab="overview" tenant={tenant}>
       <UsageOverviewBody
@@ -37,9 +38,11 @@ export function UsageClient() {
         // Only a live read of this machine can spend a reset; the demo and
         // a paused engine show resets as facts.
         onUseReset={
-          tenant.live && !tenant.stopped
-            ? account => spendAccountReset(account.harness)
-            : undefined
+          !tenant.live || tenant.stopped || tenant.pending
+            ? undefined
+            : tenant.stale
+              ? null
+              : account => spendAccountReset(account.harness)
         }
       />
     </UsageShell>

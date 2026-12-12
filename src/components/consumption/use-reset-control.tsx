@@ -56,7 +56,7 @@ export function UseResetControl({
   onUseReset,
 }: {
   account: UsageAccount;
-  onUseReset: UseAccountReset;
+  onUseReset: UseAccountReset | null;
 }) {
   const [open, setOpen] = useState(false);
   const spend = usePendingAction();
@@ -66,6 +66,7 @@ export function UseResetControl({
   const limits = account.meters.filter(m => m.live && m.usedPercent > 0);
 
   const run = async () => {
+    if (!onUseReset) return;
     const result = await spend.run('consumption.useReset', () =>
       onUseReset(account)
     );
@@ -87,7 +88,7 @@ export function UseResetControl({
         size="sm"
         variant="outline"
         data-usage-use-reset={account.key}
-        disabled={pending}
+        disabled={pending || !onUseReset}
         onClick={() => {
           setOutcome(null);
           setOpen(true);
@@ -123,7 +124,7 @@ export function UseResetControl({
           primaryAction={{
             label: 'Use reset',
             run: () => void run(),
-            disabled: pending,
+            disabled: pending || !onUseReset,
           }}
         >
           <DialogHeader>

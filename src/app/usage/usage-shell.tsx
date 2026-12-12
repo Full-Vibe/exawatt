@@ -83,7 +83,7 @@ export function UsageShell({
           />
         )}
 
-        {children}
+        {!tenant.pending && !tenant.stopped && children}
       </div>
     </main>
   );

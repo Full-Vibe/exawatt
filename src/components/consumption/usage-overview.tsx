@@ -74,7 +74,7 @@ function BurnLine({ burn, read }: { burn: UsageBurn; read: boolean }) {
         </div>
       ) : (
         <p className="text-sm" style={{ color: CHROME.textDim }}>
-          Not read from this machine yet.
+          Waiting for a current reading.
         </p>
       )}
     </section>
@@ -89,8 +89,8 @@ export function UsageOverviewBody({
 }: {
   overview: UsageOverview;
   phrase?: PhraseOptions;
-  /** Spends a banked reset; present only on a live read that can. */
-  onUseReset?: UseAccountReset;
+  /** null pauses new spends without unmounting a pending receipt. */
+  onUseReset?: UseAccountReset | null;
   /** False while the samples on screen are not a reading (a live pull still
    *  pending, or the engine stopped): the burn line then prints no zero. */
   burnRead?: boolean;

@@ -233,7 +233,7 @@ export function AccountCard({
   compact?: boolean;
   phrase?: PhraseOptions;
   /** Spends a banked reset; absent where nothing can (demo, workbench). */
-  onUseReset?: UseAccountReset;
+  onUseReset?: UseAccountReset | null;
 }) {
   const note = healthLine(account, nowMs);
   const asOf = account.health === 'unmetered' ? null : asOfPhrase(account.asOfMs, nowMs);
@@ -334,7 +334,7 @@ export function AccountCard({
               label="Free resets"
               compact={compact}
               action={
-                !compact && onUseReset && resets.canUse ? (
+                !compact && onUseReset !== undefined && resets.canUse ? (
                   <UseResetControl account={account} onUseReset={onUseReset} />
                 ) : undefined
               }
