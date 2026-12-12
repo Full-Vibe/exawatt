@@ -1364,6 +1364,17 @@ Built:
   The history store distinguishes missing, readable and unreadable records,
   sets damaged files aside before replacement and retries failed saves.
   The closed-Session reap keeps tabs still in the saved layout (BUG-358).
+- The workspace renderer (BUG-361) gates the Start screen and layout writes
+  on a successful hydration. It retries unanswered essential reads, keeps
+  saved labels and visual references until their restores answer, and offers
+  retry on load failure. `SessionOperations` reconciles unanswered starts
+  against pushes and `pty:list`. A retry asks for the same durable identity.
+  An optimistic close restores the tab if the process is still running or
+  the stop or archive cannot be confirmed. Reopen and paste preserve input
+  order through the preload deadlines. Each pane isolates render failures.
+  Terminal replay keeps one subscription through bounded retries, caps
+  pending output, and takes a fresh snapshot if catch-up left a gap. WebGL
+  loss falls back to the DOM renderer and retries acceleration when visible
 - `logs/harness-events.jsonl` (BUG-102) records each Session's start, provider
   identity, exit (code, signal, whether Exawatt asked for the stop) and every
   event a harness reported through either transport with the truth it left,
