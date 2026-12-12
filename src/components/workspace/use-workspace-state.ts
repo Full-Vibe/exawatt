@@ -72,7 +72,7 @@ import { useWorkspaceRequests } from './workspace-state/use-workspace-requests';
 import { useAttentionFocus } from './workspace-state/use-attention-focus';
 import { agentNameRequests } from './workspace-state/agent-name-requests';
 import {
-  ensureAgentNames,
+  useRequestedAgentNames,
   renameAgent,
   useAgentNames,
 } from '@/lib/agent-names/agent-name-store';
@@ -222,10 +222,11 @@ export function useWorkspaceState(options: WorkspaceStateOptions = {}) {
   // change; the store sends a request once while it is in flight and never
   // again once main has skipped it, until that request's inputs change.
   const agentNames = useAgentNames();
-  useEffect(() => {
-    // An empty set withdraws any retries for tabs no longer in the layout.
-    void ensureAgentNames(ready ? agentNameRequests(projects, agentNames) : []);
-  }, [ready, projects, agentNames]);
+  const requests = useMemo(
+    () => (ready ? agentNameRequests(projects, agentNames) : []),
+    [ready, projects, agentNames]
+  );
+  useRequestedAgentNames(requests);
   // The single release moment: the layout is the renderer's authority on which
   // Sessions exist, so an identity it has stopped naming is unreachable and is
   // released here — whatever removed the tab, and in both identity spaces.

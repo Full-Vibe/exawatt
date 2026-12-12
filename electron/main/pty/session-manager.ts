@@ -1554,17 +1554,10 @@ export class PtySessionManager extends EventEmitter {
   async ensureAgentNames(
     requests: readonly AgentNameRequest[]
   ): Promise<AgentNameEnsureResult> {
-    const skipAll = (reason: string): AgentNameEnsureResult => ({
-      records: [],
-      skipped: requests.map(request => ({
-        durableSessionId: request.durableSessionId,
-        reason,
-      })),
-    });
-    if (!this.agentNames) return skipAll('Agent names are unavailable');
+    // Only validation may skip a name. The renderer retries operational failures.
     try {
-      const { records, changed, skipped } =
-        await this.agentNames.ensure(requests);
+      if (!this.agentNames) throw new Error('Agent names are unavailable');
+      const { records, changed, skipped } = await this.agentNames.ensure(requests);
       this.applyAgentNames(changed);
       return { records, skipped };
     } catch (error) {
@@ -1572,11 +1565,7 @@ export class PtySessionManager extends EventEmitter {
         requested: requests.length,
         code: sessionFailureCode(error),
       });
-      return skipAll(
-        error instanceof Error && error.message
-          ? error.message
-          : 'Agent names are unavailable'
-      );
+      throw error;
     }
   }
 

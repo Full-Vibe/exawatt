@@ -1,6 +1,6 @@
 'use client';
 
-import { useSyncExternalStore } from 'react';
+import { useEffect, useSyncExternalStore } from 'react';
 import { callBridge, readBridge, readRetry } from '@/lib/bridge';
 import type {
   AgentNameRecord,
@@ -119,6 +119,20 @@ const inFlight = new Set<string>();
 /** Requests main answered it can never satisfy, with its reason: never
  *  asked again until their inputs change (a new key). */
 const skipped = new Map<string, string>();
+
+export function useRequestedAgentNames(requests: readonly AgentNameRequest[]) {
+  useEffect(() => {
+    void ensureAgentNames(requests);
+  }, [requests]);
+  // Only unmount withdraws all outstanding work. A normal re-render must
+  // keep an unchanged request on its original backoff.
+  useEffect(
+    () => () => {
+      void ensureAgentNames([]);
+    },
+    []
+  );
+}
 
 const retry = readRetry();
 let wanted = new Map<string, AgentNameRequest>();

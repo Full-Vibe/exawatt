@@ -163,6 +163,32 @@ describe('the renderer mirror of Agent names', () => {
     expect(result.current.get('a')?.name).toBe('new');
   });
 
+  it.each(['before', 'after'])(
+    'withdraws a failed request when its layout unmounts %s the rejection',
+    async when => {
+      vi.useFakeTimers();
+      let fail!: (error: Error) => void;
+      const ensure = vi.fn(
+        () =>
+          new Promise<never>((_, reject) => {
+            fail = reject;
+          })
+      );
+      installBridgeDouble({ pty: { ensureAgentNames: ensure } });
+      const store = await freshStore();
+      const requests = [
+        { durableSessionId: 'a', projectKey: '/p', harness: 'claude' },
+      ];
+      const view = renderHook(() => store.useRequestedAgentNames(requests));
+      if (when === 'before') view.unmount();
+      fail(new Error('offline'));
+      await vi.advanceTimersByTimeAsync(0);
+      if (when === 'after') view.unmount();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(ensure).toHaveBeenCalledOnce();
+    }
+  );
+
   it('recovers the initial mirror without waiting for a push', async () => {
     vi.useFakeTimers();
     const list = vi

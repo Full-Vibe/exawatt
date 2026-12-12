@@ -3,6 +3,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resolveAgentAddress, type AgentNameRecord } from '@exawatt/core';
+import { AgentNameStore } from './agent-name-store';
 import { BusDirectory } from '../bus/directory';
 
 /**
@@ -185,6 +186,29 @@ describe('Agent names at launch', () => {
       },
     ]);
     expect(announced).toHaveLength(1);
+  });
+
+  it('rejects an operational outage without permanently skipping valid Sessions', async () => {
+    const owner = await manager();
+    const request = {
+      durableSessionId: 'session-a',
+      projectKey: 'p',
+      harness: 'claude',
+    };
+    const error = new Error('unavailable');
+    const ensure = vi
+      .spyOn(AgentNameStore.prototype, 'ensure')
+      .mockRejectedValueOnce(error);
+    try {
+      await expect(owner.ensureAgentNames([request])).rejects.toBe(error);
+      const answer = await owner.ensureAgentNames([request]);
+      expect(answer.records.map(row => row.durableSessionId)).toEqual([
+        request.durableSessionId,
+      ]);
+      expect(answer.skipped).toEqual([]);
+    } finally {
+      ensure.mockRestore();
+    }
   });
 
   it('answers a request it can never satisfy as skipped, with the reason', async () => {
