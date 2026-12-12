@@ -17,9 +17,14 @@ export const onRequestError: Instrumentation.onRequestError = (
   request,
   context
 ) => {
+  // Redirect digests can contain the full destination, including its query.
   const digest =
-    typeof error === 'object' && error !== null && 'digest' in error
-      ? String(error.digest).slice(0, 64)
+    typeof error === 'object' &&
+    error !== null &&
+    'digest' in error &&
+    typeof error.digest === 'string' &&
+    /^\d{1,20}$/.test(error.digest)
+      ? error.digest
       : undefined;
   console.error(
     JSON.stringify({
@@ -27,7 +32,10 @@ export const onRequestError: Instrumentation.onRequestError = (
       route: context.routePath,
       routeType: context.routeType,
       method: request.method,
-      error: error instanceof Error ? error.name.slice(0, 64) : 'unknown',
+      error:
+        error instanceof Error && /^[A-Za-z]{0,40}Error$/.test(error.name)
+          ? error.name
+          : 'unknown',
       ...(digest === undefined ? {} : { digest }),
       ...(context.revalidateReason
         ? { revalidateReason: context.revalidateReason }
