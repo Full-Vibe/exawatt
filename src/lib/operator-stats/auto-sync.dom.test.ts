@@ -14,6 +14,7 @@ import {
   __resetOperatorStatsSyncForTests,
   hydrateOperatorStatsSyncState,
   readOperatorStatsSyncState,
+  removeOperatorStatsProfile,
   runOperatorStatsSync,
   startOperatorStatsAutoSync,
 } from './auto-sync';
@@ -177,6 +178,14 @@ function installBridge(
         listeners.add(handler);
         return () => listeners.delete(handler);
       }),
+      setOperatorAutoPublish: vi.fn(async (autoPublish: boolean) => {
+        settings = {
+          ...settings,
+          operatorProfile: { ...settings.operatorProfile, autoPublish },
+        };
+        for (const listener of listeners) listener(readySettings(settings));
+        return settings;
+      }),
       recordOperatorProfileState: vi.fn(
         async (state: OperatorProfileStateUpdate) => {
           // Main refuses this write when no preference was ever recorded.
@@ -187,8 +196,7 @@ function installBridge(
             ...settings,
             operatorProfile: { ...settings.operatorProfile, ...state },
           };
-          for (const listener of listeners)
-            listener(readySettings(settings));
+          for (const listener of listeners) listener(readySettings(settings));
           return settings;
         }
       ),
@@ -243,6 +251,96 @@ afterEach(() => {
 });
 
 describe('runOperatorStatsSync', () => {
+  it('does not advance the publication time for an empty plan', async () => {
+    const { plan, record } = installBridge({ autoPublish: true });
+    installSupabase();
+    const fetcher = vi.fn();
+    vi.stubGlobal('fetch', fetcher);
+    const lastSyncedAt = '2026-01-01T00:00:00.000Z';
+    hydrateOperatorStatsSyncState({ lastSyncedAt });
+    plan.mockResolvedValueOnce({ ...PLAN, coverage: null, publications: [] });
+
+    expect(await runOperatorStatsSync()).toEqual({
+      outcome: 'no-publication',
+      failure: null,
+      snapshot: null,
+    });
+    expect(readOperatorStatsSyncState()).toMatchObject({
+      lastOutcome: 'no-publication',
+      lastSyncedAt: Date.parse(lastSyncedAt),
+    });
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(record).not.toHaveBeenCalled();
+  });
+
+  it('drains the active POST before removal and suppresses the backlog and new syncs', async () => {
+    vi.useFakeTimers();
+    const { plan, record, settings } = installBridge({ autoPublish: true });
+    installSupabase();
+    plan.mockResolvedValueOnce({
+      ...PLAN,
+      publications: [...PLAN.publications, ...PLAN.publications],
+    });
+    let finish!: (response: Response) => void;
+    const post = new Promise<Response>(resolve => {
+      finish = resolve;
+    });
+    const fetcher = vi.fn<typeof fetch>(() => post);
+    vi.stubGlobal('fetch', fetcher);
+    const active = runOperatorStatsSync();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+
+    const disable = vi.fn(async () => {});
+    const removal = removeOperatorStatsProfile(disable);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settings.setOperatorAutoPublish).toHaveBeenCalledWith(false);
+    expect(disable).not.toHaveBeenCalled();
+    expect((await runOperatorStatsSync()).outcome).toBe('paused');
+    finish(serviceResponse(PUBLISH_RESPONSE));
+    expect((await active).outcome).toBe('paused');
+    expect(await removal).toBe('removed');
+    expect(record).toHaveBeenCalledBefore(disable);
+    expect(disable).toHaveBeenCalledBefore(settings.recordOperatorProfileState);
+    expect((await runOperatorStatsSync()).outcome).toBe('paused');
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a stale enabled reply while removal is draining a preflight read', async () => {
+    vi.useFakeTimers();
+    const { settings } = installBridge({ autoPublish: true });
+    installSupabase();
+    const fetcher = vi.fn();
+    vi.stubGlobal('fetch', fetcher);
+    const enabled = await settings.get();
+    let reply!: (read: SettingsRead) => void;
+    const pending = new Promise<SettingsRead>(resolve => {
+      reply = resolve;
+    });
+    settings.get
+      .mockResolvedValueOnce(enabled)
+      .mockResolvedValueOnce(enabled)
+      .mockImplementationOnce(() => pending);
+    const active = runOperatorStatsSync();
+    await vi.advanceTimersByTimeAsync(0);
+    const disable = vi.fn(async () => {});
+    const removal = removeOperatorStatsProfile(disable);
+    reply(enabled);
+    expect((await active).outcome).toBe('paused');
+    expect(await removal).toBe('removed');
+    expect(disable).toHaveBeenCalledTimes(1);
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it('does not remove if the saved pause cannot be confirmed', async () => {
+    const { settings } = installBridge({ autoPublish: true });
+    settings.get.mockResolvedValueOnce({ status: 'unreadable' });
+    const disable = vi.fn(async () => {});
+    expect(await removeOperatorStatsProfile(disable)).toBe('pause-failed');
+    expect(disable).not.toHaveBeenCalled();
+    expect(settings.recordOperatorProfileState).not.toHaveBeenCalled();
+  });
+
   it('coalesces overlapping triggers into exactly one plan and one post', async () => {
     const { plan } = installBridge({ autoPublish: true });
     installSupabase();
@@ -712,6 +810,39 @@ describe('startOperatorStatsAutoSync', () => {
     stop?.();
     vi.advanceTimersByTime(OPERATOR_STATS_SYNC_INTERVAL_MS * 3);
     expect(run).toHaveBeenCalledTimes(3);
+  });
+
+  it('ignores startup hydration overtaken by removal and still reacts to re-enabling', async () => {
+    const { settings, emit } = installBridge({ autoPublish: true });
+    let reply!: (read: SettingsRead) => void;
+    settings.get.mockImplementationOnce(
+      () =>
+        new Promise(resolve => {
+          reply = resolve;
+        })
+    );
+    const run = vi.fn(async () => ({
+      outcome: 'synced' as const,
+      snapshot: null,
+      failure: null,
+    }));
+    const stop = startOperatorStatsAutoSync(run);
+    emit({ operatorProfile: { autoPublish: false, profileEnabled: false } });
+    reply(
+      readySettings({
+        operatorProfile: {
+          autoPublish: true,
+          profileEnabled: true,
+          lastSyncedAt: '2026-01-01T00:00:00.000Z',
+        },
+      })
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(readOperatorStatsSyncState().lastSyncedAt).toBeNull();
+    expect(run).not.toHaveBeenCalled();
+    emit({ operatorProfile: { autoPublish: true } });
+    expect(run).toHaveBeenCalledTimes(1);
+    stop?.();
   });
 
   it('syncs the moment the preference flips on, from any surface', async () => {

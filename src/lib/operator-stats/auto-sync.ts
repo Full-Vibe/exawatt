@@ -34,7 +34,7 @@
  * recorded reason, never one of those two.
  */
 
-import { settingsOrThrow } from '@/lib/settings/settings-read';
+import { observeSettings, settingsOrThrow } from '@/lib/settings/settings-read';
 import type { Session, UserIdentity } from '@supabase/supabase-js';
 import type {
   OperatorStatsPublication,
@@ -51,6 +51,7 @@ import {
   type OperatorStatsSyncDetail,
 } from '@exawatt/core';
 import {
+  COMPATIBLE_SERVICE_DEADLINE_MS,
   classifyCompatibleServiceFailure,
   getOperatorStatsProfile,
   publishOperatorStats,
@@ -89,6 +90,8 @@ export type OperatorStatsSyncOutcome =
   | 'unlinked'
   /** Not the desktop app — there is no local source to scan. */
   | 'unavailable'
+  /** The plan contained nothing to POST. No publication time advanced. */
+  | 'no-publication'
   | 'synced'
   | 'failed';
 
@@ -481,6 +484,8 @@ export async function performOperatorStatsSync(
   }
 
   if (abandoned()) return timedOut;
+  if (plan.publications.length === 0)
+    return { outcome: 'no-publication', snapshot: null, failure: null };
   const last = plan.publications.length - 1;
   for (const [index, next] of plan.publications.entries()) {
     // The switch may have flipped while planning or sending. Once it is off,
@@ -623,9 +628,8 @@ function defaultDeps(signal: AbortSignal): OperatorStatsSyncDeps | null {
   return {
     isAutoPublishEnabled: async () => {
       if (!settingsBridge) throw new Error('Publishing preference unavailable');
-      return isOperatorAutoPublishEnabled(
-        settingsOrThrow(await settingsBridge.get())
-      );
+      const settings = settingsOrThrow(await settingsBridge.get());
+      return !removing && isOperatorAutoPublishEnabled(settings);
     },
     getSession: () => readSession(supabase),
     getGithubIdentity: () => readGithub(supabase),
@@ -684,12 +688,87 @@ function defaultDeps(signal: AbortSignal): OperatorStatsSyncDeps | null {
 }
 
 let inFlight: Promise<OperatorStatsSyncResult> | null = null;
+let removing = false;
+
+// A POST re-enables a profile. Serialize the preference check and all writes
+// with removal across same-origin desktop windows. Each task has its own
+// deadline. The signal bounds the wait to acquire the lock.
+async function withPublicationLock<T>(
+  task: () => Promise<T>,
+  signal?: AbortSignal
+): Promise<T> {
+  if (!navigator.locks) return task();
+  return await navigator.locks.request(
+    'exawatt-operator-stats-publication',
+    { signal: signal ?? AbortSignal.timeout(COMPATIBLE_SERVICE_DEADLINE_MS) },
+    task
+  );
+}
+
+type RemovalResult =
+  | 'pause-failed'
+  | 'remove-failed'
+  | 'record-failed'
+  | 'removed';
+
+/** Save the pause before taking the profile down. Drain an already-sent
+ * POST instead of racing it with DELETE. A failed DELETE stays paused. */
+export async function removeOperatorStatsProfile(
+  disable: () => Promise<void>
+): Promise<RemovalResult> {
+  const settings = window.electron?.settings;
+  if (removing || !settings) return 'pause-failed';
+  removing = true;
+  try {
+    const saved = await settings.setOperatorAutoPublish(false);
+    if (saved.operatorProfile?.autoPublish !== false) return 'pause-failed';
+    if (inFlight) await inFlight;
+    return await withPublicationLock<RemovalResult>(async () => {
+      // The operator could have switched publishing back on in Settings.
+      const current = settingsOrThrow(await settings.get());
+      if (current.operatorProfile?.autoPublish !== false) return 'pause-failed';
+      try {
+        await disable();
+      } catch {
+        return 'remove-failed';
+      }
+      setState({
+        lastOutcome: 'paused',
+        lastSnapshot: null,
+        lastFailure: null,
+      });
+      try {
+        const recorded = await settings.recordOperatorProfileState({
+          profileEnabled: false,
+        });
+        if (
+          recorded.operatorProfile?.autoPublish !== false ||
+          recorded.operatorProfile.profileEnabled !== false
+        )
+          return 'record-failed';
+        return 'removed';
+      } catch {
+        return 'record-failed';
+      }
+    });
+  } catch {
+    return 'pause-failed';
+  } finally {
+    removing = false;
+  }
+}
 
 /**
  * Trigger a sync (or join the one already running). Safe to call from
  * anywhere; every gate lives inside.
  */
 export function runOperatorStatsSync(): Promise<OperatorStatsSyncResult> {
+  if (removing)
+    return Promise.resolve({
+      outcome: 'paused',
+      snapshot: null,
+      failure: null,
+    });
   if (inFlight) return inFlight;
   if (typeof window === 'undefined') {
     return Promise.resolve({
@@ -733,13 +812,20 @@ export function runOperatorStatsSync(): Promise<OperatorStatsSyncResult> {
       resolve({ outcome: 'failed', snapshot: null, failure: 'timeout' });
     }, OPERATOR_STATS_SYNC_DEADLINE_MS);
   });
-  inFlight = Promise.race([
-    performOperatorStatsSync(deps, {
-      signal: abandon.signal,
-      at: next => {
-        step = next;
-      },
-    }).catch((): OperatorStatsSyncResult => {
+  inFlight = withPublicationLock(
+    () =>
+      Promise.race([
+        performOperatorStatsSync(deps, {
+          signal: abandon.signal,
+          at: next => {
+            step = next;
+          },
+        }),
+        deadline,
+      ]),
+    abandon.signal
+  )
+    .catch((): OperatorStatsSyncResult => {
       if (abandon.signal.aborted)
         return { outcome: 'failed', snapshot: null, failure: 'timeout' };
       // Nothing in a sync is meant to throw past its own handling, so this
@@ -756,9 +842,7 @@ export function runOperatorStatsSync(): Promise<OperatorStatsSyncResult> {
         })
         .catch(() => undefined);
       return { outcome: 'failed', snapshot: null, failure: 'service' };
-    }),
-    deadline,
-  ])
+    })
     .then(result => {
       window.clearTimeout(timer);
       if (result.outcome === 'failed') failedAt = deps.now();
@@ -803,16 +887,7 @@ export function startOperatorStatsAutoSync(
   );
 
   let last: boolean | null = null;
-  void settingsBridge.get().then(
-    read => {
-      if (read.status !== 'ready') return;
-      const settings = read.settings;
-      hydrateOperatorStatsSyncState(settings.operatorProfile);
-      if (last === null) last = isOperatorAutoPublishEnabled(settings);
-    },
-    () => undefined
-  );
-  const offChanged = settingsBridge.onChanged(read => {
+  const offChanged = observeSettings(settingsBridge, read => {
     // Unreadable settings say nothing about the preference: no transition.
     if (read.status !== 'ready') return;
     const settings = read.settings;
@@ -828,7 +903,7 @@ export function startOperatorStatsAutoSync(
   return () => {
     window.clearTimeout(launchTimer);
     window.clearInterval(interval);
-    offChanged?.();
+    offChanged();
   };
 }
 

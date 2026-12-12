@@ -37,6 +37,7 @@ import { isTerminalSyncFailure } from '@exawatt/core';
 import {
   hydrateOperatorStatsSyncState,
   readOperatorStatsSyncState,
+  removeOperatorStatsProfile,
   runOperatorStatsSync,
   subscribeOperatorStatsSync,
   type OperatorStatsSyncFailure,
@@ -95,6 +96,7 @@ const SYNC_FAILURE_COPY: Record<OperatorStatsSyncFailure, string> = {
 const WAITING_COPY = {
   'signed-out': SYNC_FAILURE_COPY.unauthorized,
   unlinked: 'Link GitHub to resume publishing.',
+  'no-publication': 'Nothing to publish yet.',
 } as const;
 
 const UPDATE_PHASES = new Set(['available', 'downloading', 'downloaded']);
@@ -382,6 +384,7 @@ export function PublishPanel() {
   async function setPublishing(next: boolean) {
     const bridge = window.electron?.settings;
     if (!bridge?.setOperatorAutoPublish) return;
+    setBusy(true);
     setError(null);
     setMessage(null);
     try {
@@ -395,6 +398,8 @@ export function PublishPanel() {
       setError(
         'Couldn’t save your publishing choice. Check your settings and try again.'
       );
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -404,22 +409,25 @@ export function PublishPanel() {
     setError(null);
     setMessage(null);
     try {
-      await disableOperatorStatsProfile(
-        operatorStatsEndpoint,
-        session.access_token
+      const outcome = await removeOperatorStatsProfile(() =>
+        disableOperatorStatsProfile(operatorStatsEndpoint, session.access_token)
       );
+      if (outcome === 'pause-failed') {
+        setError(
+          'Couldn’t confirm publishing is paused. Try removing the profile again.'
+        );
+        return;
+      }
+      if (outcome === 'remove-failed') {
+        setError('Publishing is paused. Couldn’t confirm removal. Try again.');
+        return;
+      }
       setPublished(false);
-      // Removal pauses publishing too — a scheduled sync must never
-      // resurrect a profile the operator just took down. Re-enabling the
-      // switch is the explicit republish path.
-      try {
-        await window.electron?.settings?.setOperatorAutoPublish?.(false);
-        setAutoPublish(false);
-        await window.electron?.settings?.recordOperatorProfileState?.({
-          profileEnabled: false,
-        });
-      } catch {
-        // The preference write failing leaves the switch honest on refresh.
+      if (outcome === 'record-failed') {
+        setError(
+          'Profile removed. Check your local publishing settings before resuming.'
+        );
+        return;
       }
       setMessage('Public profile removed. Local history was not changed.');
       window.setTimeout(() => window.location.reload(), 700);
@@ -610,7 +618,9 @@ export function PublishPanel() {
   // signed in, or no GitHub identity was linked, published nothing, so an
   // older `lastSyncedAt` is not "Up to date" (BUG-356).
   const waitingOn =
-    sync.lastOutcome === 'signed-out' || sync.lastOutcome === 'unlinked'
+    sync.lastOutcome === 'signed-out' ||
+    sync.lastOutcome === 'unlinked' ||
+    sync.lastOutcome === 'no-publication'
       ? sync.lastOutcome
       : null;
   const stopped = failing && isTerminalSyncFailure(sync.lastFailure);
@@ -722,6 +732,7 @@ export function PublishPanel() {
             type="button"
             className={styles.buttonQuiet}
             disabled={busy}
+            data-publish-action="remove"
             onClick={removeProfile}
           >
             Remove public profile
@@ -731,7 +742,8 @@ export function PublishPanel() {
           <button
             type="button"
             className={styles.buttonQuiet}
-            disabled={syncing}
+            disabled={busy || syncing}
+            data-publish-action="sync"
             onClick={() => void runOperatorStatsSync()}
           >
             Sync now
@@ -741,6 +753,7 @@ export function PublishPanel() {
           type="button"
           role="switch"
           aria-checked={autoPublish}
+          disabled={busy}
           className={styles.publishSwitch}
           data-publishing={autoPublish ? 'on' : 'paused'}
           onClick={() => void setPublishing(!autoPublish)}

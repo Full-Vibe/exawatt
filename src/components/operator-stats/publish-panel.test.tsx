@@ -122,7 +122,8 @@ const { syncStore, runSync } = vi.hoisted(() => {
   };
 });
 
-vi.mock('@/lib/operator-stats/auto-sync', () => ({
+vi.mock('@/lib/operator-stats/auto-sync', async importOriginal => ({
+  ...(await importOriginal<typeof import('@/lib/operator-stats/auto-sync')>()),
   hydrateOperatorStatsSyncState: vi.fn(),
   readOperatorStatsSyncState: () => syncStore.state,
   subscribeOperatorStatsSync: (listener: () => void) => {
@@ -919,7 +920,7 @@ describe('honest sync status while publishing is on', () => {
 
   // BUG-356 (8.5): the line was derived from `lastSyncedAt` alone, so a sync
   // that published nothing still read "Up to date" above an old profile.
-  it.each(['signed-out', 'unlinked'] as const)(
+  it.each(['signed-out', 'unlinked', 'no-publication'] as const)(
     'does not call the profile up to date after a sync that ended %s',
     async outcome => {
       electronPanel({ autoPublish: true, published: true });
@@ -992,6 +993,78 @@ describe('a missing GitHub link surfaces instead of freezing silently', () => {
 });
 
 describe('removing the public profile stays a distinct act', () => {
+  function removeButton() {
+    return document.querySelector<HTMLButtonElement>(
+      '[data-publish-action="remove"]'
+    );
+  }
+
+  it('locks conflicting actions and never deletes when saving the pause fails', async () => {
+    const { settingsBridge } = electronPanel({
+      autoPublish: true,
+      published: true,
+    });
+    const fetcher = vi.fn();
+    vi.stubGlobal('fetch', fetcher);
+    let fail!: () => void;
+    settingsBridge.setOperatorAutoPublish.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          fail = () => reject(new Error('private'));
+        })
+    );
+    await mount();
+    act(() => removeButton()!.click());
+    expect(removeButton()).toBeDisabled();
+    expect(screen.getByRole('switch')).toBeDisabled();
+    expect(
+      document.querySelector('[data-publish-action="sync"]')
+    ).toBeDisabled();
+    await act(async () => fail());
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(settingsBridge.recordOperatorProfileState).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert')).toBeTruthy();
+    expect(screen.getByRole('switch')).toHaveAttribute('aria-checked', 'true');
+    expect(removeButton()).toBeEnabled();
+  });
+
+  it('stays paused with removal available when DELETE fails', async () => {
+    const { settingsBridge } = electronPanel({
+      autoPublish: true,
+      published: true,
+    });
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('private')));
+    await mount();
+    await act(async () => removeButton()!.click());
+    expect(screen.getByRole('alert')).toBeTruthy();
+    expect(screen.getByRole('switch')).toHaveAttribute('aria-checked', 'false');
+    expect(settingsBridge.recordOperatorProfileState).not.toHaveBeenCalled();
+    expect(removeButton()).toBeEnabled();
+  });
+
+  it('surfaces a partial result when the service removed the profile but recording failed', async () => {
+    const { settingsBridge } = electronPanel({
+      autoPublish: true,
+      published: true,
+    });
+    settingsBridge.recordOperatorProfileState.mockRejectedValueOnce(
+      new Error('private')
+    );
+    vi.stubGlobal(
+      'fetch',
+      async () =>
+        new Response(null, {
+          status: 204,
+          headers: { 'Exawatt-Service-Version': '1' },
+        })
+    );
+    await mount();
+    await act(async () => removeButton()!.click());
+    expect(screen.getByRole('alert')).toBeTruthy();
+    expect(screen.getByRole('switch')).toHaveAttribute('aria-checked', 'false');
+    expect(removeButton()).toBeNull();
+  });
+
   it('takes the profile down AND pauses publishing so a sync cannot resurrect it', async () => {
     const { settingsBridge } = electronPanel({
       autoPublish: true,
@@ -1024,6 +1097,9 @@ describe('removing the public profile stays a distinct act', () => {
       profileEnabled: false,
     });
     expect(settingsBridge.setOperatorAutoPublish).toHaveBeenCalledWith(false);
+    expect(settingsBridge.setOperatorAutoPublish).toHaveBeenCalledBefore(
+      fetchSpy
+    );
     expect(screen.getByRole('status')).toHaveTextContent(
       'Public profile removed. Local history was not changed.'
     );
