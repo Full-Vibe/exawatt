@@ -623,7 +623,9 @@ function defaultDeps(signal: AbortSignal): OperatorStatsSyncDeps | null {
   return {
     isAutoPublishEnabled: async () => {
       if (!settingsBridge) throw new Error('Publishing preference unavailable');
-      return isOperatorAutoPublishEnabled(settingsOrThrow(await settingsBridge.get()));
+      return isOperatorAutoPublishEnabled(
+        settingsOrThrow(await settingsBridge.get())
+      );
     },
     getSession: () => readSession(supabase),
     getGithubIdentity: () => readGithub(supabase),

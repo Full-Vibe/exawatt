@@ -7,6 +7,7 @@ import type {
   StorageRecoveryState,
   StorageStoreId,
 } from '@exawatt/core/desktop-bridge';
+import { useLatestRequest } from '@/hooks/use-latest-request';
 import { Button } from '@/components/ui/button';
 import { NoticeLaneItem } from '@/components/ui/notice-lane';
 import { OperationReceipt } from '@/components/ui/operation-receipt';
@@ -137,32 +138,34 @@ export function StorageHealthNotice() {
   const [health, setHealth] = useState<StorageHealth | null>(null);
   const [unavailable, setUnavailable] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  const reads = useLatestRequest();
   useEffect(() => {
     const storage = window.electron?.storage;
     if (!storage) return;
-    let active = true;
+    const lifetime = new AbortController();
     // A push that arrives before the first read answers is the newer fact.
-    let pushed = false;
+    const ticket = reads.begin();
     const off = storage.onHealthChanged(next => {
-      pushed = true;
-      if (active) {
+      if (!lifetime.signal.aborted) {
+        reads.invalidate();
         setUnavailable(false);
         setHealth(next);
       }
     });
     void storage.health().then(
       next => {
-        if (active && !pushed) setHealth(next);
+        if (ticket.current) setHealth(next);
       },
       () => {
-        if (active && !pushed) setUnavailable(true);
+        if (ticket.current) setUnavailable(true);
       }
     );
     return () => {
-      active = false;
+      lifetime.abort();
+      reads.invalidate();
       off();
     };
-  }, [attempt]);
+  }, [attempt, reads]);
 
   if (unavailable)
     return (
@@ -211,7 +214,12 @@ export function StorageHealthNotice() {
             key={state.store}
             state={state}
             onRecover={async action => {
-              setHealth(await storage.recover(state.store, action));
+              const pending = reads.current();
+              const next = await storage.recover(state.store, action);
+              if (pending.current) {
+                reads.invalidate();
+                setHealth(next);
+              }
             }}
             onReveal={() => storage.reveal(state.store)}
           />

@@ -74,9 +74,6 @@ const KNOWN_GUARDS: Record<string, { why: string; count?: number }> = {
   // Effect-scoped cancel flags around one read: correct, and the migration
   // `useLatestRequest` names. Each sits on a gated surface or a file another
   // change owns today.
-  'components/shortcuts/command-palette.tsx:cancelled': {
-    why: 'one read per open; the navigation spine gate owns this file',
-  },
   'components/workspace/paused-agent-record.tsx:cancelled': {
     why: 'one record read per open; the paused-record gate owns this file',
   },
@@ -102,9 +99,6 @@ const KNOWN_GUARDS: Record<string, { why: string; count?: number }> = {
 
   // Lifetime flags: the effect owns a subscription as well as a read, and the
   // flag is that subscription's lifetime, not a request order.
-  'app/settings/privacy-settings.tsx:active': {
-    why: 'settings read plus change subscription',
-  },
   'components/appearance/appearance-provider.tsx:active': {
     count: 2,
     why: 'preference and native-appearance reads plus their subscriptions and settle timers',
@@ -112,14 +106,11 @@ const KNOWN_GUARDS: Record<string, { why: string; count?: number }> = {
   'components/goal-visuals/goal-visual-preference-provider.tsx:active': {
     why: 'preference read plus change subscription',
   },
-  'components/operator-stats/publish-panel.tsx:active': {
-    why: 'settings read plus change subscription',
-  },
   'components/workspace/terminal-pane.tsx:disposed': {
     why: 'the terminal build is a chain of awaits whose resources the destructor releases',
   },
   'lib/fleet/fleet-provider.tsx:mounted': {
-    count: 3,
+    count: 2,
     why: 'each effect owns a manager subscription or poll beside its read',
   },
   // Module state outside React: no hook can own it.

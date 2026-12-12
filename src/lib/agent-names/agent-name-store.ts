@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useSyncExternalStore } from 'react';
+import { createLatestRequest } from '@/hooks/use-latest-request';
 import { callBridge, readBridge, readRetry } from '@/lib/bridge';
 import type {
   AgentNameRecord,
@@ -52,15 +53,16 @@ function attachBridge(): void {
   if (!pty?.agentNames || !pty.onAgentNamesChanged) return;
   bridgeAttached = true;
   const retry = readRetry();
-  let receivedPush = false;
+  const reads = createLatestRequest();
+  const seed = reads.begin();
   pty.onAgentNamesChanged(records => {
-    receivedPush = true;
+    reads.invalidate();
     retry.reset();
     publishAgentNames(records);
   });
   const load = async () => {
     const outcome = await readBridge('pty.agentNames', () => pty.agentNames());
-    if (receivedPush) return;
+    if (!seed.current) return;
     if (outcome.status !== 'answered') {
       retry.schedule(() => void load());
       return;

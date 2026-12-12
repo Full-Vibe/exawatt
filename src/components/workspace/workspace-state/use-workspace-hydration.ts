@@ -239,7 +239,10 @@ export function useWorkspaceHydration({
 
     /** Not a first launch: say what the storage owner knows and stay gated. */
     const stop = async (status: 'failed' | 'unanswered') => {
-      const storage = await callBridge('storage.health', readWorkspaceLoadFailure);
+      const storage = await callBridge(
+        'storage.health',
+        readWorkspaceLoadFailure
+      );
       if (!hydration.current) return;
       // A failed attempt has no future restore to consume the buffer.
       // The retry subscribes afresh and takes its own snapshot.

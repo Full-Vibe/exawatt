@@ -1,3 +1,4 @@
+import { createLatestRequest } from '@/hooks/use-latest-request';
 import type {
   ExawattSettings,
   DesktopSettingsApi,
@@ -27,18 +28,20 @@ export function observeSettings(
   api: DesktopSettingsApi,
   accept: (read: SettingsRead) => void
 ): () => void {
-  let active = true;
-  let pushed = false;
+  const lifetime = new AbortController();
+  const reads = createLatestRequest();
+  const ticket = reads.begin();
   const off = api.onChanged?.(read => {
-    pushed = true;
-    if (active) accept(read);
+    reads.invalidate();
+    if (!lifetime.signal.aborted) accept(read);
   });
   const initial = (read: SettingsRead) => {
-    if (active && !pushed) accept(read);
+    if (ticket.current) accept(read);
   };
   void api.get().then(initial, () => initial({ status: 'unreadable' }));
   return () => {
-    active = false;
+    lifetime.abort();
+    reads.invalidate();
     off?.();
   };
 }

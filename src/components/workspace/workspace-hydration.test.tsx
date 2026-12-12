@@ -72,13 +72,14 @@ function bridge(
   const workspace = {
     load: vi.fn(spec.load ?? (async (): Promise<unknown> => savedLayout())),
     recovery: vi.fn(async () => ({ previousRunInterrupted: false })),
-    storageRecovery: vi.fn(async () => ({ required: false })),
-    retryRecovery: vi.fn(async () => {}),
     save: vi.fn(async (_layout: unknown) => {}),
   };
   const list = vi.fn(spec.list ?? (async () => []));
   installBridgeDouble({
     workspace,
+    storage: {
+      health: vi.fn(async () => ({ recovery: [], saveFailure: null })),
+    },
     pty: {
       list,
       closedSessions: vi.fn(async () => []),
@@ -168,6 +169,28 @@ describe('workspace hydration', () => {
     await pass();
     expect(result.current.hydration.status).toBe('failed');
     expect(workspace.load).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports workspace damage from storage health and keeps saves gated', async () => {
+    vi.useFakeTimers();
+    const { workspace } = bridge({
+      load: async () => {
+        throw new Error('damaged layout');
+      },
+    });
+    vi.mocked(window.electron!.storage!.health).mockResolvedValue({
+      recovery: [{ store: 'workspace', canRestore: true, file: 'layout.json' }],
+      saveFailure: null,
+    });
+    const { result } = renderHook(() => useWorkspaceState());
+    await pass();
+    expect(result.current.workspaceLoadFailure).toMatchObject({
+      required: true,
+      canRestore: true,
+      originalFile: 'layout.json',
+    });
+    expect(result.current.ready).toBe(false);
+    expect(workspace.save).not.toHaveBeenCalled();
   });
 
   it('stays ready when the cosmetic restores go unanswered or fail', async () => {
