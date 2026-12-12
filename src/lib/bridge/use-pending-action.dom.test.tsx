@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -113,23 +114,41 @@ describe('usePendingAction', () => {
     expect(result.current.pending).toBe(false);
   });
 
-  it('lets go on unmount, and still hands the caller the outcome', async () => {
+  it('keeps the hold when Strict Mode runs the same effect again', async () => {
+    const answer = deferred<boolean>();
+    const call = vi.fn(() => answer.promise);
+    const attempts: Promise<unknown>[] = [];
+    const { result } = renderHook(
+      () => {
+        const { pending, run } = usePendingAction();
+        useEffect(() => {
+          attempts.push(run('pty.closeSession', call));
+        }, [run]);
+        return pending;
+      },
+      { reactStrictMode: true }
+    );
+    expect(attempts.length).toBeGreaterThan(1);
+    expect(call).toHaveBeenCalledTimes(1);
+    await expect(attempts[1]).resolves.toEqual({ status: 'busy' });
+    expect(result.current).toBe(true);
+
+    await act(async () => answer.resolve(true));
+    await expect(attempts[0]).resolves.toEqual({
+      status: 'answered',
+      value: true,
+    });
+    expect(result.current).toBe(false);
+  });
+
+  it('still hands the caller the outcome after unmount', async () => {
     const answer = deferred<boolean>();
     const { result, unmount } = renderHook(() => usePendingAction());
-    const { run } = result.current;
     let first!: Promise<unknown>;
     act(() => {
-      first = run('pty.closeSession', () => answer.promise);
+      first = result.current.run('pty.closeSession', () => answer.promise);
     });
     unmount();
-
-    // The hold is gone with the component: a caller that kept `run` is not
-    // refused because of a call the unmounted control started.
-    await expect(run('pty.list', async () => 'second')).resolves.toEqual({
-      status: 'answered',
-      value: 'second',
-    });
-
     answer.resolve(true);
     await expect(first).resolves.toEqual({ status: 'answered', value: true });
   });
