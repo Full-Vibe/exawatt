@@ -1249,11 +1249,16 @@ kind, and all copies for any store still awaiting recovery.
 
 A workspace queue turn expires after 15 seconds. An expired operation cannot
 replace the file later. Main records a failed checkpoint, retries the newest
-layout with backoff and tells windows until it succeeds. Settings updates
+layout with backoff and tells windows until it succeeds. Remounts and
+shutdown checkpoints use that pending layout, including when there are no
+new harness identities. Recovery validates workspace structure before
+removing the interlock. A future version stays untouched. Settings updates
 start with one successful read. A field this version cannot interpret stays
 on disk through unrelated changes. A versioned record replaced as a whole
 keeps a superseded copy when normalization would lose data. Both settings
 reads and pushes distinguish unreadable state from absent preferences.
+Restoring settings keeps public profile publishing paused until the
+operator explicitly enables it again (decision `0029`).
 
 ### Persistence size classes
 

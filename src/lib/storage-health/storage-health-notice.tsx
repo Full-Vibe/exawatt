@@ -21,7 +21,8 @@ const STORES: Partial<
 > = {
   settings: {
     title: 'Your settings file is damaged',
-    paused: 'Settings changes are not saved until you choose.',
+    paused:
+      'Choose how to save settings again. Public profile publishing stays paused until you turn it on.',
     fresh: 'Start fresh to return to the default settings.',
   },
   'closed-sessions': {
