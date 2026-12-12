@@ -251,6 +251,19 @@ describe('a system prompt nobody answers (BUG-364)', () => {
     await vi.waitFor(() => expect(state(instance.snapshot())).toBe('granted'));
   });
 
+  it('respects a revocation after a confirmed grant despite a lost prompt callback', async () => {
+    const { instance, fake, expire } = service();
+    await instance.ensure('notifications', { reason: 'x', primed: true });
+    expire(PERMISSION_PROMPT_TIMEOUT_MS);
+    fake.set({ ok: true, state: 'granted' });
+    expect(await instance.require('notifications', 'why')).toBe(true);
+    fake.set({ ok: true, state: 'denied' });
+    expect(state(await instance.refresh())).toBe('denied');
+    fake.answer('granted');
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(state(instance.snapshot())).toBe('denied');
+  });
+
   it('lets the user ask again once the first prompt stopped being waited on', async () => {
     const { instance, fake, expire } = service();
     await instance.ensure('notifications', { reason: 'x', primed: true });

@@ -134,7 +134,10 @@ export function createPermissionService(
   /** Requests whose system prompt is being waited on, by the wait's identity. */
   // The button can be released before macOS stops reporting a provisional
   // denial. Only an actual answer resolves this prompt's generation.
-  const asking = new Map<PermissionId, { expired: boolean }>();
+  const asking = new Map<
+    PermissionId,
+    { expired: boolean; cancel: () => void }
+  >();
   /** Grants the user was asked for in this launch. */
   const requested = new Set<PermissionId>();
   const primerOffered = new Set<PermissionId>();
@@ -196,6 +199,12 @@ export function createPermissionService(
     // While the system prompt is up, macOS can already report the grant as
     // denied. That is a prompt nobody has answered yet, not a refusal.
     if (state === 'denied' && asking.has(id)) state = 'not-determined';
+    if (state === 'granted') {
+      // A positive status resolves even a lost prompt callback. Future
+      // revocations are real, and a late prompt result must not undo one.
+      asking.get(id)?.cancel();
+      asking.delete(id);
+    }
     // A grant given in this launch that only takes effect after a restart.
     if (
       state === 'granted' &&
@@ -238,16 +247,18 @@ export function createPermissionService(
   function raisePrompt(id: PermissionId): void {
     requested.add(id);
     if (asking.get(id)?.expired === false) return;
-    const wait = { expired: false };
+    const wait = {
+      expired: false,
+      cancel: setTimer(() => {
+        if (asking.get(id) !== wait) return;
+        wait.expired = true;
+        record('permissions.prompt-unanswered', {
+          id,
+          afterMs: PERMISSION_PROMPT_TIMEOUT_MS,
+        });
+      }, PERMISSION_PROMPT_TIMEOUT_MS),
+    };
     asking.set(id, wait);
-    const cancel = setTimer(() => {
-      if (asking.get(id) !== wait) return;
-      wait.expired = true;
-      record('permissions.prompt-unanswered', {
-        id,
-        afterMs: PERMISSION_PROMPT_TIMEOUT_MS,
-      });
-    }, PERMISSION_PROMPT_TIMEOUT_MS);
     void Promise.resolve()
       .then(() => dependencies.providers[id].request())
       .then(
@@ -255,7 +266,7 @@ export function createPermissionService(
         (): PermissionRead => ({ ok: false })
       )
       .then(answer => {
-        cancel();
+        wait.cancel();
         if (asking.get(id) !== wait) return;
         asking.delete(id);
         if (!answer.ok) {
