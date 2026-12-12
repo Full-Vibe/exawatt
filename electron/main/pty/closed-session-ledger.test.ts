@@ -170,7 +170,10 @@ describe('ClosedSessionLedger (D23)', () => {
     ledger.add(entry('fine'));
     clock += 2000;
     purge = async id => {
-      if (id === 'stuck') throw new Error('EBUSY');
+      if (id === 'stuck')
+        throw Object.assign(new Error('EBUSY: private path'), {
+          code: 'EBUSY',
+        });
       purged.push(id);
     };
 

@@ -29,6 +29,7 @@ import {
   type SessionHistoryRead,
 } from './session-history-store';
 import type { DiagnosticRecorder } from '../diagnostics-log';
+import { sessionFailureCode } from './session-failure-code';
 import { stopProcessGroups } from './process-groups';
 import {
   invalidateResumeCandidates,
@@ -130,10 +131,6 @@ function settledWithin<T>(work: Promise<T>, ms: number): Promise<Settled<T>> {
       }
     );
   });
-}
-
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 /**
@@ -304,7 +301,7 @@ export class PtySessionManager extends EventEmitter {
         sessionId: durableSessionId,
         harness,
         without: 'environment-extension',
-        error: messageOf(error),
+        code: sessionFailureCode(error),
       });
       return null;
     }
@@ -406,7 +403,7 @@ export class PtySessionManager extends EventEmitter {
         ptyId: id,
         harness,
         without: 'event-channel',
-        error: messageOf(error),
+        code: sessionFailureCode(error),
       });
       harnessEventChannel.release(id);
       return {};
@@ -473,7 +470,7 @@ export class PtySessionManager extends EventEmitter {
         ptyId: id,
         harness,
         without: 'mcp-server',
-        error: messageOf(error),
+        code: sessionFailureCode(error),
       });
       return undefined;
     }
@@ -615,6 +612,14 @@ export class PtySessionManager extends EventEmitter {
     work: () => Promise<T>
   ): Promise<T> {
     const running = work().catch((error: unknown) => {
+      if (!attempt.abandoned) {
+        this.record('session.start-failed', {
+          sessionId: attempt.durableSessionId,
+          harness: attempt.harness,
+          step: attempt.step,
+          code: sessionFailureCode(error),
+        });
+      }
       this.releaseUnspawned(attempt);
       throw error;
     });
@@ -671,7 +676,15 @@ export class PtySessionManager extends EventEmitter {
       stat = await step('working-directory', () => fs.promises.stat(cwd));
     } catch (error) {
       if (error instanceof StartAbandoned) throw error;
-      throw new Error(`Working directory does not exist: ${cwd}`);
+      const code = sessionFailureCode(error);
+      throw Object.assign(
+        new Error(
+          code === 'ENOENT'
+            ? `Working directory does not exist: ${cwd}`
+            : 'Check access to the working directory, then start the agent again.'
+        ),
+        { code }
+      );
     }
     if (!stat.isDirectory()) {
       throw new Error(`Not a directory: ${cwd}`);
@@ -704,7 +717,7 @@ export class PtySessionManager extends EventEmitter {
           sessionId: durableSessionId,
           harness: options.harness,
           without: 'identity-baseline',
-          error: messageOf(error),
+          code: sessionFailureCode(error),
         });
         // The launch-time and nearest-owner constraints below still provide a
         // conservative boundary if the preflight scan was temporarily
@@ -739,7 +752,7 @@ export class PtySessionManager extends EventEmitter {
           sessionId: durableSessionId,
           harness: options.harness,
           without: 'identity-baseline',
-          error: messageOf(error),
+          code: sessionFailureCode(error),
         });
       }
     }
@@ -837,7 +850,7 @@ export class PtySessionManager extends EventEmitter {
         sessionId: durableSessionId,
         harness: options.harness,
         without: 'environment-extension-declaration',
-        error: messageOf(error),
+        code: sessionFailureCode(error),
       });
     }
     const wiring = {
@@ -1131,7 +1144,7 @@ export class PtySessionManager extends EventEmitter {
       this.record('session.identity-checkpoint-failed', {
         sessionId: info.durableSessionId,
         harness: info.harness,
-        error: messageOf(error),
+        code: sessionFailureCode(error),
       });
     }
   }
@@ -1249,7 +1262,7 @@ export class PtySessionManager extends EventEmitter {
       sessionId: session.info.durableSessionId,
       harness: session.info.harness,
       stage,
-      error: messageOf(error),
+      code: sessionFailureCode(error),
     });
   }
 
@@ -1482,6 +1495,11 @@ export class PtySessionManager extends EventEmitter {
           this.sessions.has(session.info.id) &&
           !session.info.harnessSessionId
         ) {
+          this.record('session.identity-unverified', {
+            sessionId: session.info.durableSessionId,
+            harness: session.info.harness,
+            reason: result,
+          });
           const reason =
             result === 'ambiguous'
               ? 'multiple new sessions matched this turn'
@@ -1552,7 +1570,7 @@ export class PtySessionManager extends EventEmitter {
     } catch (error) {
       this.record('session.agent-names-unavailable', {
         requested: requests.length,
-        error: messageOf(error),
+        code: sessionFailureCode(error),
       });
       return skipAll(
         error instanceof Error && error.message
@@ -1661,7 +1679,7 @@ export class PtySessionManager extends EventEmitter {
         sessionId: session.durableSessionId,
         harness: session.harness,
         without: 'agent-name',
-        error: messageOf(error),
+        code: sessionFailureCode(error),
       });
       return null;
     }
@@ -1767,7 +1785,7 @@ export class PtySessionManager extends EventEmitter {
       this.record('session.stop-failed', {
         asked: stopping.length,
         stillRunning: running.length,
-        error: messageOf(error),
+        code: sessionFailureCode(error),
       });
       throw error;
     }
@@ -2194,7 +2212,7 @@ export class PtySessionManager extends EventEmitter {
           sessionId: identity.durableSessionId,
           harness: identity.harness,
           reconciled: true,
-          error: messageOf(error),
+          code: sessionFailureCode(error),
         });
       }
     }

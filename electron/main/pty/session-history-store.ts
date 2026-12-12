@@ -3,6 +3,7 @@ import * as path from 'path';
 import { describeUnreadableConfig } from '@exawatt/core/server';
 import { setAsideDamagedFile } from '../atomic-json-file';
 import type { DiagnosticRecorder } from '../diagnostics-log';
+import { sessionFailureCode } from './session-failure-code';
 import { jsonStateGrammar, readPersistedState } from '../persisted-state-file';
 import {
   detach,
@@ -125,16 +126,8 @@ function parseJournalRecord(line: string): JournalRecordV1 | null {
     : null;
 }
 
-/** The errno code, or the error's class when the failure is not the
- *  operating system's. Never its message: that can quote a path. */
-function errorCode(error: unknown): string {
-  const code = (error as NodeJS.ErrnoException | null)?.code;
-  if (typeof code === 'string') return code;
-  return error instanceof Error ? error.name : 'unknown';
-}
-
 function isMissing(error: unknown): boolean {
-  return errorCode(error) === 'ENOENT';
+  return sessionFailureCode(error) === 'ENOENT';
 }
 
 /** What one read of the two files found, before it is flattened to text. */
@@ -281,7 +274,7 @@ export class SessionHistoryStore {
         this.record('session-history.metadata-failed', {
           sessionId: id,
           file,
-          code: errorCode(error),
+          code: sessionFailureCode(error),
         });
         throw new Error('Terminal history could not be checked. Try again.');
       }
@@ -391,7 +384,7 @@ export class SessionHistoryStore {
         this.mustSetAside.add(id);
         this.note(id, 'session-history.unreadable', {
           file: 'journal',
-          cause: `could not be set aside (${errorCode(error)})`,
+          cause: `could not be set aside (${sessionFailureCode(error)})`,
         });
         return { status: 'unreadable' };
       }
@@ -416,7 +409,7 @@ export class SessionHistoryStore {
         this.mustSetAside.add(id);
         this.note(id, 'session-history.unreadable', {
           file: 'journal',
-          cause: `read failed (${errorCode(error)})`,
+          cause: `read failed (${sessionFailureCode(error)})`,
         });
         return { status: 'unreadable' };
       }
@@ -655,7 +648,7 @@ export class SessionHistoryStore {
     if (this.deleted.has(id)) return;
     if (!this.dirty.has(id)) this.dirty.set(id, entry);
     const attempts = (this.failing.get(id)?.attempts ?? 0) + 1;
-    const code = errorCode(error);
+    const code = sessionFailureCode(error);
     if (this.failing.get(id)?.code !== code) {
       this.record('session-history.flush-failed', {
         sessionId: id,

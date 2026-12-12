@@ -2,6 +2,7 @@ import { safeSourceExtensions } from '@exawatt/core/desktop-bridge';
 import { readJsonDocument, writeJsonFileAtomic } from '../atomic-json-file';
 import type { ClosedSessionEntry } from '@exawatt/core/desktop-bridge';
 import type { DiagnosticRecorder } from '../diagnostics-log';
+import { sessionFailureCode } from './session-failure-code';
 
 /**
  * Recently-closed Session ledger (ENG-016 D23).
@@ -225,7 +226,7 @@ export class ClosedSessionLedger {
         // id ever re-enters the ledger
         this.checks.record?.('closed-sessions.purge-failed', {
           sessionId: entry.durableSessionId,
-          error: error instanceof Error ? error.message : String(error),
+          error: sessionFailureCode(error),
         });
       }
     }

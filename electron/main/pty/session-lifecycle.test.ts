@@ -499,10 +499,27 @@ describe('terminal history across a start', () => {
 });
 
 describe('failures a Session survives are recorded', () => {
+  it('records an unreadable directory without disclosing its path', async () => {
+    const { manager: sessions, recorded } = manager();
+    const inaccessible = path.join(cwd, 'loop');
+    fs.symlinkSync(inaccessible, inaccessible);
+    await expect(
+      sessions.ensureRunning({ harness: 'shell', cwd: inaccessible })
+    ).rejects.toThrow();
+    expect(recorded).toContainEqual({
+      event: 'session.start-failed',
+      fields: expect.objectContaining({
+        step: 'working-directory',
+        code: 'ELOOP',
+      }),
+    });
+    expect(JSON.stringify(recorded)).not.toContain(inaccessible);
+  });
+
   it('records a launch that went ahead without its environment extension', async () => {
     const { manager: sessions, recorded } = manager();
     sessions.setLaunchEnvironmentProvider(async () => {
-      throw new Error('bus unavailable');
+      throw new Error('bus unavailable: private launch command');
     });
     await sessions.ensureRunning({
       harness: 'shell',
@@ -510,6 +527,7 @@ describe('failures a Session survives are recorded', () => {
       durableSessionId: 'session-degraded',
     });
     expect(spawned).toHaveLength(1);
+    expect(JSON.stringify(recorded)).not.toContain('private launch command');
     expect(recorded).toEqual([
       {
         event: 'session.launch-degraded',
