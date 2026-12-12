@@ -11,15 +11,15 @@
  * first.
  *
  * This test is the ratchet. It finds every catch that swallows a file read
- * into an empty value under `electron/main`, compares the set with
- * KNOWN_FALLBACKS below, and fails on a new one with the fix named, and on a
+ * into an empty value under `electron/main` and `packages/core/src` (BUG-366),
+ * compares the set with KNOWN_FALLBACKS below, and fails on a new one with the fix named, and on a
  * listed one that no longer exists.
  *
  * It finds them by SHAPE. A fallback is:
  *
- *   1. a `try` whose block calls `readFile` or `readFileSync` (any receiver:
- *      `fs.`, `fs.promises.`, a bare import), or a `.catch(...)` chained onto
- *      such a call;
+ *   1. a `try` whose block calls `readFile`, `readdir`, `stat`, `lstat` or
+ *      `fstat`, including sync forms, file handles and aliases, or a
+ *      `.catch(...)` chained onto such a call;
  *   2. whose handler neither throws, nor names `ENOENT` (telling missing from
  *      failed is the fix), nor returns or assigns anything but an empty value:
  *      `null`, `undefined`, `false`, `''`, `0`, `[]`, `{}`, or nothing at all.
@@ -33,9 +33,10 @@ import * as path from 'path';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 
-// @scans electron/main/**/*.ts
+// @scans electron/main/**/*.ts packages/core/src/**/*.ts
 
-const MAIN = __dirname;
+const ROOT = path.resolve(__dirname, '../..');
+const DIRECTORIES = ['electron/main', 'packages/core/src'];
 
 /**
  * The fallbacks that stay, each with why. Keyed `file:function`; `count` when
@@ -49,40 +50,66 @@ const KNOWN_FALLBACKS: Record<string, { why: string; count?: number }> = {
   // history (Session resume links, Claude plan history, the usage scan) is
   // not a cache: it reads through `readPersistedState` and is never written
   // over after a failed read (BUG-247).
-  'content-store.ts:read': {
+  'electron/main/content-store.ts:list': {
+    count: 2,
+    why: 'eviction inventory only; an inaccessible cache directory or entry is left untouched',
+  },
+  'electron/main/content-store.ts:read': {
     why: 'content-addressed render cache; a miss re-renders the artifact',
   },
-  'content-store.ts:write': {
+  'electron/main/content-store.ts:write': {
     count: 2,
     why: 'the dedupe read before a write; a failed read only costs a rewrite of identical bytes',
   },
-  'pty/conversation-catalog.ts:readCache': {
+  'electron/main/pty/conversation-catalog.ts:readCache': {
     why: 'summary cache; a failed read costs regenerating titles the next write drops, and the transcripts they summarize are untouched',
   },
-  'renderer-server.ts:hasWarmRendererCache': {
+  'electron/main/renderer-server.ts:hasWarmRendererCache': {
     why: 'a cold cache only chooses the slower extraction path',
   },
 
   // Harness history, where the empty answer degrades to a fuller scan.
-  'pty/conversation-catalog.ts:readIndex': {
-    why: "Claude's sessions-index.json is an accelerator: every transcript it does not list is scanned beside it",
+  'electron/main/pty/conversation-catalog.ts:readIndex': {
+    count: 2,
+    why: 'Claude scans transcripts missing from the index; stat of an indexed transcript only contributes its size to a cache fingerprint',
   },
-  'pty/conversation-catalog.ts:fallbackCwd': {
-    why: 'a Grok session whose cwd file cannot be read is decoded from its directory name, or skipped',
+  'electron/main/pty/conversation-catalog.ts:entries': {
+    why: 'HistoryScan retains the failed read and complete() reports it alongside readable siblings or throws on an empty history',
   },
-  'pty/conversation-catalog.ts:list': {
-    why: 'one Grok session summary that cannot be read is one missing row, not an empty history',
-  },
-  'pty/conversation-catalog.ts:longFormDirectories': {
-    why: 'one Grok session directory whose cwd cannot be read is skipped, not the history',
+  'electron/main/pty/conversation-catalog.ts:readText': {
+    why: 'Grok scans retain failed file reads on HistoryScan and report them on complete(), even when there are no readable rows',
   },
 
   // Evidence and suggestions, where the fallback is itself the safe answer.
-  'atomic-json-file.ts:recoveryEvidence': {
+  'electron/main/atomic-json-file.ts:recoveryEvidence': {
     why: 'a damaged recovery marker still blocks writes, and the marker itself is revealed as the evidence',
   },
-  'ssh-alias-candidates.ts:readTextFile': {
-    why: 'alias suggestions only; the operator can still type any alias, and Connect reads the real config through ssh',
+  'electron/main/pty/conversation-catalog.ts:launchDirectory': {
+    why: 'a resume target is safe to offer only if it is verified to be a live directory in scope',
+  },
+  'electron/main/harness-events/codex-app-server.ts:fingerprintCodexBinary': {
+    why: 'null is explicitly no verifiable cache fingerprint and invalidates a previously fingerprinted verdict',
+  },
+  'electron/main/ssh-tunnel.ts:defaultCanReadIdentityFile': {
+    why: 'access predicate only, never reads key contents; a failed stat must deny use of that path',
+  },
+  'packages/core/src/consumption/node-fs.ts:readFrom': {
+    why: 'null explicitly signals unreadable to the adapter and preserves its watermark; an empty read returns a non-null ConsumptionChunk',
+  },
+
+  // Best-effort startup residue and cleanup. None of these decide whether
+  // user state exists or may be overwritten.
+  'electron/main/harness-events/hook-settings-store.ts:initialize': {
+    why: 'startup cleanup of expired per-launch files only; enumeration failure leaves them intact',
+  },
+  'electron/main/pty/login-shell.ts:prepareLoginShellScratchDir': {
+    why: 'deletes old scratch files only; failure leaves the contents untouched and spawn checks the scratch directory independently',
+  },
+  'electron/main/pty/login-shell.ts:observedShellStartupArtifacts': {
+    why: 'diagnostic list of observed scratch writes; if no writes could be observed, no attribution is made',
+  },
+  'electron/main/store-sweep.ts:remove': {
+    why: 'the catch increments the sweep failure count and refuses to remove the unverified target',
   },
 };
 
@@ -92,13 +119,62 @@ interface FallbackSite {
   line: number;
 }
 
-const READ_CALLS = new Set(['readFile', 'readFileSync']);
+const READ_CALLS = /^(?:readFile|readdir|[lf]?stat)(?:Sync)?$/;
 
-function calleeName(call: ts.CallExpression): string | null {
-  const callee = call.expression;
-  if (ts.isIdentifier(callee)) return callee.text;
-  if (ts.isPropertyAccessExpression(callee)) return callee.name.text;
-  return null;
+function nameOf(expression: ts.Expression): string | undefined {
+  if (ts.isIdentifier(expression)) return expression.text;
+  if (ts.isPropertyAccessExpression(expression)) return expression.name.text;
+  if (
+    ts.isElementAccessExpression(expression) &&
+    ts.isStringLiteralLike(expression.argumentExpression)
+  )
+    return expression.argumentExpression.text;
+}
+
+/** Collect explicit aliases too. A namespace import needs no special handling:
+ *  `files.promises.stat()` already has the canonical method name. */
+function readAliases(source: ts.SourceFile): Set<string> {
+  const aliases = new Set<string>();
+  const collect = (node: ts.Node): void => {
+    if (
+      ts.isImportDeclaration(node) &&
+      !node.importClause?.isTypeOnly &&
+      ts.isStringLiteral(node.moduleSpecifier) &&
+      /^(?:node:)?fs(?:\/promises)?$/.test(node.moduleSpecifier.text)
+    ) {
+      const names = node.importClause?.namedBindings;
+      if (names && ts.isNamedImports(names)) {
+        for (const specifier of names.elements) {
+          if (
+            !specifier.isTypeOnly &&
+            specifier.propertyName &&
+            READ_CALLS.test(specifier.propertyName.text)
+          )
+            aliases.add(specifier.name.text);
+        }
+      }
+    } else if (ts.isVariableDeclaration(node) && node.initializer) {
+      if (ts.isObjectBindingPattern(node.name)) {
+        for (const { name, propertyName } of node.name.elements) {
+          if (
+            ts.isIdentifier(name) &&
+            propertyName &&
+            (ts.isIdentifier(propertyName) ||
+              ts.isStringLiteralLike(propertyName)) &&
+            READ_CALLS.test(propertyName.text)
+          )
+            aliases.add(name.text);
+        }
+      } else if (ts.isIdentifier(node.name)) {
+        const read = nameOf(node.initializer);
+        if (read && (READ_CALLS.test(read) || aliases.has(read)))
+          aliases.add(node.name.text);
+      }
+    }
+    ts.forEachChild(node, collect);
+  };
+  collect(source);
+  return aliases;
 }
 
 function isFunctionLike(node: ts.Node): boolean {
@@ -115,13 +191,17 @@ function isFunctionLike(node: ts.Node): boolean {
 
 /** Does this subtree read a file? Nested functions count: a read inside a
  *  `map` callback is still guarded by the enclosing catch. */
-function readsFile(node: ts.Node): boolean {
+function readsFile(node: ts.Node, aliases: ReadonlySet<string>): boolean {
   let found = false;
   const visit = (child: ts.Node): void => {
     if (found) return;
     if (ts.isCallExpression(child)) {
-      const name = calleeName(child);
-      if (name && READ_CALLS.has(name)) {
+      const name = nameOf(child.expression);
+      if (
+        name &&
+        (READ_CALLS.test(name) ||
+          (ts.isIdentifier(child.expression) && aliases.has(name)))
+      ) {
         found = true;
         return;
       }
@@ -236,6 +316,7 @@ function findFileReadFallbacks(source: string, file: string): FallbackSite[] {
     ts.ScriptKind.TS
   );
   const sites: FallbackSite[] = [];
+  const aliases = readAliases(sourceFile);
   const record = (node: ts.Node): void => {
     sites.push({
       file,
@@ -249,7 +330,7 @@ function findFileReadFallbacks(source: string, file: string): FallbackSite[] {
     if (
       ts.isTryStatement(node) &&
       node.catchClause &&
-      readsFile(node.tryBlock) &&
+      readsFile(node.tryBlock, aliases) &&
       !reportsFailure(node.catchClause.block)
     ) {
       record(node);
@@ -259,7 +340,7 @@ function findFileReadFallbacks(source: string, file: string): FallbackSite[] {
       ts.isPropertyAccessExpression(node.expression) &&
       node.expression.name.text === 'catch' &&
       node.arguments.length > 0 &&
-      readsFile(node.expression.expression) &&
+      readsFile(node.expression.expression, aliases) &&
       !handlerReportsFailure(node.arguments[0])
     ) {
       record(node);
@@ -290,10 +371,12 @@ function sourceFiles(directory: string): string[] {
 
 function census(): FallbackSite[] {
   const sites: FallbackSite[] = [];
-  for (const file of sourceFiles(MAIN)) {
+  for (const file of DIRECTORIES.flatMap(dir =>
+    sourceFiles(path.join(ROOT, dir))
+  )) {
     const text = fs.readFileSync(file, 'utf8');
-    if (!/\breadFile(?:Sync)?\b/.test(text)) continue;
-    const relative = path.relative(MAIN, file).split(path.sep).join('/');
+    if (!/\b(?:readFile|readdir|[lf]?stat)(?:Sync)?\b/.test(text)) continue;
+    const relative = path.relative(ROOT, file).split(path.sep).join('/');
     sites.push(...findFileReadFallbacks(text, relative));
   }
   return sites;
@@ -311,9 +394,7 @@ describe('file-read fallback ratchet (BUG-242, BUG-245)', () => {
       const listed = KNOWN_FALLBACKS[key];
       if (!listed || found.length > (listed.count ?? 1)) {
         unlisted.push(
-          ...found.map(
-            site => `electron/main/${site.file}:${site.line} \`${site.owner}\``
-          )
+          ...found.map(site => `${site.file}:${site.line} \`${site.owner}\``)
         );
       }
     }
@@ -381,6 +462,40 @@ describe('the census recognises a fallback by shape', () => {
         }
       `)
     ).toEqual(['readToken']);
+  });
+
+  it('guards directory and metadata reads, including imports, local aliases and sync variants', () => {
+    expect(
+      owners(`
+      import { readdir as list, stat as inspect } from 'node:fs/promises';
+      import { readFileSync as read, statSync as sync } from 'fs';
+      const { readdirSync: entries } = require('node:fs');
+      const metadata = fs.promises.stat;
+      function a(path) { return list(path).catch(() => []); }
+      function b(path) { return inspect(path).catch(() => false); }
+      function c(path) { try { return read(path); } catch { return ''; } }
+      function d(path) { try { return sync(path); } catch { return null; } }
+      function e(path) { try { return entries(path); } catch { return []; } }
+      function f(path) { return metadata(path).then(s => s.size).catch(() => 0); }
+      function g(path) { return fs.promises['readdir'](path).catch(() => []); }
+      function h(handle) { return handle.stat().catch(() => null); }
+      function i(path) { try { return fs.lstatSync(path); } catch { return; } }
+      function j(fd) { try { return fs.fstatSync(fd); } catch { return; } }
+    `)
+    ).toEqual(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j']);
+  });
+
+  it('leaves unrelated imports and missing-only fallbacks alone', () => {
+    expect(
+      owners(`
+      import { stat as sample } from 'telemetry';
+      function telemetry() { return sample().catch(() => 0); }
+      function names(path) {
+        try { return fs.readdirSync(path); }
+        catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+      }
+    `)
+    ).toEqual([]);
   });
 
   it('ignores handlers that report the failure', () => {
