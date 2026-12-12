@@ -44,8 +44,12 @@ export function createNotificationsProvider(
         : { ok: true, state: answer };
     },
     async request() {
-      if (platform !== 'darwin' || !authorization) return;
-      await authorization.request();
+      if (platform !== 'darwin') return { ok: true, state: 'granted' };
+      if (!authorization) return { ok: false };
+      const answer = await authorization.request();
+      return answer === 'unavailable'
+        ? { ok: false }
+        : { ok: true, state: answer };
     },
     async openSettings() {
       const pane = notificationsPaneUrl(

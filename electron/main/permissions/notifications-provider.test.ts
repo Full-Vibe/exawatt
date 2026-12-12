@@ -64,16 +64,18 @@ describe('the notifications provider', () => {
       authorization: null,
     });
     expect(await p.read()).toEqual({ ok: true, state: 'granted' });
-    await expect(p.request()).resolves.toBeUndefined();
+    await expect(p.request()).resolves.toEqual({ ok: true, state: 'granted' });
   });
 
   it('asks the system, and does nothing when it cannot', async () => {
     const auth = authorization('not-determined');
-    await provider({ authorization: auth }).provider.request();
+    await expect(
+      provider({ authorization: auth }).provider.request()
+    ).resolves.toEqual({ ok: true, state: 'granted' });
     expect(auth.request).toHaveBeenCalledTimes(1);
     await expect(
       provider({ authorization: null }).provider.request()
-    ).resolves.toBeUndefined();
+    ).resolves.toEqual({ ok: false });
   });
 
   it('opens the pane scoped to the app, then System Settings when that link fails', async () => {

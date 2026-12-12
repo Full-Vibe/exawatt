@@ -37,7 +37,7 @@ export interface PermissionProvider {
   read(): Promise<PermissionRead>;
   /** Raises the system prompt and resolves once the user has answered it.
    *  Called only after the user pressed Continue on the primer. */
-  request(): Promise<void>;
+  request(): Promise<PermissionRead>;
   /** Opens the pane where the user changes the grant by hand. */
   openSettings(): Promise<void>;
 }
@@ -122,14 +122,19 @@ export function createPermissionService(
     ])
   );
   /** The read each grant has in flight; every caller in that time shares it. */
-  const reading = new Map<PermissionId, Promise<PermissionState>>();
-  /** Provider reads that outlived their deadline and have not settled yet.
-   *  No second native call is stacked on one that is still out. */
-  const overdueReads = new Set<PermissionId>();
+  const reading = new Map<
+    PermissionId,
+    {
+      result: Promise<PermissionState>;
+      finish: (outcome: ReadOutcome) => void;
+    }
+  >();
   /** Grants whose latest read failed, so a run of failures records once. */
   const failing = new Map<PermissionId, ReadFailure>();
   /** Requests whose system prompt is being waited on, by the wait's identity. */
-  const asking = new Map<PermissionId, object>();
+  // The button can be released before macOS stops reporting a provisional
+  // denial. Only an actual answer resolves this prompt's generation.
+  const asking = new Map<PermissionId, { expired: boolean }>();
   /** Grants the user was asked for in this launch. */
   const requested = new Set<PermissionId>();
   const primerOffered = new Set<PermissionId>();
@@ -159,7 +164,7 @@ export function createPermissionService(
       .then(
         (read): ReadOutcome =>
           read.ok
-            ? { ok: true, state: read.state }
+            ? { ok: true, state: stateFromRead(read) }
             : { ok: false, failure: 'unavailable' },
         (): ReadOutcome => ({ ok: false, failure: 'threw' })
       );
@@ -206,74 +211,63 @@ export function createPermissionService(
     return state;
   }
 
-  function readOnce(id: PermissionId): Promise<PermissionState> {
-    if (overdueReads.has(id)) {
-      // The last native read is still out. Its answer is folded in when it
-      // arrives; until then the status is what was last known.
-      return Promise.resolve(settle(id, { ok: false, failure: 'timeout' }));
-    }
-    return new Promise<PermissionState>(resolve => {
-      let timedOut = false;
-      const cancel = setTimer(() => {
-        timedOut = true;
-        overdueReads.add(id);
-        resolve(settle(id, { ok: false, failure: 'timeout' }));
-      }, PERMISSION_READ_TIMEOUT_MS);
-      void providerRead(id).then(outcome => {
-        cancel();
-        if (timedOut) overdueReads.delete(id);
-        // A late answer is still an answer about the grant.
-        const state = settle(id, outcome);
-        if (!timedOut) resolve(state);
-      });
-    });
-  }
-
   function readState(id: PermissionId): Promise<PermissionState> {
     const inFlight = reading.get(id);
-    if (inFlight) return inFlight;
-    const read = readOnce(id).finally(() => {
-      if (reading.get(id) === read) reading.delete(id);
+    if (inFlight) return inFlight.result;
+    let resolve!: (state: PermissionState) => void;
+    const result = new Promise<PermissionState>(done => {
+      resolve = done;
     });
-    reading.set(id, read);
-    return read;
-  }
-
-  /** A read that begins now, never one that was already under way. */
-  async function readFresh(id: PermissionId): Promise<PermissionState> {
-    await reading.get(id);
-    return readState(id);
+    const finish = (outcome: ReadOutcome) => {
+      // A timed-out read or a prompt superseded by a newer answer cannot
+      // overwrite the status or release another generation's waiters.
+      if (reading.get(id)?.result !== result) return;
+      reading.delete(id);
+      cancel();
+      resolve(settle(id, outcome));
+    };
+    const cancel = setTimer(
+      () => finish({ ok: false, failure: 'timeout' }),
+      PERMISSION_READ_TIMEOUT_MS
+    );
+    reading.set(id, { result, finish });
+    void providerRead(id).then(finish);
+    return result;
   }
 
   function raisePrompt(id: PermissionId): void {
     requested.add(id);
-    if (asking.has(id)) return;
-    const wait = {};
+    if (asking.get(id)?.expired === false) return;
+    const wait = { expired: false };
     asking.set(id, wait);
-    const release = () => {
-      if (asking.get(id) === wait) asking.delete(id);
-    };
     const cancel = setTimer(() => {
       if (asking.get(id) !== wait) return;
-      release();
+      wait.expired = true;
       record('permissions.prompt-unanswered', {
         id,
         afterMs: PERMISSION_PROMPT_TIMEOUT_MS,
       });
-      void readFresh(id).catch(() => undefined);
     }, PERMISSION_PROMPT_TIMEOUT_MS);
     void Promise.resolve()
       .then(() => dependencies.providers[id].request())
       .then(
-        () => undefined,
-        () => record('permissions.request-failed', { id })
+        answer => answer,
+        (): PermissionRead => ({ ok: false })
       )
-      .then(() => {
+      .then(answer => {
         cancel();
-        release();
-        return readFresh(id);
-      })
-      .catch(() => undefined);
+        if (asking.get(id) !== wait) return;
+        asking.delete(id);
+        if (!answer.ok) {
+          record('permissions.request-failed', { id });
+          return;
+        }
+        // The native prompt already returned the verdict. Do not wait on
+        // another status read, which may be the very call that is stuck.
+        const read = reading.get(id);
+        if (read) read.finish(answer);
+        else settle(id, answer);
+      });
   }
 
   return {
