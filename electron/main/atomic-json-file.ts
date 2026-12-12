@@ -430,7 +430,8 @@ export function updateJsonFileAtomic(
 /** Workspace checkpoints retain asynchronous I/O and invocation-order serialization. */
 export async function readJsonDocumentAsync(
   file: string,
-  beforeSettle?: () => void
+  beforeSettle?: () => void,
+  valid: JsonValidator = jsonObject
 ): Promise<unknown | null> {
   try {
     await fs.promises.stat(markerFor(file));
@@ -451,16 +452,18 @@ export async function readJsonDocumentAsync(
   }
   // A stale read must not quarantine a newer file under the same name.
   beforeSettle?.();
-  return documentOf(file, settle(file, text, jsonObject));
+  return documentOf(file, settle(file, text, valid));
 }
 
 export async function writeJsonFileAtomicAsync(
   file: string,
   value: unknown,
   options: InterlockedWriteOptions &
-    Pick<AtomicReplaceOptions, 'beforeRename'> = {}
+    Pick<AtomicReplaceOptions, 'beforeRename'> & { valid?: JsonValidator } = {}
 ): Promise<void> {
-  await readJsonDocumentAsync(file, options.beforeRename);
+  await readJsonDocumentAsync(file, options.beforeRename, options.valid);
+  if (options.valid && options.valid(value) !== true)
+    throw new Error('Invalid document for this store.');
   await replaceAsync(file, pretty(value), {
     keepLastGood: options.keepLastGood,
     beforeRename: () => {

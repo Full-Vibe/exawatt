@@ -8,6 +8,7 @@ import {
   storeErrorCode,
   writeJsonFileAtomicAsync,
   type JsonStoreRecoveryAction,
+  type JsonValidator,
 } from './atomic-json-file';
 import type { DiagnosticRecorder } from './diagnostics-log';
 import * as path from 'path';
@@ -41,6 +42,39 @@ interface WorkspaceStoreOptions {
   record?: DiagnosticRecorder;
   linkTimeoutMs?: number;
 }
+
+/**
+ * The minimum structure the renderer can hydrate (parsePersisted, v1–v7).
+ * The renderer still owns upgrades, optional fields and source extensions.
+ * Newer layouts stay in place for a build that knows how to open them.
+ */
+export const validWorkspaceLayout: JsonValidator = value => {
+  if (!value || typeof value !== 'object') return false;
+  const { v, initiatives, projects } = value as Record<string, unknown>;
+  if (typeof v !== 'number' || !Number.isInteger(v) || v < 1) return false;
+  if (v > 7) return 'unsupported';
+  const groups = v === 1 ? initiatives : projects;
+  return (
+    Array.isArray(groups) &&
+    groups.every(
+      project =>
+        project &&
+        typeof project.dir === 'string' &&
+        Array.isArray(project.tabs) &&
+        project.tabs.every((tab: unknown) => {
+          if (!tab || typeof tab !== 'object') return false;
+          const record = tab as Record<string, unknown>;
+          if (typeof record.id !== 'string') return false;
+          if (v === 7 && record.kind === 'remote-agent') return true;
+          return (
+            typeof record.harness === 'string' &&
+            typeof record.title === 'string' &&
+            typeof record.cwd === 'string'
+          );
+        })
+    )
+  );
+};
 
 /**
  * Workspace layout persistence. The renderer owns the versioned shape; main
@@ -122,6 +156,7 @@ export class WorkspaceStore {
     return this.enqueue('save', link =>
       writeJsonFileAtomicAsync(this.file, snapshot, {
         keepLastGood: true,
+        valid: validWorkspaceLayout,
         beforeRename: () => {
           if (link.abandoned) throw new AbandonedWriteError();
         },
@@ -145,13 +180,18 @@ export class WorkspaceStore {
     migrate?: (state: unknown) => Promise<boolean>
   ): Promise<unknown | null> {
     return this.enqueue('load', async link => {
-      const state = await readJsonDocumentAsync(this.file, () => {
-        if (link.abandoned) throw new AbandonedWriteError();
-      });
+      const state = await readJsonDocumentAsync(
+        this.file,
+        () => {
+          if (link.abandoned) throw new AbandonedWriteError();
+        },
+        validWorkspaceLayout
+      );
       if (state === null) return null;
       if (migrate && (await migrate(state))) {
         await writeJsonFileAtomicAsync(this.file, state, {
           keepLastGood: true,
+          valid: validWorkspaceLayout,
           beforeRename: () => {
             if (link.abandoned) throw new AbandonedWriteError();
           },
@@ -169,7 +209,7 @@ export class WorkspaceStore {
   /** Deliberate recovery is serialized with pending workspace checkpoints. */
   recover(action: JsonStoreRecoveryAction): Promise<void> {
     return this.enqueue('recover', async () => {
-      recoverJsonFile(this.file, action);
+      recoverJsonFile(this.file, action, validWorkspaceLayout);
     });
   }
 }

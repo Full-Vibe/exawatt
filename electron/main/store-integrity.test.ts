@@ -28,10 +28,12 @@ it('workspace cannot save first-launch defaults over an unreadable layout, inclu
   fs.writeFileSync(file, '{broken');
   const store = new WorkspaceStore(file);
   await expect(store.load()).rejects.toThrow(/needs recovery/);
-  await expect(store.save({ projects: [] })).rejects.toThrow(/needs recovery/);
-  await expect(new WorkspaceStore(file).save({ projects: [] })).rejects.toThrow(
+  await expect(store.save({ v: 7, projects: [] })).rejects.toThrow(
     /needs recovery/
   );
+  await expect(
+    new WorkspaceStore(file).save({ v: 7, projects: [] })
+  ).rejects.toThrow(/needs recovery/);
 });
 
 const settingsPath = () => path.join(state.dir, 'settings.json');
@@ -87,12 +89,19 @@ it('workspace retry serializes repair before later checkpoints', async () => {
   fs.writeFileSync(file, '{broken');
   const store = new WorkspaceStore(file);
   await expect(store.load()).rejects.toThrow(/needs recovery/);
-  fs.writeFileSync(file, JSON.stringify({ projects: [{ id: 'recovered' }] }));
+  fs.writeFileSync(
+    file,
+    JSON.stringify({ v: 7, projects: [{ dir: '/recovered', tabs: [] }] })
+  );
   await store.recover('restore');
   await expect(store.load()).resolves.toEqual({
-    projects: [{ id: 'recovered' }],
+    v: 7,
+    projects: [{ dir: '/recovered', tabs: [] }],
   });
-  await store.save({ projects: [{ id: 'recovered', renamed: true }] });
+  await store.save({
+    v: 7,
+    projects: [{ dir: '/recovered', tabs: [], renamed: true }],
+  });
   expect(
     fs.readdirSync(state.dir).some(name => name.includes('.corrupt-'))
   ).toBe(true);

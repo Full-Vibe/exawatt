@@ -1,10 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
-import { JsonStoreRecoveryError } from './atomic-json-file';
+import {
+  JsonStoreRecoveryError,
+  jsonStoreRecoveryState,
+} from './atomic-json-file';
 import * as os from 'os';
 import * as path from 'path';
 import {
   mergeHarnessIdentities,
+  validWorkspaceLayout,
   mergeSessionRoadmapAssignments,
   WorkspaceStore,
   WorkspaceStoreTimeoutError,
@@ -32,6 +36,52 @@ afterEach(async () => {
 });
 
 describe('WorkspaceStore', () => {
+  it('quarantines malformed layouts, preserving a failed repair before restoring the previous generation', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'exawatt-workspace-'));
+    roots.push(root);
+    const file = path.join(root, 'workspace.json');
+    const store = new WorkspaceStore(file);
+    const good = { v: 1, initiatives: [{ dir: '/a', tabs: [] }] };
+    await store.save(good);
+    await store.save({ v: 7, projects: [] });
+    const damaged = JSON.stringify({ v: 7, projects: [{}] });
+    fs.writeFileSync(file, damaged);
+    await expect(store.load()).rejects.toThrow(/needs recovery/);
+    const repair = JSON.stringify({
+      v: 7,
+      projects: [{ dir: '/a', tabs: [null] }],
+    });
+    fs.writeFileSync(file, repair);
+    expect(jsonStoreRecoveryState(file, validWorkspaceLayout).canRestore).toBe(
+      true
+    );
+    await store.recover('restore');
+    expect(await store.load()).toEqual(good);
+    const evidence = fs
+      .readdirSync(root)
+      .filter(name => name.includes('.corrupt-'));
+    expect(
+      evidence
+        .map(name => fs.readFileSync(path.join(root, name), 'utf8'))
+        .sort()
+    ).toEqual([damaged, repair].sort());
+  });
+
+  it('leaves a future layout in place on load and refuses to checkpoint over it', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'exawatt-workspace-'));
+    roots.push(root);
+    const file = path.join(root, 'workspace.json');
+    const store = new WorkspaceStore(file);
+    const future = JSON.stringify({ v: 99, newShape: true });
+    fs.writeFileSync(file, future);
+    await expect(store.load()).rejects.toThrow(/newer version/);
+    await expect(store.save({ v: 7, projects: [] })).rejects.toThrow(
+      /newer version/
+    );
+    expect(fs.readFileSync(file, 'utf8')).toBe(future);
+    expect(fs.readdirSync(root)).toEqual(['workspace.json']);
+  });
+
   it('persists overlapping saves in invocation order with private permissions', async () => {
     const root = await fs.promises.mkdtemp(
       path.join(os.tmpdir(), 'exawatt-workspace-')
@@ -40,12 +90,17 @@ describe('WorkspaceStore', () => {
     const file = path.join(root, 'workspace.json');
     const store = new WorkspaceStore(file);
 
-    const older = store.save({ revision: 1, payload: 'x'.repeat(2_000_000) });
-    const newer = store.save({ revision: 2 });
+    const older = store.save({
+      v: 7,
+      projects: [],
+      revision: 1,
+      payload: 'x'.repeat(2_000_000),
+    });
+    const newer = store.save({ v: 7, projects: [], revision: 2 });
     const loaded = store.load();
     await Promise.all([older, newer]);
 
-    await expect(loaded).resolves.toEqual({ revision: 2 });
+    await expect(loaded).resolves.toEqual({ v: 7, projects: [], revision: 2 });
     expect((await fs.promises.stat(file)).mode & 0o777).toBe(0o600);
     expect(
       (await fs.promises.readdir(root)).some(name => name.includes('.tmp-'))
@@ -202,7 +257,7 @@ describe('workspace queue and save health', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'exawatt-queue-'));
     roots.push(root);
     const file = path.join(root, 'workspace.json');
-    fs.writeFileSync(file, '{"revision":0}');
+    fs.writeFileSync(file, '{"v":7,"projects":[],"revision":0}');
     const held = deferred<boolean>();
     const started = deferred<void>();
     const settled = deferred<void>();
@@ -217,7 +272,7 @@ describe('workspace queue and save health', () => {
       })
     ).rejects.toBeInstanceOf(WorkspaceStoreTimeoutError);
     await started.promise;
-    const newer = store.save({ revision: 1 });
+    const newer = store.save({ v: 7, projects: [], revision: 1 });
     await vi.advanceTimersByTimeAsync(25);
     await answer;
     await newer;
@@ -227,8 +282,14 @@ describe('workspace queue and save health', () => {
       operation: 'load',
       timeoutMs: 25,
     });
-    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ revision: 1 });
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({
+      v: 7,
+      projects: [],
+      revision: 1,
+    });
     expect(JSON.parse(fs.readFileSync(file + '.last-good', 'utf8'))).toEqual({
+      v: 7,
+      projects: [],
       revision: 0,
     });
   });

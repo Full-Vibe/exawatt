@@ -65,6 +65,7 @@ import {
   setWorkspaceSessionMetadataSource,
   recoverWorkspace,
   workspaceFile,
+  validWorkspaceLayout,
   configureWorkspaceSaves,
 } from './workspace-store';
 import { createStorageHealth, STORAGE_STORE_LABELS } from './storage-health';
@@ -273,6 +274,7 @@ export function registerPtyIPC(
       {
         id: 'workspace',
         file: workspaceFile,
+        valid: validWorkspaceLayout,
         recover: async action => {
           await recoverWorkspace(action);
           saveHealth.reset();
