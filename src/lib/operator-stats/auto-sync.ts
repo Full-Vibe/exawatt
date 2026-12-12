@@ -28,6 +28,7 @@
  * attempt-and-fail does (service `operator_stats`).
  */
 
+import { settingsOrThrow } from '@/lib/settings/settings-read';
 import type { Session, UserIdentity } from '@supabase/supabase-js';
 import type {
   OperatorStatsPublication,
@@ -467,7 +468,11 @@ function defaultDeps(): OperatorStatsSyncDeps | null {
     isAutoPublishEnabled: async () => {
       if (!settingsBridge) return false;
       try {
-        return isOperatorAutoPublishEnabled(await settingsBridge.get());
+        const read = await settingsBridge.get();
+        // An unreadable preference is not consent.
+        return (
+          read.status === 'ready' && isOperatorAutoPublishEnabled(read.settings)
+        );
       } catch {
         // An unreadable preference is not consent.
         return false;
@@ -487,7 +492,8 @@ function defaultDeps(): OperatorStatsSyncDeps | null {
     },
     getPublicationState: async () => {
       if (!settingsBridge) return {};
-      const settings = await settingsBridge.get();
+      // Unreadable is a failed read, never "nothing published yet".
+      const settings = settingsOrThrow(await settingsBridge.get());
       return settings.operatorProfile ?? {};
     },
     getHostedProfileState: async accessToken => {
@@ -607,13 +613,18 @@ export function startOperatorStatsAutoSync(
 
   let last: boolean | null = null;
   void settingsBridge.get().then(
-    settings => {
+    read => {
+      if (read.status !== 'ready') return;
+      const settings = read.settings;
       hydrateOperatorStatsSyncState(settings.operatorProfile);
       if (last === null) last = isOperatorAutoPublishEnabled(settings);
     },
     () => undefined
   );
-  const offChanged = settingsBridge.onChanged(settings => {
+  const offChanged = settingsBridge.onChanged(read => {
+    // Unreadable settings say nothing about the preference: no transition.
+    if (read.status !== 'ready') return;
+    const settings = read.settings;
     hydrateOperatorStatsSyncState(settings.operatorProfile);
     const next = isOperatorAutoPublishEnabled(settings);
     // Only the off→on transition triggers: enabling is the moment the

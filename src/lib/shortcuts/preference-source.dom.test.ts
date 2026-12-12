@@ -17,6 +17,7 @@ import {
 // Module compilation belongs to suite setup, outside each storage transaction.
 // A timed-out dynamic import can otherwise write into the following case.
 import * as store from './preference-source';
+import { readySettings } from '@/test-support/settings-read';
 
 /**
  * The harm BUG-044 actually caused was not the 500 in the console; it was that
@@ -162,7 +163,7 @@ describe('the packaged desktop', () => {
     let stored: KeyboardShortcutOverridesV1 | undefined;
     installBridgeDouble({
       settings: {
-        get: async () => ({ keyboardShortcuts: stored }),
+        get: async () => readySettings({ keyboardShortcuts: stored }),
         setKeyboardShortcuts: async value => {
           stored = value;
           return {};

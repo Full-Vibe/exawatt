@@ -388,10 +388,17 @@ export function WorkspaceClient() {
     apply(loadTerminalFont());
     void window.electron?.settings
       ?.get()
-      .then(settings =>
-        setNotificationsEnabled(settings.notifications?.attention ?? false)
-      );
-    const offSettings = window.electron?.settings?.onChanged?.(settings => {
+      .then(read => {
+        if (read.status !== 'ready') return;
+        setNotificationsEnabled(
+          read.settings.notifications?.attention ?? false
+        );
+      });
+    const offSettings = window.electron?.settings?.onChanged?.(read => {
+      // Unreadable settings change nothing here: the font and the bell
+      // keep what they last read.
+      if (read.status !== 'ready') return;
+      const settings = read.settings;
       apply(Promise.resolve(acceptTerminalSettings(settings)));
       setNotificationsEnabled(settings.notifications?.attention ?? false);
     });
@@ -2036,7 +2043,6 @@ export function WorkspaceClient() {
       <WorkspaceStorageRecovery
         failure={workspaceLoadFailure}
         onRetry={retryWorkspaceLoad}
-        onReveal={() => window.electron!.workspace!.revealRecovery()}
       />
     );
   }

@@ -1,3 +1,4 @@
+import { settingsOrThrow } from '@/lib/settings/settings-read';
 import {
   emptyLaunchConfigurationPool,
   parseLaunchConfigurationPool,
@@ -19,7 +20,9 @@ export async function loadLaunchConfigurationPool(): Promise<LaunchConfiguration
   if (typeof window === 'undefined' || !window.electron?.settings) {
     return emptyLaunchConfigurationPool();
   }
-  const settings = await window.electron.settings.get();
+  // Unreadable settings reject like any failed read: an unreadable pool is
+  // not an empty one.
+  const settings = settingsOrThrow(await window.electron.settings.get());
   return parseLaunchConfigurationPool(settings.launchConfigurations);
 }
 

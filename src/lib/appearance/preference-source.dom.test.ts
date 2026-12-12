@@ -13,6 +13,7 @@ import {
   installBridgeDouble,
   removeBridgeDouble,
 } from '@/test-support/desktop-bridge-double';
+import { readySettings } from '@/test-support/settings-read';
 
 const defaults = structuredClone(DEFAULT_APPEARANCE_PREFERENCES);
 const classic = structuredClone(CLASSIC_RECOVERY_APPEARANCE_PREFERENCES);
@@ -52,8 +53,10 @@ describe('appearance preference sources', () => {
   it('keeps missing and corrupt Electron preferences distinct', async () => {
     const get = vi
       .fn()
-      .mockResolvedValueOnce({})
-      .mockResolvedValueOnce({ appearance: { schemaVersion: 1 } });
+      .mockResolvedValueOnce(readySettings({}))
+      .mockResolvedValueOnce(
+        readySettings({ appearance: { schemaVersion: 1 } as never })
+      );
     installBridgeDouble({
       platform: 'darwin',
       settings: {
@@ -71,7 +74,7 @@ describe('appearance preference sources', () => {
   it('treats Electron settings as authoritative', async () => {
     const onChanged = vi.fn(() => vi.fn());
     const settings = {
-      get: vi.fn().mockResolvedValue({ appearance: classic }),
+      get: vi.fn().mockResolvedValue(readySettings({ appearance: classic })),
       setAppearance: vi.fn().mockResolvedValue({ appearance: classic }),
       onChanged,
     };

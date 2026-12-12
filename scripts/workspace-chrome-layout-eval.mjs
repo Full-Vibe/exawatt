@@ -282,7 +282,7 @@ await page.addInitScript(
         act: async () => ({ ok: true, message: 'Fixture action complete.' }),
       },
       settings: {
-        get: async () => ({}),
+        get: async () => ({ status: 'ready', settings: {} }),
         set: async () => undefined,
         onChanged: off,
       },

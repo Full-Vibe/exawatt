@@ -79,30 +79,46 @@ function toOverrides(stored: KeyboardShortcutOverridesV1): ShortcutOverride[] {
 }
 
 /**
- * `null` means "this device has never stored a choice", which is different
- * from "this device stored no overrides". Only the first is allowed to adopt
- * an account copy; the second is a deliberate reset that a stale remote row
- * must not undo.
+ * Three answers, and only one of them may adopt an account copy:
+ *
+ * - `never-stored`: this device has never stored a choice. It adopts.
+ * - `stored`: this device chose, even if it chose no overrides. A deliberate
+ *   reset is a choice that a stale remote row must not undo.
+ * - `unreadable`: the desktop settings could not be read (BUG-359). The
+ *   device may well hold a choice, so nothing is adopted and nothing is
+ *   written over it.
  */
-async function readLocal(): Promise<ShortcutOverride[] | null> {
+type LocalOverrides =
+  | { status: 'never-stored' }
+  | { status: 'stored'; overrides: ShortcutOverride[] }
+  | { status: 'unreadable' };
+
+async function readLocal(): Promise<LocalOverrides> {
   const bridge = settingsBridge();
   if (bridge) {
     try {
-      const settings = await bridge.get();
-      const stored = settings?.keyboardShortcuts;
-      if (stored === undefined) return null;
-      return toOverrides(parseKeyboardShortcutOverrides(stored));
+      const read = await bridge.get();
+      if (read.status !== 'ready') return { status: 'unreadable' };
+      const stored = read.settings.keyboardShortcuts;
+      if (stored === undefined) return { status: 'never-stored' };
+      return {
+        status: 'stored',
+        overrides: toOverrides(parseKeyboardShortcutOverrides(stored)),
+      };
     } catch {
-      return null;
+      return { status: 'unreadable' };
     }
   }
-  if (typeof window === 'undefined') return null;
+  if (typeof window === 'undefined') return { status: 'never-stored' };
   try {
     const raw = window.localStorage.getItem(storageKey());
-    if (raw === null) return null;
-    return toOverrides(parseKeyboardShortcutOverrides(JSON.parse(raw)));
+    if (raw === null) return { status: 'never-stored' };
+    return {
+      status: 'stored',
+      overrides: toOverrides(parseKeyboardShortcutOverrides(JSON.parse(raw))),
+    };
   } catch {
-    return null;
+    return { status: 'never-stored' };
   }
 }
 
@@ -142,7 +158,10 @@ export async function loadShortcutOverrides(): Promise<ShortcutOverride[]> {
   // No write-back on load. The save path already syncs, and pushing the device
   // copy on every mount would let a machine that has not been rebound in months
   // overwrite what another device saved yesterday.
-  if (local !== null) return local;
+  if (local.status === 'stored') return local.overrides;
+  // The built-in bindings for this run, with no write: the stored choice is
+  // still on disk for the next read that succeeds.
+  if (local.status === 'unreadable') return [];
   if (!accountConfigured()) return [];
   try {
     const remote = await getKeyboardShortcuts();

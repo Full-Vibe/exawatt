@@ -1,3 +1,4 @@
+import { settingsOrThrow } from '@/lib/settings/settings-read';
 import {
   CLASSIC_RECOVERY_APPEARANCE_PREFERENCES,
   DEFAULT_APPEARANCE_PREFERENCES,
@@ -100,7 +101,7 @@ function electronSource(
   return {
     kind: 'electron',
     async load() {
-      const current = await settings.get();
+      const current = settingsOrThrow(await settings.get());
       return current.appearance === undefined
         ? defaultPreferences()
         : (parseProductionAppearancePreferences(current.appearance) ??
@@ -116,7 +117,10 @@ function electronSource(
       );
     },
     subscribe(handler) {
-      return settings.onChanged(current => {
+      return settings.onChanged(read => {
+        // Unreadable settings change nothing: the appearance in force stays.
+        if (read.status !== 'ready') return;
+        const current = read.settings;
         handler(
           current.appearance === undefined
             ? defaultPreferences()

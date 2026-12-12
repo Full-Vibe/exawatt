@@ -25,8 +25,10 @@ import type {
 } from '@exawatt/core';
 import type {
   ExawattSettings,
+  SettingsRead,
   OperatorProfileStateUpdate,
 } from '@exawatt/core/desktop-bridge';
+import { readySettings } from '@/test-support/settings-read';
 
 const { supabaseClient, distributionState, createOptionalClient } = vi.hoisted(
   () => ({
@@ -136,7 +138,7 @@ function installBridge(
               : {}),
           },
         };
-  const listeners = new Set<(next: ExawattSettings) => void>();
+  const listeners = new Set<(next: SettingsRead) => void>();
   const plan = vi.fn(async () => PLAN);
   const record = vi.fn(async (event: OperatorStatsSyncEvent) => {
     const current = settings.operatorProfile ?? { autoPublish: false };
@@ -160,15 +162,15 @@ function installBridge(
               },
             },
     };
-    for (const listener of listeners) listener(settings);
+    for (const listener of listeners) listener(readySettings(settings));
     return settings;
   });
   const bridge = {
     platform: 'darwin',
     operatorStats: { plan, record },
     settings: {
-      get: vi.fn(async () => settings),
-      onChanged: vi.fn((handler: (next: ExawattSettings) => void) => {
+      get: vi.fn(async () => readySettings(settings)),
+      onChanged: vi.fn((handler: (next: SettingsRead) => void) => {
         listeners.add(handler);
         return () => listeners.delete(handler);
       }),
@@ -182,7 +184,8 @@ function installBridge(
             ...settings,
             operatorProfile: { ...settings.operatorProfile, ...state },
           };
-          for (const listener of listeners) listener(settings);
+          for (const listener of listeners)
+            listener(readySettings(settings));
           return settings;
         }
       ),
@@ -195,7 +198,7 @@ function installBridge(
     settings: bridge.settings,
     emit(next: ExawattSettings) {
       settings = next;
-      for (const listener of listeners) listener(next);
+      for (const listener of listeners) listener(readySettings(next));
     },
   };
 }

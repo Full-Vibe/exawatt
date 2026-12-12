@@ -73,7 +73,11 @@ let loaded: EffectiveTerminalFont | null = null;
 function fetchTerminalFont(): Promise<EffectiveTerminalFont> {
   return (window.electron?.settings?.get() ?? Promise.resolve(null))
     .catch(() => null)
-    .then((settings) => resolveTerminalFont(settings?.terminal));
+    .then((read) =>
+      resolveTerminalFont(
+        read?.status === 'ready' ? read.settings.terminal : undefined
+      )
+    );
 }
 
 export function terminalFontsEqual(

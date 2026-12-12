@@ -1,3 +1,4 @@
+import { settingsOrThrow } from '@/lib/settings/settings-read';
 import {
   applyPresentationUpdate,
   parsePresentationPreferences,
@@ -63,7 +64,7 @@ export function createPresentationPreferenceSource(): PresentationPreferenceSour
     return {
       async load() {
         return parsePresentationPreferences(
-          (await settings.get()).presentation
+          settingsOrThrow(await settings.get()).presentation
         );
       },
       async update(intent) {
@@ -75,9 +76,11 @@ export function createPresentationPreferenceSource(): PresentationPreferenceSour
         );
       },
       subscribe(handler) {
-        return settings.onChanged(current =>
-          handler(parsePresentationPreferences(current.presentation))
-        );
+        return settings.onChanged(read => {
+          // Unreadable settings change nothing: the view in force stays.
+          if (read.status !== 'ready') return;
+          handler(parsePresentationPreferences(read.settings.presentation));
+        });
       },
     };
   }

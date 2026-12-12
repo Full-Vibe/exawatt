@@ -594,9 +594,13 @@ export async function loadAgentSourcePreferences(): Promise<AgentSourcePreferenc
     return { preferences: emptyPreferences(), usedSafeFallback: true };
   }
   try {
-    const settings = await getSettings();
+    const read = await getSettings();
+    // Unreadable settings are a failed read, not a profile with no choices.
+    if (read.status !== 'ready') {
+      return { preferences: emptyPreferences(), usedSafeFallback: true };
+    }
     return {
-      preferences: parseAgentSourcePreferences(settings?.agentSources),
+      preferences: parseAgentSourcePreferences(read.settings.agentSources),
       usedSafeFallback: false,
     };
   } catch {

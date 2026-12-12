@@ -21,11 +21,17 @@ import {
 } from '@/lib/hosted-features/contract';
 import { servesOwnLegalPages } from '@/lib/hosted-features/distribution-availability';
 import { useGoalVisualPreference } from '@/components/goal-visuals/goal-visual-preference-provider';
-import { SettingsGroup, SettingRow, SettingSwitch } from './settings-controls';
+import {
+  SettingsGroup,
+  SettingRow,
+  SettingSwitch,
+  SettingsUnreadableNote,
+} from './settings-controls';
 import { DiagnosticsSettings } from './diagnostics-settings';
 import type {
   DesktopSettingsApi,
   ExawattSettings,
+  SettingsRead,
 } from '@exawatt/core/desktop-bridge';
 
 /**
@@ -99,21 +105,21 @@ function OutboundControlRow({
 function useHostedFeatureSettings() {
   const [api, setApi] = useState<DesktopSettingsApi | null>(null);
   const [settings, setSettings] = useState<ExawattSettings | null>(null);
+  // Its own state: unreadable settings are not the defaults.
+  const [unreadable, setUnreadable] = useState(false);
 
   useEffect(() => {
     const bridge = window.electron?.settings;
     if (!bridge) return;
     setApi(bridge);
     let active = true;
-    void bridge.get().then(
-      next => {
-        if (active) setSettings(next);
-      },
-      () => undefined
-    );
-    const off = bridge.onChanged?.(next => {
-      if (active) setSettings(next);
-    });
+    const accept = (read: SettingsRead) => {
+      if (!active) return;
+      setUnreadable(read.status !== 'ready');
+      if (read.status === 'ready') setSettings(read.settings);
+    };
+    void bridge.get().then(accept, () => accept({ status: 'unreadable' }));
+    const off = bridge.onChanged?.(accept);
     return () => {
       active = false;
       off?.();
@@ -152,11 +158,12 @@ function useHostedFeatureSettings() {
     [api]
   );
 
-  return { available: api !== null, settings, setFeature };
+  return { available: api !== null, settings, unreadable, setFeature };
 }
 
 export function PrivacySettings() {
-  const { available, settings, setFeature } = useHostedFeatureSettings();
+  const { available, settings, unreadable, setFeature } =
+    useHostedFeatureSettings();
   const goalVisuals = useGoalVisualPreference();
   const [analyticsEnabled, setAnalyticsEnabled] = useState(
     OUTBOUND_CONTROLS.productAnalytics.defaultEnabled
@@ -179,6 +186,7 @@ export function PrivacySettings() {
 
   return (
     <>
+      {unreadable ? <SettingsUnreadableNote /> : null}
       <SettingsGroup
         title="Hosted features"
         description="Work Exawatt does for you off this device. Each one is on by default and switches on its own."
@@ -199,6 +207,7 @@ export function PrivacySettings() {
                 key={id}
                 control={OUTBOUND_CONTROLS[id]}
                 checked={isHostedFeatureEnabled(preferences, id)}
+                disabled={unreadable}
                 onChange={next => void setFeature(id, next)}
               />
             )
@@ -219,21 +228,25 @@ export function PrivacySettings() {
           <OutboundControlRow
             control={OUTBOUND_CONTROLS.reentryRecap}
             checked={isReentryRecapEnabled(preferences)}
+            disabled={unreadable}
             onChange={next => void setFeature('reentryRecap', next)}
           />
           <OutboundControlRow
             control={OUTBOUND_CONTROLS.claudePlanWindows}
             checked={isClaudePlanWindowsEnabled(preferences)}
+            disabled={unreadable}
             onChange={next => void setFeature('claudePlanWindows', next)}
           />
           <OutboundControlRow
             control={OUTBOUND_CONTROLS.codexPlanWindows}
             checked={isCodexPlanWindowsEnabled(preferences)}
+            disabled={unreadable}
             onChange={next => void setFeature('codexPlanWindows', next)}
           />
           <OutboundControlRow
             control={OUTBOUND_CONTROLS.googlePlanWindows}
             checked={isGooglePlanWindowsEnabled(preferences)}
+            disabled={unreadable}
             onChange={next => void setFeature('googlePlanWindows', next)}
           />
         </SettingsGroup>
@@ -254,6 +267,7 @@ export function PrivacySettings() {
           <OutboundControlRow
             control={OUTBOUND_CONTROLS.operatorProfile}
             checked={isOperatorAutoPublishEnabled(preferences)}
+            disabled={unreadable}
             onChange={next => void setFeature('operatorProfile', next)}
           />
         </SettingsGroup>

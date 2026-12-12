@@ -31,11 +31,13 @@ import { PrivacySettings } from './privacy-settings';
 import type {
   DesktopSettingsApi,
   ExawattSettings,
+  SettingsRead,
 } from '@exawatt/core/desktop-bridge';
 import {
   installBridgeDouble,
   removeBridgeDouble,
 } from '@/test-support/desktop-bridge-double';
+import { readySettings } from '@/test-support/settings-read';
 
 /**
  * Controls gated by a distribution capability have two states per row (hosted
@@ -114,9 +116,9 @@ function installSettingsBridge(
   options: { pendingRead?: boolean } = {}
 ): SettingsBridge {
   let store: ExawattSettings = initial;
-  const listeners = new Set<(settings: ExawattSettings) => void>();
+  const listeners = new Set<(read: SettingsRead) => void>();
   const publish = () => {
-    for (const listener of listeners) listener(store);
+    for (const listener of listeners) listener(readySettings(store));
   };
   const write = (next: ExawattSettings) => {
     store = next;
@@ -127,10 +129,10 @@ function installSettingsBridge(
   const bridge: SettingsBridge = {
     get: vi.fn(() =>
       options.pendingRead
-        ? new Promise<ExawattSettings>(() => undefined)
-        : Promise.resolve(store)
+        ? new Promise<SettingsRead>(() => undefined)
+        : Promise.resolve(readySettings(store))
     ),
-    onChanged: vi.fn((handler: (settings: ExawattSettings) => void) => {
+    onChanged: vi.fn((handler: (read: SettingsRead) => void) => {
       listeners.add(handler);
       return () => listeners.delete(handler);
     }),

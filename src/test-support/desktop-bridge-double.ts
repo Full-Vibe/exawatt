@@ -37,6 +37,7 @@ const NAMESPACES = [
   'pty',
   'permissions',
   'workspace',
+  'storage',
   'roadmap',
   'bus',
   'settings',

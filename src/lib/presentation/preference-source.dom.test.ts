@@ -8,6 +8,7 @@ import {
   installBridgeDouble,
   removeBridgeDouble,
 } from '@/test-support/desktop-bridge-double';
+import { readySettings } from '@/test-support/settings-read';
 
 beforeEach(() => {
   localStorage.clear();
@@ -166,7 +167,7 @@ describe('independent browser presentation fields', () => {
   it('does not fall back to browser persistence for an incomplete desktop bridge', async () => {
     installBridgeDouble({
       settings: {
-        get: vi.fn(async () => ({})),
+        get: vi.fn(async () => readySettings()),
         onChanged: vi.fn(() => () => undefined),
       },
     });

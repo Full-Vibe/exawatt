@@ -13,10 +13,28 @@ import {
   installBridgeDouble,
   removeBridgeDouble,
 } from '@/test-support/desktop-bridge-double';
+import type {
+  StorageHealth,
+  StorageRecoveryAction,
+  StorageStoreId,
+} from '@exawatt/core/desktop-bridge';
 
 vi.mock('@/lib/projects/registry', () => ({
   listProjects: vi.fn(async () => []),
 }));
+
+const DAMAGED: StorageHealth = {
+  recovery: [
+    {
+      store: 'workspace',
+      canRestore: true,
+      file: '/saved/workspace.json',
+      preservedFile: '/saved/workspace.corrupt',
+    },
+  ],
+  saveFailure: null,
+};
+const HEALTHY: StorageHealth = { recovery: [], saveFailure: null };
 
 function bridge() {
   const workspace = {
@@ -24,18 +42,24 @@ function bridge() {
       throw new Error('read failed');
     }),
     recovery: vi.fn(async () => ({ previousRunInterrupted: false })),
-    storageRecovery: vi.fn(async () => ({
-      required: true,
-      recoveryFile: '/saved/workspace.corrupt',
-    })),
-    retryRecovery: vi.fn(async () => {}),
     save: vi.fn(async (_layout: unknown) => {}),
+  };
+  const storage = {
+    health: vi.fn(async (): Promise<StorageHealth> => DAMAGED),
+    recover: vi.fn(
+      async (
+        _store: StorageStoreId,
+        _action: StorageRecoveryAction
+      ): Promise<StorageHealth> => HEALTHY
+    ),
+    reveal: vi.fn(async (_store: StorageStoreId) => {}),
   };
   const offExit = vi.fn();
   const create = vi.fn();
   const changeModel = vi.fn();
   installBridgeDouble({
     workspace,
+    storage,
     pty: {
       create,
       changeModel,
@@ -45,7 +69,28 @@ function bridge() {
       focus: vi.fn(async () => {}),
     },
   });
-  return { workspace, offExit, create, changeModel };
+  return { workspace, storage, offExit, create, changeModel };
+}
+
+const RESTORED = {
+  v: 7,
+  activeDir: '/restored',
+  lastUsedDir: '/restored',
+  projects: [
+    {
+      dir: '/restored',
+      name: 'Restored',
+      color: '#19E6FF',
+      activeTabId: null,
+      tabs: [],
+    },
+  ],
+};
+
+function action(name: string) {
+  return document.querySelector<HTMLButtonElement>(
+    `[data-workspace-recovery-action="${name}"]`
+  );
 }
 
 afterEach(() => {
@@ -53,50 +98,42 @@ afterEach(() => {
 });
 
 describe('workspace storage recovery', () => {
-  it('blocks readiness and shutdown writes after failed hydration, then retries through the recovery boundary', async () => {
-    const { workspace, offExit } = bridge();
+  it('blocks readiness and shutdown writes after failed hydration, and a retry only reads again', async () => {
+    const { workspace, storage, offExit } = bridge();
     const { result } = renderHook(() => useWorkspaceState());
     await waitFor(() =>
-      expect(result.current.workspaceLoadFailure?.required).toBe(true)
+      expect(result.current.workspaceLoadFailure).toEqual({
+        required: true,
+        canRestore: true,
+        originalFile: '/saved/workspace.json',
+        recoveryFile: '/saved/workspace.corrupt',
+      })
     );
     expect(result.current.ready).toBe(false);
     act(() => window.dispatchEvent(new Event('beforeunload')));
     expect(workspace.save).not.toHaveBeenCalled();
-    workspace.retryRecovery.mockRejectedValueOnce(new Error('still damaged'));
+    // Still damaged: the same failure comes back and nothing was recovered.
     await act(async () => {
-      await expect(result.current.retryWorkspaceLoad()).rejects.toThrow(
-        'still damaged'
-      );
+      await result.current.retryWorkspaceLoad();
     });
-    expect(result.current.workspaceLoadFailure?.required).toBe(true);
+    await waitFor(() =>
+      expect(result.current.workspaceLoadFailure?.required).toBe(true)
+    );
     expect(result.current.ready).toBe(false);
-    workspace.load.mockResolvedValue({
-      v: 7,
-      activeDir: '/restored',
-      lastUsedDir: '/restored',
-      projects: [
-        {
-          dir: '/restored',
-          name: 'Restored',
-          color: '#19E6FF',
-          activeTabId: null,
-          tabs: [],
-        },
-      ],
-    });
+    workspace.load.mockResolvedValue(RESTORED);
     await act(async () => {
       await result.current.retryWorkspaceLoad();
     });
     await waitFor(() => expect(result.current.ready).toBe(true));
     expect(result.current.activeProject?.dir).toBe('/restored');
-    expect(workspace.retryRecovery).toHaveBeenCalledTimes(2);
-    expect(workspace.load).toHaveBeenCalledTimes(2);
-    expect(offExit).toHaveBeenCalledTimes(1);
+    expect(storage.recover).not.toHaveBeenCalled();
+    expect(workspace.load).toHaveBeenCalledTimes(3);
+    expect(offExit).toHaveBeenCalledTimes(2);
   });
 
-  it('keeps a generic read failure visible when recovery diagnostics also fail', async () => {
-    const { workspace } = bridge();
-    workspace.storageRecovery.mockRejectedValue(new Error('IPC unavailable'));
+  it('keeps a generic read failure visible when storage health cannot be read', async () => {
+    const { workspace, storage } = bridge();
+    storage.health.mockRejectedValue(new Error('IPC unavailable'));
     const { result } = renderHook(() => useWorkspaceState());
     await waitFor(() =>
       expect(result.current.workspaceLoadFailure).toEqual({ required: false })
@@ -107,7 +144,16 @@ describe('workspace storage recovery', () => {
       await result.current.retryWorkspaceLoad();
     });
     await waitFor(() => expect(result.current.ready).toBe(true));
-    expect(workspace.retryRecovery).not.toHaveBeenCalled();
+    expect(storage.recover).not.toHaveBeenCalled();
+  });
+
+  it('reads a failed load with no quarantine as unreadable, not damaged', async () => {
+    const { storage } = bridge();
+    storage.health.mockResolvedValue(HEALTHY);
+    const { result } = renderHook(() => useWorkspaceState());
+    await waitFor(() =>
+      expect(result.current.workspaceLoadFailure).toEqual({ required: false })
+    );
   });
 
   it('does not treat an unsupported saved document as a fresh workspace', async () => {
@@ -170,31 +216,79 @@ describe('workspace storage recovery', () => {
     });
   });
 
-  it('serializes recovery actions and surfaces a failed retry without dismissing preserved data', async () => {
+  it('restores the saved copy through main, then loads the workspace again', async () => {
+    const { storage } = bridge();
+    const onRetry = vi.fn(async () => {});
+    render(
+      <WorkspaceStorageRecovery
+        failure={{ required: true, canRestore: true }}
+        onRetry={onRetry}
+      />
+    );
+    expect(action('retry')).toBeNull();
+    fireEvent.click(action('restore')!);
+    await waitFor(() => expect(onRetry).toHaveBeenCalledTimes(1));
+    expect(storage.recover.mock.calls).toEqual([['workspace', 'restore']]);
+  });
+
+  it('offers only a fresh start when no saved copy exists', async () => {
+    const { storage } = bridge();
+    const onRetry = vi.fn(async () => {});
+    render(
+      <WorkspaceStorageRecovery
+        failure={{ required: true, canRestore: false }}
+        onRetry={onRetry}
+      />
+    );
+    expect(action('restore')).toBeNull();
+    fireEvent.click(action('fresh')!);
+    await waitFor(() => expect(onRetry).toHaveBeenCalledTimes(1));
+    expect(storage.recover.mock.calls).toEqual([['workspace', 'fresh']]);
+  });
+
+  it('offers a retry and no recovery for a read that simply failed', () => {
+    bridge();
+    render(
+      <WorkspaceStorageRecovery
+        failure={{ required: false }}
+        onRetry={vi.fn(async () => {})}
+      />
+    );
+    expect(action('retry')).not.toBeNull();
+    expect(action('restore')).toBeNull();
+    expect(action('fresh')).toBeNull();
+  });
+
+  it('serializes recovery actions and keeps the choice open when one fails', async () => {
+    const { storage } = bridge();
     let reject!: (error: Error) => void;
-    const onRetry = vi.fn(
+    storage.recover.mockImplementationOnce(
       () =>
-        new Promise<void>((_, fail) => {
+        new Promise<StorageHealth>((_, fail) => {
           reject = fail;
         })
     );
-    const onReveal = vi.fn(async () => {});
+    const onRetry = vi.fn(async () => {});
     render(
       <WorkspaceStorageRecovery
-        failure={{ required: true, recoveryFile: '/saved/evidence' }}
+        failure={{ required: true, canRestore: true }}
         onRetry={onRetry}
-        onReveal={onReveal}
       />
     );
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-    expect(
-      screen.getByRole('button', { name: 'Reveal saved data' })
-    ).toBeDisabled();
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-    expect(onRetry).toHaveBeenCalledTimes(1);
-    await act(async () => reject(new Error('invalid repaired file')));
+    fireEvent.click(action('restore')!);
+    expect(action('fresh')).toBeDisabled();
+    expect(action('reveal')).toBeDisabled();
+    fireEvent.click(action('restore')!);
+    fireEvent.click(action('fresh')!);
+    expect(storage.recover).toHaveBeenCalledTimes(1);
+    await act(async () => reject(new Error('copy unreadable')));
+    // The failure is announced, nothing was loaded, every way out remains.
     expect(screen.getAllByRole('alert')).toHaveLength(2);
-    fireEvent.click(screen.getByRole('button', { name: 'Reveal saved data' }));
-    await waitFor(() => expect(onReveal).toHaveBeenCalledTimes(1));
+    expect(onRetry).not.toHaveBeenCalled();
+    expect(action('restore')).toBeEnabled();
+    fireEvent.click(action('reveal')!);
+    await waitFor(() =>
+      expect(storage.reveal.mock.calls).toEqual([['workspace']])
+    );
   });
 });

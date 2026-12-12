@@ -163,6 +163,24 @@ export function DesktopOnlyNote({ children }: { children: ReactNode }) {
   );
 }
 
+/**
+ * Main could not read the settings file (BUG-359). The page says so in
+ * place of its switches: an unreadable choice is never drawn as a default.
+ */
+export function SettingsUnreadableNote() {
+  return (
+    <p
+      role="status"
+      data-settings-unreadable
+      className="font-ui text-sm text-[var(--settings-dim)]"
+    >
+      Exawatt can&apos;t read your settings file. Your saved choices are still
+      in it. Restore it from the recovery notice, or check that the file can be
+      read and reopen Settings.
+    </p>
+  );
+}
+
 export function SettingSwitch({
   checked,
   onChange,

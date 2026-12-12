@@ -1,3 +1,4 @@
+import { settingsOrThrow } from '@/lib/settings/settings-read';
 import type { DesktopSettingsApi } from '@exawatt/core/desktop-bridge';
 
 export const GOAL_VISUAL_PREFERENCE_STORAGE_KEY =
@@ -39,7 +40,7 @@ function electronSource(
   return {
     kind: 'electron',
     async load() {
-      const current = await settings.get();
+      const current = settingsOrThrow(await settings.get());
       return current.goalVisuals?.enabled !== false;
     },
     async save(enabled) {
@@ -47,8 +48,10 @@ function electronSource(
       return current.goalVisuals?.enabled !== false;
     },
     subscribe(handler) {
-      return settings.onChanged(current => {
-        handler(current.goalVisuals?.enabled !== false);
+      return settings.onChanged(read => {
+        // Unreadable settings are not "enabled by default".
+        if (read.status !== 'ready') return;
+        handler(read.settings.goalVisuals?.enabled !== false);
       });
     },
   };

@@ -19,6 +19,7 @@ import {
   installBridgeDouble,
   removeBridgeDouble,
 } from '@/test-support/desktop-bridge-double';
+import { readySettings } from '@/test-support/settings-read';
 
 vi.mock('@/lib/goal-visuals/preference-source', () => ({
   createGoalVisualPreferenceSource: () => ({
@@ -243,7 +244,7 @@ describe('shortcut settings policy', () => {
     installBridgeDouble({
       platform: 'darwin',
       settings: {
-        get: vi.fn(async () => ({})),
+        get: vi.fn(async () => readySettings()),
         onChanged: vi.fn(() => () => undefined),
         setHostedConversationSummaries: vi.fn(async () => ({})),
         setHostedContextLabels: vi.fn(async () => ({})),

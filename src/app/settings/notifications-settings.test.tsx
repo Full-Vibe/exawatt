@@ -18,6 +18,7 @@ import {
 } from '@/test-support/desktop-bridge-double';
 import { PermissionsProvider } from '@/components/permissions/permissions-provider';
 import { NotificationsSettings } from './notifications-settings';
+import { readySettings } from '@/test-support/settings-read';
 
 function install(state: PermissionState, attention = false) {
   let current: ExawattSettings = { notifications: { attention } };
@@ -51,7 +52,7 @@ function install(state: PermissionState, attention = false) {
     onPrimerRequested: vi.fn(() => () => undefined),
   } satisfies DesktopPermissionsApi;
   const settings = {
-    get: vi.fn(async () => current),
+    get: vi.fn(async () => readySettings(current)),
     onChanged: vi.fn(() => () => undefined),
     setAttentionNotifications: vi.fn(async (enabled: boolean) => {
       current = { notifications: { attention: enabled } };

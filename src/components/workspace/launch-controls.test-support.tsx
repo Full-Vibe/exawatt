@@ -9,6 +9,7 @@ import { AgentComposer } from './launch-controls';
 import { FOCUS_AGENT_COMPOSER_EVENT } from './session-jump';
 import type { AgentModelCatalog } from '@exawatt/core/desktop-bridge';
 import { installBridgeDouble } from '@/test-support/desktop-bridge-double';
+import { readySettings } from '@/test-support/settings-read';
 
 export { AgentComposer, FOCUS_AGENT_COMPOSER_EVENT };
 
@@ -383,7 +384,7 @@ export function installComposerTestHarness() {
     installBridgeDouble({
       platform: 'darwin',
       settings: {
-        get: vi.fn().mockResolvedValue({}),
+        get: vi.fn().mockResolvedValue(readySettings()),
         setAttentionNotifications: vi.fn(),
         recordAgentSourceUse,
         setAgentPermissionMode,

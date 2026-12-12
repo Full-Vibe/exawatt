@@ -232,8 +232,9 @@ export function PublishPanel() {
     if (!bridge) return;
     let active = true;
     void bridge.get().then(
-      settings => {
-        if (active) {
+      read => {
+        if (active && read.status === 'ready') {
+          const settings = read.settings;
           setAutoPublish(isOperatorAutoPublishEnabled(settings));
           setPublished(settings.operatorProfile?.profileEnabled === true);
           hydrateOperatorStatsSyncState(settings.operatorProfile);
@@ -241,8 +242,9 @@ export function PublishPanel() {
       },
       () => undefined
     );
-    const off = bridge.onChanged?.(settings => {
-      if (active) {
+    const off = bridge.onChanged?.(read => {
+      if (active && read.status === 'ready') {
+        const settings = read.settings;
         setAutoPublish(isOperatorAutoPublishEnabled(settings));
         setPublished(settings.operatorProfile?.profileEnabled === true);
         hydrateOperatorStatsSyncState(settings.operatorProfile);

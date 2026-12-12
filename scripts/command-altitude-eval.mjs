@@ -78,7 +78,7 @@ await page.addInitScript(() => {
     isElectron: true,
     platform: 'darwin',
     settings: {
-      get: async () => ({}),
+      get: async () => ({ status: 'ready', settings: {} }),
       onChanged: off,
     },
     workspace: {

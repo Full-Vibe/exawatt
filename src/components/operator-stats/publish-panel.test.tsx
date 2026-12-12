@@ -21,9 +21,11 @@ import {
 import type {
   DesktopAuthApi,
   ExawattSettings,
+  SettingsRead,
   OperatorProfileStateUpdate,
   ProductUpdateStatus,
 } from '@exawatt/core/desktop-bridge';
+import { readySettings } from '@/test-support/settings-read';
 
 const { client, distributionState, createOptionalClient } = vi.hoisted(() => ({
   client: { current: null as ReturnType<typeof buildClient> | null },
@@ -230,10 +232,10 @@ function electronPanel(
               : { profileEnabled: options.published }),
           },
         };
-  const settingsListeners = new Set<(next: ExawattSettings) => void>();
+  const settingsListeners = new Set<(next: SettingsRead) => void>();
   const bridge = {
-    get: vi.fn(async () => settings),
-    onChanged: vi.fn((handler: (next: ExawattSettings) => void) => {
+    get: vi.fn(async () => readySettings(settings)),
+    onChanged: vi.fn((handler: (next: SettingsRead) => void) => {
       settingsListeners.add(handler);
       return () => settingsListeners.delete(handler);
     }),
@@ -242,7 +244,8 @@ function electronPanel(
         ...settings,
         operatorProfile: { ...settings.operatorProfile, autoPublish: enabled },
       };
-      for (const listener of settingsListeners) listener(settings);
+      for (const listener of settingsListeners)
+        listener(readySettings(settings));
       return settings;
     }),
     recordOperatorProfileState: vi.fn(
@@ -255,7 +258,8 @@ function electronPanel(
           ...settings,
           operatorProfile: { ...settings.operatorProfile, ...state },
         };
-        for (const listener of settingsListeners) listener(settings);
+        for (const listener of settingsListeners)
+          listener(readySettings(settings));
         return settings;
       }
     ),

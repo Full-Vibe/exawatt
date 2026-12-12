@@ -145,8 +145,10 @@ export const RecentConversations = forwardRef<
     if (!supabase) return;
     void window.electron?.settings
       ?.get()
-      .then(settings => {
-        if (settings.conversationSummaries?.hosted === false) return null;
+      .then(read => {
+        // Nothing leaves the machine on settings that could not be read.
+        if (read.status !== 'ready') return null;
+        if (read.settings.conversationSummaries?.hosted === false) return null;
         return supabase.auth.getSession();
       })
       .then(result => {

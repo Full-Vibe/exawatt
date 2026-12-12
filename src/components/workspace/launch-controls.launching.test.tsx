@@ -14,8 +14,12 @@ import {
   setupDrawerHandle,
   startButton,
 } from './launch-controls.test-support';
-import type { ExawattSettings } from '@exawatt/core/desktop-bridge';
+import type {
+  ExawattSettings,
+  SettingsRead,
+} from '@exawatt/core/desktop-bridge';
 import { SHELL_LAUNCH_TARGET } from '@/lib/launch-configurations';
+import { readySettings } from '@/test-support/settings-read';
 
 describe('Agent composer · launching', () => {
   const { recordAgentSourceUse, setAgentPermissionMode } =
@@ -233,8 +237,8 @@ describe('Agent composer · launching', () => {
     let resolveSettings: ((value: ExawattSettings) => void) | undefined;
     window.electron!.settings!.get = vi.fn(
       () =>
-        new Promise<ExawattSettings>(resolve => {
-          resolveSettings = resolve;
+        new Promise<SettingsRead>(resolve => {
+          resolveSettings = value => resolve(readySettings(value));
         })
     );
     const onLaunch = vi.fn(async () => true);

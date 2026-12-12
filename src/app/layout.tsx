@@ -8,6 +8,7 @@ import { SiteFooter } from '@/components/nav/site-footer';
 import { FleetProvider } from '@/lib/fleet/fleet-provider';
 import { UpdateReadyNotice } from '@/components/nav/update-ready-notice';
 import { NativeDialogNotice } from '@/lib/native-dialog/native-dialog-notice';
+import { StorageHealthNotice } from '@/lib/storage-health/storage-health-notice';
 import { MoveToApplicationsDialog } from '@/components/nav/move-to-applications-dialog';
 import { HeldStateBridge } from '@/components/nav/held-state-bridge';
 import { NoticeLaneProvider } from '@/components/ui/notice-lane';
@@ -126,6 +127,9 @@ export default function RootLayout({
                               <UpdateReadyNotice />
                               {/* BUG-339: every folder request fails here */}
                               <NativeDialogNotice />
+                              {/* BUG-359: a save that is failing, and the way
+                          out of a damaged settings or Sessions file */}
+                              <StorageHealthNotice />
                               {/* BUG-305: an official build outside Applications */}
                               <MoveToApplicationsDialog />
                               {/* BUG-260: where the operator stood survives a restart */}

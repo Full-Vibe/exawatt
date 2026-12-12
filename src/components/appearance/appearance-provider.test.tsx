@@ -16,6 +16,8 @@ import {
   installBridgeDouble,
   removeBridgeDouble,
 } from '@/test-support/desktop-bridge-double';
+import { readySettings } from '@/test-support/settings-read';
+import type { SettingsRead } from '@exawatt/core/desktop-bridge';
 
 const { appliedThemes } = vi.hoisted(() => ({
   appliedThemes: vi.fn(),
@@ -68,7 +70,7 @@ describe('AppearanceProvider', () => {
     installBridgeDouble({
       platform: 'darwin',
       settings: {
-        get: vi.fn().mockResolvedValue({ appearance: classic }),
+        get: vi.fn().mockResolvedValue(readySettings({ appearance: classic })),
         setAppearance,
         onChanged: vi.fn(() => vi.fn()),
       },
@@ -134,7 +136,7 @@ describe('AppearanceProvider', () => {
     installBridgeDouble({
       platform: 'darwin',
       settings: {
-        get: vi.fn().mockResolvedValue({ appearance: automatic }),
+        get: vi.fn().mockResolvedValue(readySettings({ appearance: automatic })),
         setAppearance: vi.fn(),
         onChanged: vi.fn(() => vi.fn()),
       },
@@ -161,7 +163,7 @@ describe('AppearanceProvider', () => {
     installBridgeDouble({
       platform: 'darwin',
       settings: {
-        get: vi.fn().mockResolvedValue({ appearance: automatic }),
+        get: vi.fn().mockResolvedValue(readySettings({ appearance: automatic })),
         setAppearance: vi.fn(),
         onChanged: vi.fn(() => vi.fn()),
       },
@@ -189,15 +191,13 @@ describe('AppearanceProvider', () => {
   });
 
   it('publishes only the final snapshot from a burst of external renderer settings', async () => {
-    let onSettingsChanged:
-      | ((settings: { appearance: typeof classic }) => void)
-      | undefined;
+    let onSettingsChanged: ((read: SettingsRead) => void) | undefined;
     const air = selectManualTheme(classic, 'exawatt-air-light');
     const night = selectManualTheme(classic, 'exawatt-night-dark');
     installBridgeDouble({
       platform: 'darwin',
       settings: {
-        get: vi.fn().mockResolvedValue({ appearance: classic }),
+        get: vi.fn().mockResolvedValue(readySettings({ appearance: classic })),
         setAppearance: vi.fn(),
         onChanged: vi.fn(handler => {
           onSettingsChanged = handler;
@@ -222,9 +222,9 @@ describe('AppearanceProvider', () => {
     vi.useFakeTimers();
 
     act(() => {
-      onSettingsChanged?.({ appearance: air });
-      onSettingsChanged?.({ appearance: classic });
-      onSettingsChanged?.({ appearance: night });
+      onSettingsChanged?.(readySettings({ appearance: air }));
+      onSettingsChanged?.(readySettings({ appearance: classic }));
+      onSettingsChanged?.(readySettings({ appearance: night }));
     });
     expect(view.result.current.resolved.themeId).toBe('exawatt-classic-dark');
     expect(appliedThemes).not.toHaveBeenCalled();

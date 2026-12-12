@@ -24,6 +24,7 @@ import {
   renderComposer,
   settled,
 } from './launch-controls.test-support';
+import { readySettings } from '@/test-support/settings-read';
 
 /**
  * Setups and the effort axis in the New Agent window (BUG-334, amended
@@ -70,7 +71,7 @@ const sonnet = (effort: string): AgentLaunchConfigurationInput => ({
 
 function installPool(pool: LaunchConfigurationPoolV1) {
   const settings = {
-    get: vi.fn().mockResolvedValue({ launchConfigurations: pool }),
+    get: vi.fn().mockResolvedValue(readySettings({ launchConfigurations: pool })),
     setAttentionNotifications: vi.fn(),
     recordAgentSourceUse: vi.fn().mockResolvedValue({}),
     setAgentPermissionMode: vi.fn().mockResolvedValue({}),

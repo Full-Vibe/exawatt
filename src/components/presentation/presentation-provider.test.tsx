@@ -5,6 +5,7 @@ import {
   applyPresentationUpdate,
   type DesktopSettingsApi,
   type ExawattSettings,
+  type SettingsRead,
   type PresentationUpdate,
 } from '@exawatt/core/desktop-bridge';
 import { PresentationProvider, usePresentation } from './presentation-provider';
@@ -16,6 +17,7 @@ import {
   createPresentationPreferenceSource,
   PRESENTATION_STORAGE_KEY,
 } from '@/lib/presentation/preference-source';
+import { readySettings } from '@/test-support/settings-read';
 
 beforeEach(() => {
   localStorage.clear();
@@ -31,14 +33,14 @@ const mount = () =>
 
 function queuedDesktop(initial: ExawattSettings = {}) {
   let current = initial;
-  const listeners = new Set<(settings: ExawattSettings) => void>();
+  const listeners = new Set<(read: SettingsRead) => void>();
   const requests: Array<{
     intent: PresentationUpdate;
     resolve: (settings: ExawattSettings) => void;
     reject: (error: Error) => void;
   }> = [];
   const api = {
-    get: vi.fn(async () => current),
+    get: vi.fn(async () => readySettings(current)),
     updatePresentation: vi.fn<DesktopSettingsApi['updatePresentation']>(
       intent =>
         new Promise((resolve, reject) =>
@@ -55,7 +57,7 @@ function queuedDesktop(initial: ExawattSettings = {}) {
   installBridgeDouble({ settings: api });
   const broadcast = (settings: ExawattSettings) => {
     current = settings;
-    for (const listener of listeners) listener(current);
+    for (const listener of listeners) listener(readySettings(current));
   };
   return {
     api,
@@ -204,7 +206,7 @@ describe('presentation persistence', () => {
     desktop.api.get.mockImplementation(
       () =>
         new Promise(resolve => {
-          resolveLoad = resolve;
+          resolveLoad = settings => resolve(readySettings(settings));
         })
     );
     const view = mount();

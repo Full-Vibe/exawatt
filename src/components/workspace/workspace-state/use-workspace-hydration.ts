@@ -33,7 +33,10 @@ import type {
   PtySessionRecord,
   SessionDelegation,
 } from '@exawatt/core/desktop-bridge';
-import type { WorkspaceLoadFailure } from '../workspace-storage-recovery';
+import {
+  readWorkspaceLoadFailure,
+  type WorkspaceLoadFailure,
+} from '../workspace-storage-recovery';
 import { loadTerminalFont } from '../terminal-font';
 import {
   isSessionTab,
@@ -129,13 +132,12 @@ export function useWorkspaceHydration({
   const [workspaceLoadFailure, setWorkspaceLoadFailure] =
     useState<WorkspaceLoadFailure | null>(null);
   const [hydrationAttempt, setHydrationAttempt] = useState(0);
+  // Load again. Ending a quarantine is the recovery screen's own act
+  // (`workspace-storage-recovery.tsx`); this only reads what is there now.
   const retryWorkspaceLoad = useCallback(async () => {
-    if (workspaceLoadFailure?.required) {
-      await window.electron?.workspace?.retryRecovery();
-    }
     setWorkspaceLoadFailure(null);
     setHydrationAttempt(attempt => attempt + 1);
-  }, [workspaceLoadFailure]);
+  }, []);
 
   // ---- mount: adopt live sessions, restore ended layout without spawning ----
   /** One hydration read per mount (or per retry); a newer one, or unmount,
@@ -315,7 +317,7 @@ export function useWorkspaceHydration({
     })().catch(async () => {
       // Failed reads are not first launch. Keep every save/checkpoint gated
       // behind readiness until the operator can load the preserved layout.
-      const recovery = await ws?.storageRecovery?.().catch(() => undefined);
+      const recovery = await readWorkspaceLoadFailure().catch(() => undefined);
       if (!hydration.current) return;
       setWorkspaceLoadFailure(recovery ?? { required: false });
     });

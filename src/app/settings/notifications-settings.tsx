@@ -6,8 +6,9 @@ import {
   SettingsGroup,
   SettingRow,
   SettingSwitch,
+  SettingsUnreadableNote,
 } from './settings-controls';
-import type { ExawattSettings } from '@exawatt/core/desktop-bridge';
+import type { SettingsRead } from '@exawatt/core/desktop-bridge';
 import { Button } from '@/components/ui/button';
 import { usePermissions } from '@/components/permissions/permissions-provider';
 import { OptionMenu } from '@/components/ui/option-menu';
@@ -40,7 +41,7 @@ const LEAD_OPTIONS = USAGE_ALERT_POLICY.leadMinuteChoices.map(minutes => ({
  * live in local settings.json.
  */
 export function NotificationsSettings() {
-  const [settings, setSettings] = useState<ExawattSettings | null>(null);
+  const [read, setRead] = useState<SettingsRead | null>(null);
   // null until mounted, so a browser and the app agree on the first paint.
   const [available, setAvailable] = useState<boolean | null>(null);
   const permissions = usePermissions();
@@ -49,8 +50,8 @@ export function NotificationsSettings() {
     const api = window.electron?.settings;
     setAvailable(Boolean(api));
     if (!api) return;
-    void api.get().then(setSettings);
-    const off = api.onChanged?.(next => setSettings(next));
+    void api.get().then(setRead, () => setRead({ status: 'unreadable' }));
+    const off = api.onChanged?.(next => setRead(next));
     return () => off?.();
   }, []);
 
@@ -61,6 +62,11 @@ export function NotificationsSettings() {
         Notifications are available in the desktop app.
       </DesktopOnlyNote>
     );
+
+  // Unreadable is its own state: the switches below would otherwise draw
+  // defaults over choices that are still on disk.
+  if (read?.status === 'unreadable') return <SettingsUnreadableNote />;
+  const settings = read?.settings ?? null;
 
   const attention = settings?.notifications?.attention ?? false;
   const dockBadge = settings?.notifications?.dockBadge ?? false;
