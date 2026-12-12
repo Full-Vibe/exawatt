@@ -1,4 +1,11 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { unansweredBridgeCall } from '@/test-support/desktop-bridge-double';
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import type { PlanResetOutcome } from '@exawatt/core';
 import { UsageOverviewBody } from './usage-overview';
@@ -13,7 +20,9 @@ function renderSpendable(onUseReset?: () => Promise<PlanResetOutcome>) {
       a.source === 'codex' ? { ...a, canUseReset: true } : a
     ),
   });
-  return render(<UsageOverviewBody overview={overview} onUseReset={onUseReset} />);
+  return render(
+    <UsageOverviewBody overview={overview} onUseReset={onUseReset} />
+  );
 }
 
 describe('Use reset', () => {
@@ -27,11 +36,15 @@ describe('Use reset', () => {
   });
 
   it('spends one reset on confirm and says what happened in place', async () => {
-    const spend = vi.fn(async (): Promise<PlanResetOutcome> => 'nothing-to-reset');
+    const spend = vi.fn(
+      async (): Promise<PlanResetOutcome> => 'nothing-to-reset'
+    );
     const view = renderSpendable(spend);
     fireEvent.click(screen.getByRole('button', { name: 'Use reset' }));
     const dialog = await waitFor(() => {
-      const found = document.querySelector('[data-usage-reset-confirm="codex"]');
+      const found = document.querySelector(
+        '[data-usage-reset-confirm="codex"]'
+      );
       if (!found) throw new Error('no confirm');
       return found as HTMLElement;
     });
@@ -42,9 +55,40 @@ describe('Use reset', () => {
     await waitFor(() => expect(spend).toHaveBeenCalledTimes(1));
     await waitFor(() =>
       expect(
-        view.container.querySelector('[data-usage-reset-outcome="nothing-to-reset"]')
+        view.container.querySelector(
+          '[data-usage-reset-outcome="nothing-to-reset"]'
+        )
       ).not.toBeNull()
     );
+  });
+
+  it('can close while spending and keeps an unanswered attempt distinct', async () => {
+    vi.useFakeTimers();
+    try {
+      const spend = vi.fn(unansweredBridgeCall('consumption:use-reset', 100));
+      const view = renderSpendable(spend);
+      const control = view.container.querySelector<HTMLButtonElement>(
+        '[data-usage-use-reset]'
+      )!;
+      fireEvent.click(control);
+      fireEvent.click(
+        document.querySelector('[data-slot="dialog-primary-action"]')!
+      );
+      fireEvent.keyDown(document, { key: 'Escape' });
+      expect(
+        view.container.querySelector('[data-usage-reset-pending]')
+      ).not.toBeNull();
+      expect(control.disabled).toBe(true);
+      fireEvent.click(control);
+      expect(spend).toHaveBeenCalledTimes(1);
+      await act(() => vi.advanceTimersByTimeAsync(100));
+      expect(
+        view.container.querySelector('[data-usage-reset-outcome="unanswered"]')
+      ).not.toBeNull();
+      expect(control.disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('offers no button where nothing can spend a reset', () => {

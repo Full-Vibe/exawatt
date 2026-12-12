@@ -1,5 +1,12 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { afterEach, describe, expect, it } from 'vitest';
+import { emptyLiveConsumptionSnapshot } from '@exawatt/core';
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CONSUMPTION_CHROME } from '@/components/consumption/flux';
 import { resetLiveConsumptionForTests } from '@/components/consumption/live-store';
 import { UsageClient } from './usage-client';
@@ -13,6 +20,7 @@ afterEach(() => {
   document.documentElement.style.removeProperty('--exa-foundation-canvas');
   resetLiveConsumptionForTests();
   removeBridgeDouble();
+  vi.useRealTimers();
 });
 
 describe('Usage theme percolation', () => {
@@ -23,11 +31,18 @@ describe('Usage theme percolation', () => {
     );
     expect(surface).not.toBeNull();
     expect(surface?.style.background).toBe(CONSUMPTION_CHROME.canvas);
-    const card = view.container.querySelector<HTMLElement>('[data-usage-account]');
+    const card = view.container.querySelector<HTMLElement>(
+      '[data-usage-account]'
+    );
     expect(card?.style.borderColor).toBe(CONSUMPTION_CHROME.border);
 
-    document.documentElement.style.setProperty('--exa-foundation-canvas', '#f3f5f2');
-    expect(view.container.querySelector('[data-consumption-surface]')).toBe(surface);
+    document.documentElement.style.setProperty(
+      '--exa-foundation-canvas',
+      '#f3f5f2'
+    );
+    expect(view.container.querySelector('[data-consumption-surface]')).toBe(
+      surface
+    );
     expect(surface?.style.background).toBe('var(--exa-foundation-canvas)');
   });
 });
@@ -40,13 +55,17 @@ describe('Usage tabs', () => {
     expect(
       screen.getByRole('link', { name: 'Analytics' }).getAttribute('href')
     ).toBe('/usage/analytics');
-    expect(view.container.querySelectorAll('[data-usage-account]').length).toBeGreaterThan(0);
+    expect(
+      view.container.querySelectorAll('[data-usage-account]').length
+    ).toBeGreaterThan(0);
   });
 
   it('keeps the breakdown and its raw-units lens on Analytics', () => {
     const view = render(<AnalyticsClient />);
     expect(
-      screen.getByRole('link', { name: 'Analytics' }).getAttribute('aria-current')
+      screen
+        .getByRole('link', { name: 'Analytics' })
+        .getAttribute('aria-current')
     ).toBe('page');
     expect(view.container.querySelector('[data-usage-account]')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'By agent' }));
@@ -71,7 +90,8 @@ describe('Usage tabs', () => {
 function installBridge(options: {
   phase?: 'starting' | 'ready' | 'paused';
   snapshotRejects?: boolean;
-}): void {
+}) {
+  let changed = () => {};
   const { phase } = options;
   installBridgeDouble({
     consumption: {
@@ -79,7 +99,6 @@ function installBridge(options: {
         if (options.snapshotRejects) {
           throw new Error("No handler registered for 'consumption:snapshot'");
         }
-        const { emptyLiveConsumptionSnapshot } = await import('@exawatt/core');
         return emptyLiveConsumptionSnapshot(Date.now());
       },
       rescan: async () => {},
@@ -95,8 +114,15 @@ function installBridge(options: {
         }
       : {}),
     pty: { list: async () => [], closedSessions: async () => [] },
-    workspace: { load: async () => ({ projects: [] }), onChanged: () => () => {} },
+    workspace: {
+      load: async () => ({ projects: [] }),
+      onChanged: cb => {
+        changed = () => cb({});
+        return () => {};
+      },
+    },
   });
+  return () => changed();
 }
 
 describe('Usage tells the three read states apart', () => {
@@ -120,6 +146,29 @@ describe('Usage tells the three read states apart', () => {
     expect(
       screen.getByText(/nothing on this page was read from this machine/i)
     ).toBeTruthy();
+  });
+
+  it('marks a first failed read and a stale refresh differently, clearing both after recovery', async () => {
+    vi.useFakeTimers();
+    const options = { snapshotRejects: true };
+    const changed = installBridge(options);
+    const view = render(<UsageClient />);
+    const notice = () =>
+      view.container
+        .querySelector('[data-consumption-read]')
+        ?.getAttribute('data-consumption-read');
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(notice()).toBe('retrying');
+    options.snapshotRejects = false;
+    await act(() => vi.advanceTimersByTimeAsync(5_000));
+    expect(notice()).toBeUndefined();
+    options.snapshotRejects = true;
+    changed();
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
+    expect(notice()).toBe('stale');
+    options.snapshotRejects = false;
+    await act(() => vi.advanceTimersByTimeAsync(5_000));
+    expect(notice()).toBeUndefined();
   });
 
   it('shows neither banner once the local read answers', async () => {

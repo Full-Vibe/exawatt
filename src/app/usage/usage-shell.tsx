@@ -68,15 +68,19 @@ export function UsageShell({
           </nav>
         </header>
 
-        {/* Three read states, three presentations (BUG-016): no bridge is
+        {/* Usage read states (BUG-016, BUG-362): no bridge is
             a demo corpus, a bridge whose engine is not running is neither a
-            demo nor a read, and a live read only speaks while partial. */}
+            demo nor a read, and a live read speaks while partial or stale. */}
         {!tenant.live ? (
           <DemoBanner voltaic={tenant.voltaic} />
         ) : tenant.stopped ? (
           <EngineStoppedBanner />
         ) : (
-          <LiveScanNotice scan={tenant.scan} />
+          <LiveScanNotice
+            scan={tenant.scan}
+            stale={tenant.stale}
+            retrying={tenant.retrying}
+          />
         )}
 
         {children}

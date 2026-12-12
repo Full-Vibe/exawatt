@@ -21,6 +21,13 @@
  *   `rescan()` keeps the data itself fresh (debounced and cheap in main by
  *   contract — watermarked incremental passes).
  *
+ * A failed read is not an empty one (BUG-362). A pull needs four reads: the
+ * snapshot and the three fleet records identity joins from. When any of them
+ * fails or goes unanswered the pull fails as a pull: the last view read stays
+ * on screen marked `stale`, and the store tries again with backoff. It never
+ * builds a `ready` view from a list it could not read, which is what used to
+ * strip every Session's name and Project off the page.
+ *
  * SSR/web-safe: without the bridge the store is permanently `unavailable`
  * and the tenant seam falls back to the demo corpus (explicitly bannered).
  *
@@ -42,6 +49,7 @@ import {
   type LiveConsumptionSnapshot,
 } from '@exawatt/core';
 import { extractLocalWorkspaceProjects } from '@/lib/fleet/local-workspace-sessions';
+import { readBridge, type BridgeOutcome } from '@/lib/bridge';
 import type { DemoConsumption } from './demo-source';
 import {
   LIVE_WINDOW_DAYS,
@@ -65,6 +73,9 @@ const DAY_MS = 24 * 3_600_000;
 const REPIN_MS = 60_000;
 const RESCAN_MS = 5 * 60_000;
 const REFETCH_DEBOUNCE_MS = 250;
+/** A failed pull tries again after this long, doubling up to the cap. */
+const RETRY_FIRST_MS = 5_000;
+const RETRY_CAP_MS = 60_000;
 
 export type LiveConsumptionStatus =
   /** No desktop bridge at all — the hosted web app. */
@@ -73,6 +84,8 @@ export type LiveConsumptionStatus =
   | 'pending'
   /** The bridge is here and its engine is not running; nothing was read. */
   | 'paused'
+  /** First read failed without evidence that the engine stopped. */
+  | 'retrying'
   /** A snapshot has been applied. */
   | 'ready';
 
@@ -99,6 +112,12 @@ export interface LiveConsumptionState {
    * change (the fleet re-list) gate on this instead of on every emit.
    */
   revision: number;
+  /**
+   * The newest pull failed or went unanswered, so `view` is the last one
+   * that was read, not the present. False while nothing was ever read: that
+   * is `pending`, `retrying` or `paused`, which already say so.
+   */
+  stale: boolean;
 }
 
 const UNAVAILABLE: LiveConsumptionState = Object.freeze({
@@ -107,6 +126,7 @@ const UNAVAILABLE: LiveConsumptionState = Object.freeze({
   scan: null,
   burnByProviderId: new Map<string, LiveSessionBurn>(),
   revision: -1,
+  stale: false,
 });
 
 function bridge() {
@@ -335,6 +355,8 @@ let listeners = new Set<() => void>();
 let started = false;
 let lastRevision = -1;
 let refetchTimer: ReturnType<typeof setTimeout> | null = null;
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
+let retryDelayMs = RETRY_FIRST_MS;
 let repinTimer: ReturnType<typeof setInterval> | null = null;
 let rescanTimer: ReturnType<typeof setInterval> | null = null;
 let disposers: Array<() => void> = [];
@@ -372,12 +394,75 @@ function buildState(
     scan: liveScanView(inputs.snapshot.scanState),
     burnByProviderId: sessionBurn(view),
     revision: inputs.snapshot.scanState.revision,
+    stale: false,
   };
 }
 
 let pulling = false;
 let pullAgain = false;
 let engineStopped = false;
+
+/** A namespace this build does not carry reads as the empty record it is;
+ *  a namespace that is here and does not answer is a failed read. */
+const answered = <T>(value: T): Promise<BridgeOutcome<T>> =>
+  Promise.resolve({ status: 'answered', value });
+
+/** The four reads one pull is made of, or null when any of them failed. */
+async function pullInputs(
+  api: NonNullable<ReturnType<typeof bridge>>
+): Promise<{
+  snapshot: LiveConsumptionSnapshot;
+  ptys: PtySessionInfo[];
+  closed: ClosedSessionEntry[];
+  layout: unknown;
+} | null> {
+  const pty = window.electron?.pty;
+  const workspace = window.electron?.workspace;
+  const [snapshot, ptys, closed, layout] = await Promise.all([
+    readBridge('usage.snapshot', () =>
+      api.snapshot({ sinceMs: Date.now() - LIVE_WINDOW_DAYS * DAY_MS })
+    ),
+    pty
+      ? readBridge('usage.sessions', () => pty.list())
+      : answered<PtySessionInfo[]>([]),
+    pty
+      ? readBridge('usage.closedSessions', () => pty.closedSessions())
+      : answered<ClosedSessionEntry[]>([]),
+    workspace
+      ? readBridge('usage.layout', () => workspace.load())
+      : answered<unknown>(null),
+  ]);
+  if (
+    snapshot.status !== 'answered' ||
+    ptys.status !== 'answered' ||
+    closed.status !== 'answered' ||
+    layout.status !== 'answered'
+  ) {
+    return null;
+  }
+  return {
+    snapshot: snapshot.value,
+    ptys: ptys.value,
+    closed: closed.value,
+    layout: layout.value,
+  };
+}
+
+/** Freeze the last reading, including its clock. A cold failure is not
+ * evidence that the command engine stopped. Both recover without a push. */
+function pullFailed(): void {
+  if (state?.status === 'ready') {
+    if (!state.stale) setState({ ...state, stale: true });
+  } else if (!engineStopped && state?.status !== 'retrying') {
+    setState(emptyState('retrying'));
+  }
+  if (retryTimer) return;
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    void refetch();
+  }, retryDelayMs);
+  retryDelayMs = Math.min(retryDelayMs * 2, RETRY_CAP_MS);
+}
 
 /**
  * Single-flight, monotonic pulls. Two guards close a real race observed on
@@ -386,6 +471,9 @@ let engineStopped = false;
  * overwrite real samples with the earlier, emptier snapshot.
  * - only one pull runs at a time; a request during flight queues one rerun;
  * - a resolved snapshot older than the applied one is dropped, never applied.
+ *
+ * `pulling` always clears: every read ends at its bridge deadline at the
+ * latest, and `readBridge` never rejects.
  */
 async function refetch(): Promise<void> {
   const api = bridge();
@@ -398,20 +486,18 @@ async function refetch(): Promise<void> {
   try {
     do {
       pullAgain = false;
-      const pty = window.electron?.pty;
-      const workspace = window.electron?.workspace;
-      const [snapshot, ptys, closed, layout] = await Promise.all([
-        api.snapshot({ sinceMs: Date.now() - LIVE_WINDOW_DAYS * DAY_MS }),
-        pty?.list().catch(() => []) ?? Promise.resolve([]),
-        pty?.closedSessions().catch(() => []) ?? Promise.resolve([]),
-        workspace?.load().catch(() => null) ?? Promise.resolve(null),
-      ]);
-      lastRevision = Math.max(lastRevision, snapshot.scanState.revision);
+      const pulled = await pullInputs(api);
+      if (!pulled) {
+        pullFailed();
+        continue;
+      }
+      const { snapshot, ptys, closed, layout } = pulled;
       if (
         cached &&
         snapshot.scanState.revision < cached.snapshot.scanState.revision
       ) {
-        continue; // stale pull — keep the newer applied state
+        if (state?.stale) pullFailed();
+        continue; // an older pull: keep the newer applied state
       }
       const identities = assembleIdentities(snapshot, ptys, closed, layout);
       const projects: LiveProjectRecord[] = extractLocalWorkspaceProjects(
@@ -421,17 +507,18 @@ async function refetch(): Promise<void> {
         name: p.label,
         ...(p.color ? { color: p.color } : {}),
       }));
-      cached = { snapshot, identities, projects };
-      setState(buildState(cached, 'ready'));
+      const next = { snapshot, identities, projects };
+      const applied = buildState(next, 'ready');
+      if (retryTimer) clearTimeout(retryTimer);
+      retryTimer = null;
+      retryDelayMs = RETRY_FIRST_MS;
+      lastRevision = Math.max(lastRevision, snapshot.scanState.revision);
+      cached = next;
+      setState(applied);
     } while (pullAgain);
   } catch {
-    // A failed pull keeps the last honest state; the next revision retries.
-    // With nothing yet read, though, "keep the last state" means sitting in
-    // `pending` forever behind a complete, zeroed page. A bridge that cannot
-    // answer at all has not read anything, whatever killed it (BUG-016): a
-    // command engine that never registered the channel, a scanner that
-    // crashed. Same fact on screen, so the same state.
-    noteEngineStopped();
+    // Building the view threw. Nothing new was applied.
+    pullFailed();
   } finally {
     pulling = false;
   }
@@ -462,18 +549,14 @@ function start(): void {
   if (!api) return;
   started = true;
 
-  // Main reports its own bootstrap. This is the authoritative signal; a failed
-  // pull above is the fallback for an engine that came up and then died.
+  // Only main can confirm the engine is paused.
   const engine = engineBridge();
   if (engine) {
-    void engine
-      .phase()
-      .then(phase => {
-        if (phase === 'paused') noteEngineStopped();
-      })
-      .catch(() => {
-        /* the channel itself is part of what can be dead */
-      });
+    void readBridge('usage.enginePhase', () => engine.phase()).then(phase => {
+      if (phase.status === 'answered' && phase.value === 'paused') {
+        noteEngineStopped();
+      }
+    });
     disposers.push(
       engine.onChanged(phase => {
         if (phase === 'paused') noteEngineStopped();
@@ -494,14 +577,15 @@ function start(): void {
 
   // Fresh "now" between scans: resets tick down and pace stays current.
   repinTimer = setInterval(() => {
-    if (!cached || document.visibilityState !== 'visible') return;
+    if (!cached || state?.stale || document.visibilityState !== 'visible')
+      return;
     setState(buildState(cached, 'ready'));
   }, REPIN_MS);
   // Polite freshness: an incremental watermarked pass is cheap by contract
   // and main debounces; a hidden window does not scan.
   rescanTimer = setInterval(() => {
     if (document.visibilityState !== 'visible') return;
-    void api.rescan();
+    void readBridge('usage.rescan', () => api.rescan());
   }, RESCAN_MS);
 
   void refetch();
@@ -513,6 +597,9 @@ export function resetLiveConsumptionForTests(): void {
   disposers = [];
   if (refetchTimer) clearTimeout(refetchTimer);
   refetchTimer = null;
+  if (retryTimer) clearTimeout(retryTimer);
+  retryTimer = null;
+  retryDelayMs = RETRY_FIRST_MS;
   if (repinTimer) clearInterval(repinTimer);
   repinTimer = null;
   if (rescanTimer) clearInterval(rescanTimer);
@@ -559,17 +646,16 @@ function stopped(): LiveConsumptionState {
  * Spend one banked reset for an account (ENG-008 E17), only ever from the
  * confirm on its card. Main reads the account again before it answers, and
  * the revision bump it causes pulls the restored figures into this store.
+ *
+ * The bridge's own promise, for the caller to run through the bridge owner:
+ * a refusal and a request main never answered are different facts.
  */
-export async function spendAccountReset(
+export function spendAccountReset(
   source: PlanAccountSourceId
 ): Promise<PlanResetOutcome> {
   const api = bridge();
-  if (!api?.useReset) return 'failed';
-  try {
-    return await api.useReset(source);
-  } catch {
-    return 'failed';
-  }
+  if (!api?.useReset) return Promise.resolve('failed');
+  return api.useReset(source);
 }
 
 export function subscribeLiveConsumption(listener: () => void): () => void {

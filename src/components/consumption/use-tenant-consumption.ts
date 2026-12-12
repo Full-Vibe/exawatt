@@ -53,6 +53,12 @@ export interface TenantConsumption {
    * no desktop bridge at all and the demo corpus is the honest answer.
    */
   stopped: boolean;
+  /**
+   * The newest local read failed, so the live view on screen is the last one
+   * that was read (BUG-362). The page says so; it never becomes an empty read.
+   */
+  stale: boolean;
+  retrying: boolean;
 }
 
 export function useTenantConsumption(): TenantConsumption {
@@ -71,7 +77,8 @@ export function useTenantConsumption(): TenantConsumption {
   // the honest answer where no local filesystem exists, never a substitute for
   // one that could not be read. The page says so instead of showing numbers.
   const stopped = live && liveState.status === 'paused';
-  const pending = live && liveState.status === 'pending';
+  const pending =
+    live && (liveState.status === 'pending' || liveState.status === 'retrying');
   const view = useMemo(
     () =>
       voltaic
@@ -88,5 +95,7 @@ export function useTenantConsumption(): TenantConsumption {
     pending,
     stopped,
     scan: live ? liveState.scan : null,
+    stale: live && liveState.stale,
+    retrying: live && liveState.status === 'retrying',
   };
 }

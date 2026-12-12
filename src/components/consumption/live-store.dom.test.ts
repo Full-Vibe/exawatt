@@ -22,6 +22,7 @@ import {
   installBridgeDouble,
   ptySessionInfo,
   removeBridgeDouble,
+  unansweredBridgeCall,
 } from '@/test-support/desktop-bridge-double';
 import type {
   ClosedSessionEntry,
@@ -149,6 +150,7 @@ function installFakeBridge(snapshot: LiveConsumptionSnapshot): FakeBridge {
 afterEach(() => {
   resetLiveConsumptionForTests();
   removeBridgeDouble();
+  vi.useRealTimers();
 });
 
 describe('live store', () => {
@@ -278,33 +280,49 @@ describe('a command engine that is not running', () => {
     off();
   });
 
-  it('is `paused` when the bridge cannot answer at all, whatever killed it', async () => {
+  it('retries without blaming the engine when the bridge cannot answer', async () => {
     // No engine channel: an older main, or a scanner that died after boot.
     // The fact on screen is identical, so the state is identical.
     installStoppedBridge({ snapshotRejects: true });
     const off = subscribeLiveConsumption(() => {});
-    await vi.waitFor(() => expect(getLiveConsumption().status).toBe('paused'));
+    await vi.waitFor(() =>
+      expect(getLiveConsumption().status).toBe('retrying')
+    );
     off();
   });
 
-  it('leaves a read that succeeded alone when the engine stops afterwards', async () => {
-    installStoppedBridge({ phase: 'ready' });
-    const off = subscribeLiveConsumption(() => {});
-    await vi.waitFor(() => expect(getLiveConsumption().status).toBe('ready'));
-    // the engine dies; the pull now fails
-    (
-      window as unknown as {
-        electron: { consumption: { snapshot: () => Promise<unknown> } };
-      }
-    ).electron.consumption.snapshot = async () => {
-      throw new Error('engine gone');
-    };
-    await new Promise(resolve => setTimeout(resolve, 50));
-    // numbers that were genuinely read keep their state and their own age
-    expect(getLiveConsumption().status).toBe('ready');
-    expect(getLiveConsumption().revision).toBe(1);
-    off();
-  });
+  it.each(['list', 'closedSessions', 'load', 'snapshot'] as const)(
+    'freezes the last joined view while %s fails, then recovers without a push',
+    async method => {
+      vi.useFakeTimers();
+      const fake = installFakeBridge(readySnapshot());
+      const off = subscribeLiveConsumption(() => {});
+      await vi.advanceTimersByTimeAsync(0);
+      const first = getLiveConsumption();
+      expect(first.status).toBe('ready');
+      const { workspace, pty, consumption } = window.electron!;
+      const down = async (): Promise<never> => {
+        throw new Error('offline');
+      };
+      const broken =
+        method === 'load'
+          ? vi
+              .spyOn(workspace, 'load')
+              .mockImplementation(unansweredBridgeCall('workspace:load', 100))
+          : method === 'snapshot'
+            ? vi.spyOn(consumption, 'snapshot').mockImplementation(down)
+            : vi.spyOn(pty, method).mockImplementation(down);
+      fake.pushUpdate({ revision: 2, scanState: readySnapshot().scanState });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(getLiveConsumption().view).toBe(first.view);
+      expect(getLiveConsumption().stale).toBe(true);
+      broken.mockRestore();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(getLiveConsumption().stale).toBe(false);
+      expect(getLiveConsumption().status).toBe('ready');
+      off();
+    }
+  );
 
   it('stays `unavailable` with no bridge — the demo corpus is honest there', () => {
     expect(getLiveConsumption().status).toBe('unavailable');

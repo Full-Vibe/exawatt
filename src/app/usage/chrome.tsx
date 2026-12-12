@@ -107,7 +107,10 @@ export function Caption({
   className?: string;
 }) {
   return (
-    <span className={`text-chrome-meta ${className}`} style={{ color: CHROME.textDim }}>
+    <span
+      className={`text-chrome-meta ${className}`}
+      style={{ color: CHROME.textDim }}
+    >
       {children}
     </span>
   );
@@ -171,10 +174,35 @@ export function Band({
  * The live read's only chrome: one quiet line while the first scan runs
  * (with its progress) or while the corpus is a partial read; nothing at all
  * once the read is complete — the numbers then speak for themselves. The
- * freshness fact (`read Xm ago`) lives in the page footer.
+ * freshness fact (`read Xm ago`) lives in the page footer. A read that
+ * failed after an earlier one worked says the page is the earlier one.
  */
-export function LiveScanNotice({ scan }: { scan: LiveScanView | null }) {
+export function LiveScanNotice({
+  scan,
+  stale,
+  retrying,
+}: {
+  scan: LiveScanView | null;
+  /** The newest read failed: what is on screen is the last one that worked. */
+  stale: boolean;
+  retrying: boolean;
+}) {
   if (!scan) return null;
+  if (stale || retrying) {
+    return (
+      <div
+        className="px-0.5"
+        role="status"
+        data-consumption-read={stale ? 'stale' : 'retrying'}
+      >
+        <Caption>
+          {stale
+            ? 'Showing the last read · retrying'
+            : 'Retrying the first usage read…'}
+        </Caption>
+      </div>
+    );
+  }
   if (scan.phase === 'first-scan') {
     const p = scan.progress;
     return (
