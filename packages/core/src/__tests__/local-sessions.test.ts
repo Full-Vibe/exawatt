@@ -500,6 +500,43 @@ describe('LocalSessionsTransport', () => {
     expect(result.blockerInfo).toBeUndefined();
   });
 
+  it('coalesces repeated activity and polls without starving a slow read or clearing it on failure', async () => {
+    let release!: (value: LocalSessionSnapshot[]) => void;
+    const list = vi
+      .fn<LocalSessionsSource['list']>()
+      .mockImplementationOnce(
+        () =>
+          new Promise(resolve => {
+            release = resolve;
+          })
+      )
+      .mockResolvedValueOnce(null)
+      .mockResolvedValue([]);
+    source.list = list;
+    transport.start();
+    dataHandler?.({ id: 'pty-1' });
+    dataHandler?.({ id: 'pty-1' });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(list).toHaveBeenCalledTimes(1);
+    release(sessions);
+    await flush();
+    expect(manager.getAgent('pty-1')).toBeDefined();
+    expect(list).toHaveBeenCalledTimes(2);
+    await transport.refresh();
+    expect(manager.getAgent('pty-1')).toBeUndefined();
+  });
+
+  it('releases the poll after a source rejection and reports the failure', async () => {
+    source.onListFailure = vi.fn();
+    const error = new Error('failed');
+    vi.spyOn(source, 'list').mockRejectedValueOnce(error);
+    transport.start();
+    await flush();
+    expect(source.onListFailure).toHaveBeenCalledWith(error);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(manager.getAgent('pty-1')).toBeDefined();
+  });
+
   it('ignores an older reconciliation that completes after a manual refresh', async () => {
     const pending: Array<(value: LocalSessionSnapshot[]) => void> = [];
     source.list = () =>

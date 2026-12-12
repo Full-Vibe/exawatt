@@ -49,7 +49,7 @@ function failureMessage(error: unknown): string {
  * through the render-error door, whose allowance real render errors need.
  * It carries only the label, as a rejection can include user input.
  */
-function reportFailure(label: string): void {
+export function reportFailure(label: string): void {
   if (typeof window === 'undefined') return;
   try {
     void window.electron?.app

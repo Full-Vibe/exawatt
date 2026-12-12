@@ -38,6 +38,8 @@ import {
   getLiveConsumption,
   subscribeLiveConsumption,
 } from '@/components/consumption/live-store';
+import { reportFailure, readBridge, readRetry } from '@/lib/bridge';
+import { createLatestRequest } from '@/hooks/use-latest-request';
 import { useOptionalWorkspaceTenancy } from '@/lib/tenancy/tenancy-provider';
 import { DEMO_WORKSPACE_ID } from '@/lib/tenancy/workspace-scope';
 import type { RemoteAgentView } from '@exawatt/core/desktop-bridge';
@@ -279,19 +281,34 @@ export function FleetProvider({
           setConnectionStatus('connected');
 
           const workspace = window.electron?.workspace;
+          const catalogReads = createLatestRequest();
           const localTransport = new LocalSessionsTransport({
             list: async () => {
-              const [live, layout, names] = await Promise.all([
-                pty.list(),
-                workspace?.load() ?? Promise.resolve(null),
-                pty.agentNames?.().catch(() => []) ?? Promise.resolve([]),
+              const ticket = catalogReads.begin();
+              const [sessions, workspaceRead, agents] = await Promise.all([
+                readBridge('fleet.sessions', () => pty.list()),
+                workspace
+                  ? readBridge('fleet.layout', () => workspace.load())
+                  : null,
+                pty.agentNames
+                  ? readBridge('fleet.agentNames', () => pty.agentNames())
+                  : null,
               ]);
-              if (mounted) {
-                const next = extractLocalWorkspaceProjects(layout);
-                setProjects(current =>
-                  sameProjectCatalog(current, next) ? current : next
-                );
-              }
+              if (
+                !mounted ||
+                !ticket.current ||
+                sessions.status !== 'answered' ||
+                (workspaceRead && workspaceRead.status !== 'answered') ||
+                (agents && agents.status !== 'answered')
+              )
+                return null;
+              const live = sessions.value;
+              const layout = workspaceRead?.value ?? null;
+              const names = agents?.value ?? [];
+              const next = extractLocalWorkspaceProjects(layout);
+              setProjects(current =>
+                sameProjectCatalog(current, next) ? current : next
+              );
               // Live measured burn joins by each Session's captured provider
               // identity (ENG-008 E5) — the burn lens reads the same
               // AgentMetrics fields the Demo transport fills. Absent stays
@@ -309,6 +326,7 @@ export function FleetProvider({
                 getLiveConsumption().burnByProviderId
               );
             },
+            onListFailure: () => reportFailure('fleet.buildRoster'),
             onData: pty.onData,
             onExit: pty.onExit,
           });
@@ -424,21 +442,23 @@ export function FleetProvider({
         : undefined;
     if (!sources) return;
 
-    let mounted = true;
+    const reads = createLatestRequest();
+    const retry = readRetry();
     // Ids this effect put into the fleet, so it removes exactly its own.
     let placed: string[] = [];
 
     const sync = async () => {
-      let remote: RemoteAgentView[];
-      try {
-        remote = await sources.agents();
-      } catch {
-        // A failed read is not evidence about the coworkers. Keep the
-        // last-known roster; freshness is what tells the operator the truth.
+      const ticket = reads.begin();
+      const result = await readBridge('fleet.remoteAgents', () =>
+        sources.agents()
+      );
+      if (!ticket.current) return;
+      if (result.status !== 'answered') {
+        retry.schedule(() => void sync());
         return;
       }
-      if (!mounted) return;
-      const next = remote.map(remoteAgentToExawattAgent);
+      retry.reset();
+      const next = result.value.map(remoteAgentToExawattAgent);
       for (const agent of next) manager.upsertAgent(agent);
       const live = new Set(next.map(agent => agent.id));
       for (const id of placed) if (!live.has(id)) manager.removeAgent(id);
@@ -454,7 +474,8 @@ export function FleetProvider({
     });
 
     return () => {
-      mounted = false;
+      reads.invalidate();
+      retry.reset();
       off?.();
       for (const id of placed) manager.removeAgent(id);
       placed = [];

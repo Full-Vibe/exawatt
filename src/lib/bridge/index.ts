@@ -5,7 +5,12 @@
  * disabled while its call is pending. Each is documented where it is
  * defined, with one example.
  */
-export { callBridge, readBridge, type BridgeOutcome } from './call-bridge';
+export {
+  callBridge,
+  readBridge,
+  reportFailure,
+  type BridgeOutcome,
+} from './call-bridge';
 export {
   usePendingAction,
   type PendingActionOutcome,

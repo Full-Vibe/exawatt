@@ -93,7 +93,10 @@ export interface LocalSessionSnapshot {
 }
 
 export interface LocalSessionsSource {
-  list(): Promise<LocalSessionSnapshot[]>;
+  /** A failed read keeps the last roster. An empty array clears it. */
+  list(): Promise<LocalSessionSnapshot[] | null>;
+  /** The source owns diagnostics for failures outside its normal result. */
+  onListFailure?(cause: unknown): void;
   /** fires on session output — the activity signal */
   onData(handler: (payload: { id: string }) => void): () => void;
   onExit(
@@ -249,6 +252,8 @@ export class LocalSessionsTransport {
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private running = false;
   private syncSequence = 0;
+  private reading = false;
+  private readAgain = false;
 
   constructor(
     private readonly source: LocalSessionsSource,
@@ -274,7 +279,7 @@ export class LocalSessionsTransport {
     // exits re-list immediately so 'complete'/'error' lands without waiting
     // for the next poll
     this.unsubs.push(this.source.onExit(() => void this.sync()));
-    this.pollTimer = setInterval(() => void this.sync(), this.opts.pollMs);
+    this.pollTimer = setInterval(() => this.poll(), this.opts.pollMs);
   }
 
   /** Reconcile immediately after authoritative workspace metadata changes. */
@@ -284,6 +289,8 @@ export class LocalSessionsTransport {
 
   stop(): void {
     this.running = false;
+    this.syncSequence++;
+    this.reading = this.readAgain = false;
     for (const off of this.unsubs.splice(0)) off();
     if (this.pollTimer) clearInterval(this.pollTimer);
     this.pollTimer = null;
@@ -294,8 +301,8 @@ export class LocalSessionsTransport {
   private onActivity(id: string): void {
     this.lastActivity.set(id, this.now());
     if (!this.known.has(id)) {
-      // a session we haven't listed yet (fresh ignite) — reconcile now
-      void this.sync();
+      // Output from an unlisted Session can arrive faster than list replies.
+      this.poll();
       return;
     }
     // output arrives in bursts (60+/s) — coalesce to one upsert per window
@@ -312,11 +319,29 @@ export class LocalSessionsTransport {
     }
   }
 
+  /** A slow read must still commit even if a poll or new Session's output
+   * arrived meanwhile. Keep a single trailing poll. Explicit metadata
+   * refreshes and exits still supersede an older read immediately. */
+  private poll(): void {
+    if (this.reading) this.readAgain = true;
+    else void this.sync();
+  }
+
   private async sync(): Promise<void> {
     if (!this.running) return;
     const sequence = ++this.syncSequence;
-    const list = await this.source.list();
+    this.reading = true;
+    this.readAgain = false;
+    let list: LocalSessionSnapshot[] | null = null;
+    try {
+      list = await this.source.list();
+    } catch (cause) {
+      this.source.onListFailure?.(cause);
+    }
     if (!this.running || sequence !== this.syncSequence) return;
+    this.reading = false;
+    if (this.readAgain) void this.sync();
+    if (!list) return;
     const seen = new Set<string>();
     for (const s of list) {
       seen.add(s.id);

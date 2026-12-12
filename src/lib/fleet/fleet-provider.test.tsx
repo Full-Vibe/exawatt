@@ -358,6 +358,59 @@ describe('FleetProvider — remote coworkers beside local Agents', () => {
     expect(screen.getByTestId('agent-local-1')).toBeInTheDocument();
   });
 
+  it('does not let an earlier source read remove a newer roster', async () => {
+    let release!: (value: RemoteAgentView[]) => void;
+    const first = new Promise<RemoteAgentView[]>(resolve => {
+      release = resolve;
+    });
+    const agents = vi
+      .fn()
+      .mockReturnValueOnce(first)
+      .mockResolvedValue([remoteAgent()]);
+    const bridge = installBridge({ agents });
+    render(
+      <FleetProvider>
+        <Probe />
+      </FleetProvider>
+    );
+    await act(async () => {
+      bridge.emit({
+        sourceId: 'alpha',
+        phase: 'reconnecting',
+        snapshotRevision: 1,
+        connection: remoteAgent().connection,
+      });
+    });
+    expect(screen.getByTestId('agent-remote-abc123')).toBeInTheDocument();
+    await act(async () => release([]));
+    expect(screen.getByTestId('agent-remote-abc123')).toBeInTheDocument();
+  });
+
+  it('preserves local Sessions across failed reads and accepts an empty recovery', async () => {
+    vi.useFakeTimers();
+    try {
+      const options = { sessions: [localSession('local-1')] };
+      installBridge(options);
+      render(
+        <FleetProvider>
+          <Probe />
+        </FleetProvider>
+      );
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      const list = vi
+        .spyOn(window.electron!.pty, 'list')
+        .mockRejectedValueOnce(new Error('offline'));
+      options.sessions = [];
+      await act(() => vi.advanceTimersByTimeAsync(5_000));
+      expect(list).toHaveBeenCalledOnce();
+      expect(screen.getByTestId('agent-local-1')).toBeInTheDocument();
+      await act(() => vi.advanceTimersByTimeAsync(5_000));
+      expect(screen.queryByTestId('agent-local-1')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps the local fleet when the source read fails', async () => {
     installBridge({
       sessions: [localSession('local-1')],
@@ -396,9 +449,9 @@ describe('Demo frame subscriptions', () => {
   it('publishes frames only to subscribers and detaches the source on unmount', async () => {
     removeBridgeDouble();
     const { DemoWorkspaceTransport } = await import('@exawatt/core');
-    type Frame = NonNullable<ReturnType<
-      InstanceType<typeof DemoWorkspaceTransport>['frame']
-    >>;
+    type Frame = NonNullable<
+      ReturnType<InstanceType<typeof DemoWorkspaceTransport>['frame']>
+    >;
     let publish: ((frame: Frame) => void) | undefined;
     const unsubscribe = vi.fn();
     vi.spyOn(DemoWorkspaceTransport.prototype, 'onFrame').mockImplementation(
