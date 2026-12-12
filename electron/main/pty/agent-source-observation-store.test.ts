@@ -79,6 +79,22 @@ afterEach(async () => {
 const makeStore = () => new AgentSourceObservationStore(() => directory);
 
 describe('AgentSourceObservationStore', () => {
+  it('defers writes while the saved file cannot be read and persists on recovery', async () => {
+    const target = path.join(directory, 'agent-source-observations.json');
+    const bytes = '{"schemaVersion":1}';
+    fs.writeFileSync(target, bytes);
+    fs.chmodSync(target, 0);
+    const cache = makeStore();
+    try {
+      await cache.remember(FISH, snapshot('claude'));
+    } finally {
+      fs.chmodSync(target, 0o600);
+    }
+    expect(fs.readFileSync(target, 'utf8')).toBe(bytes);
+    await cache.read(FISH);
+    expect((await makeStore().read(FISH)).has('claude')).toBe(true);
+  });
+
   it('remembers a complete live observation and serves it back for the same shell', async () => {
     const store = makeStore();
     await store.remember(FISH, snapshot('claude'));
@@ -158,7 +174,11 @@ describe('evictObservationRows (decision 0039 bound)', () => {
     const file = {
       schemaVersion: 1,
       rows: {
-        claude: { shell: FISH, observedAt: 1_000, snapshot: snapshot('claude') },
+        claude: {
+          shell: FISH,
+          observedAt: 1_000,
+          snapshot: snapshot('claude'),
+        },
         codex: {
           shell: FISH,
           observedAt: 1_000 + OBSERVATION_MAX_AGE_MS + 1,
@@ -225,7 +245,10 @@ describe('a future-dated observation (decision 0039 future tolerance)', () => {
         path.join(directory, 'agent-source-observations.json'),
         JSON.stringify(file({ claude: WALL + ahead }))
       );
-      const store = new AgentSourceObservationStore(() => directory, () => WALL);
+      const store = new AgentSourceObservationStore(
+        () => directory,
+        () => WALL
+      );
       await store.remember(
         FISH,
         snapshot('claude', { observedAt: WALL, state: 'not-installed' })

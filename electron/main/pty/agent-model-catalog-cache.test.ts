@@ -73,6 +73,22 @@ const makeCache = () =>
 const KEY = catalogCacheKey('claude', '/repo', '/bin/fish');
 
 describe('AgentModelCatalogCache', () => {
+  it('defers writes while the saved file cannot be read and persists on recovery', async () => {
+    const target = path.join(directory, 'agent-model-catalogs.json');
+    const bytes = '{"schemaVersion":1}';
+    fs.writeFileSync(target, bytes);
+    fs.chmodSync(target, 0);
+    const cache = makeCache();
+    try {
+      await cache.write(KEY, '/repo', catalog());
+    } finally {
+      fs.chmodSync(target, 0o600);
+    }
+    expect(fs.readFileSync(target, 'utf8')).toBe(bytes);
+    await cache.read(KEY);
+    expect(await makeCache().read(KEY)).not.toBeNull();
+  });
+
   it('returns nothing before anything is written', async () => {
     await expect(makeCache().read(KEY)).resolves.toBeNull();
   });

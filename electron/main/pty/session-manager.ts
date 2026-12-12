@@ -2188,9 +2188,9 @@ export class PtySessionManager extends EventEmitter {
   ): Promise<ReconciledResumeIdentity[]> {
     // Retries a read that failed at launch, so a file that became readable
     // is not repaired over.
-    await this.identities?.initialize();
+    const saved = await this.identities?.readForReconciliation();
     const durable = new Map(
-      (this.identities?.list() ?? []).map(record => [
+      (saved ?? []).map(record => [
         record.durableSessionId,
         record,
       ])

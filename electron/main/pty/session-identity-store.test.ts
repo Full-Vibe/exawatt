@@ -89,6 +89,7 @@ describe('SessionIdentityStore persistence failures (BUG-247)', () => {
       const store = new SessionIdentityStore(file);
       await store.initialize();
       expect(store.list()).toEqual([]);
+      await expect(store.readForReconciliation()).rejects.toThrow();
       await store.remember(identity('added', 'provider-added'));
       await store.delete('deleted');
       await store.flush();

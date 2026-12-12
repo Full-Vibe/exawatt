@@ -115,6 +115,14 @@ export class SessionRecordStore<R extends SessionKeyedRecord> {
     }
   }
 
+  /** Inference must not treat an inaccessible durable index as empty. */
+  async readForReconciliation(): Promise<R[]> {
+    await this.initialize();
+    if (this.unreadable)
+      throw new Error(`Could not read ${this.options.label}`);
+    return this.list();
+  }
+
   list(): R[] {
     return [...this.records.values()];
   }
