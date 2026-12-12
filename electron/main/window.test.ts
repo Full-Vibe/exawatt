@@ -102,7 +102,9 @@ function harness(overrides: Partial<MainWindowDependencies> = {}) {
     openDevTools: false,
     position: () => undefined,
     isWorkspaceTarget: target => target.startsWith('http://127.0.0.1:23456/'),
-    openExternal: url => external.push(url),
+    openExternal: async url => {
+      external.push(url);
+    },
     promoteToRegularApp: () => log.push('promote'),
     activateApp: () => log.push('activate'),
     onNavigationReset: () => log.push('menu-reset'),
@@ -239,6 +241,26 @@ describe('createMainWindowController', () => {
     let granted: boolean | null = null;
     contents.permissionHandler!(contents, 'media', ok => (granted = ok));
     expect(granted).toBe(false);
+  });
+
+  it('keeps failed browser launches out of the app and records neither the URL nor the error text', async () => {
+    const url = 'https://example.org/?code=private';
+    const { controller, windows, records } = harness({
+      openExternal: async target => {
+        throw new Error(`Could not open ${target}`);
+      },
+    });
+    controller.open(WORKSPACE, appearance);
+    const contents = windows[0].webContents;
+    const preventDefault = vi.fn();
+    contents.emit('will-navigate', { preventDefault }, url);
+    expect(preventDefault).toHaveBeenCalledOnce();
+    expect(contents.windowOpenHandler!({ url })).toEqual({ action: 'deny' });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(records).toEqual([
+      { event: 'window.open-external-failed', source: 'navigation' },
+      { event: 'window.open-external-failed', source: 'new-window' },
+    ]);
   });
 
   it('drops checkpoint ownership and menu truth at every document boundary', () => {

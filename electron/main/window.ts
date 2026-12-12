@@ -152,7 +152,7 @@ export interface MainWindowDependencies {
   openDevTools: boolean;
   position: () => { x: number; y: number } | undefined;
   isWorkspaceTarget: (target: string) => boolean;
-  openExternal: (url: string) => unknown;
+  openExternal: (url: string) => Promise<void>;
   /** An inactive launch the operator clicks becomes a normal app. */
   promoteToRegularApp: () => void;
   /** Makes Exawatt the active app, for a launch the operator asked for. */
@@ -182,7 +182,7 @@ export interface MainWindowDependencies {
   onLoadStalled: (details: { waitedMs: number; workspace: boolean }) => void;
   /** The launch screen's Try Again. */
   onStartupRetry: () => void;
-  /** main.jsonl: why a launch screen's wait ended without its commit. */
+  /** main.jsonl: failed navigations and external browser launches. */
   record: DiagnosticRecorder;
 }
 
@@ -214,6 +214,19 @@ export function createMainWindowController(
   /** Settles when the window's opening navigation is over, however it ends. */
   let opening: Promise<void> = Promise.resolve();
   const resetMenuAvailability = () => deps.onNavigationReset();
+
+  async function openExternal(
+    url: string,
+    source: 'navigation' | 'new-window'
+  ) {
+    if (!url.startsWith('https://')) return;
+    try {
+      await deps.openExternal(url);
+    } catch {
+      // Shell errors can include the full URL, including private tokens.
+      deps.record('window.open-external-failed', { source });
+    }
+  }
 
   function createWindow(
     initialUrl: string,
@@ -380,7 +393,7 @@ export function createMainWindowController(
     win.webContents.on('will-navigate', (event, target) => {
       if (!deps.isWorkspaceTarget(target)) {
         event.preventDefault();
-        if (target.startsWith('https://')) void deps.openExternal(target);
+        void openExternal(target, 'navigation');
       }
     });
     win.webContents.on('will-attach-webview', event => event.preventDefault());
@@ -400,9 +413,7 @@ export function createMainWindowController(
 
     // Open external links in default browser
     win.webContents.setWindowOpenHandler(({ url }) => {
-      if (url.startsWith('https://')) {
-        deps.openExternal(url);
-      }
+      void openExternal(url, 'new-window');
       return { action: 'deny' };
     });
 
