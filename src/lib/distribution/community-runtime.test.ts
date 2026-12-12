@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
+import { AuthSessionMissingError } from '@supabase/supabase-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetResolvedDistributionForTest } from './resolved';
 
@@ -73,8 +74,8 @@ const ENTRYPOINTS: Record<string, Disposition> = {
  * The same census for the company overlay (ENG-030 WP3). These entrypoints are
  * hosted implementations: they exist in an `official-web` composition and in no
  * other. The dispositions are unchanged by the move — a token-authenticated
- * service route is already nullable at its own seam (`authenticatedSupabase`
- * returns null), so an absent capability is 401, never a throw — and stating
+ * service route already refuses at its own seam (`authenticateBearer`
+ * returns rejected), so an absent capability is 401, never a throw — and stating
  * them here is what keeps "the overlay is where hosted code lives" checkable
  * from the public side of the boundary.
  */
@@ -190,7 +191,12 @@ vi.mock('next/headers', () => ({
 }));
 
 const exchangeCodeForSession = vi.fn(async () => ({ error: null }));
-const getUser = vi.fn(async () => ({ data: { user: null } }));
+// What supabase-js answers when no session cookie is present: an error with
+// a 4xx status, never a bare `{ user: null }`.
+const getUser = vi.fn(async () => ({
+  data: { user: null },
+  error: new AuthSessionMissingError(),
+}));
 vi.mock('@supabase/ssr', () => ({
   createServerClient: () => ({
     auth: { getUser, exchangeCodeForSession, signOut: vi.fn() },

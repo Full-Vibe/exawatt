@@ -15,6 +15,10 @@ const { createClient, distribution, from, select, eq, maybeSingle } =
     maybeSingle: vi.fn(),
   }));
 
+// Run each read cold. Next caches successful values only.
+vi.mock('next/cache', () => ({
+  unstable_cache: (read: () => unknown) => read,
+}));
 vi.mock('@supabase/supabase-js', () => ({ createClient }));
 vi.mock('@/lib/distribution/resolved', () => ({
   resolvedDistribution: () => distribution,
@@ -108,6 +112,7 @@ describe('public homepage copy read', () => {
       expect(await readPublishedHomepageCopy()).toEqual({
         document: HOMEPAGE_COPY_BASELINE,
         publicationId: null,
+        unavailable: true,
       });
       expect(log).toHaveBeenCalled();
     } finally {

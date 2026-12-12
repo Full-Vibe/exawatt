@@ -90,7 +90,7 @@ const DECLARED_CONSTRUCTOR_SITES: Record<string, string> = {
   // The one server-side account seam a request-time path may use (BUG-044).
   'src/lib/supabase/server.ts': 'createOptionalServerClient(contract)',
   // Bearer-token service routes. Null capability answers 401, never a throw.
-  'src/lib/server/authenticated-supabase.ts': 'authenticatedSupabase(token)',
+  'src/lib/server/authenticated-supabase.ts': 'authenticateBearer(token)',
   // The public arena's anonymous reads (incident `0017`).
   'src/lib/operator-stats/public.ts': 'publicClient() via the read helpers',
   // Homepage copy reads a public singleton only with a configured account;
@@ -148,7 +148,7 @@ function walkShipped(): string[] {
         continue;
       }
       if (!/\.tsx?$/.test(entry)) continue;
-      if (/\.(test|spec)\.tsx?$/.test(entry)) continue;
+      if (/\.(test|spec|test-support)\.tsx?$/.test(entry)) continue;
       if (/\.d\.ts$/.test(entry)) continue;
       found.push(path.relative(REPO_ROOT, child));
     }
@@ -303,10 +303,13 @@ describe('absence: every declared seam answers under the community contract', ()
     await expect(seam.accountServerClient()).resolves.toBeNull();
   });
 
-  it('bearer-token service seam: authenticatedSupabase', async () => {
-    const { authenticatedSupabase } =
+  it('bearer-token service seam: authenticateBearer', async () => {
+    const { authenticateBearer } =
       await import('@/lib/server/authenticated-supabase');
-    await expect(authenticatedSupabase('any-token')).resolves.toBeNull();
+    await expect(authenticateBearer('any-token')).resolves.toEqual({
+      status: 'rejected',
+      reason: 'no-account-service',
+    });
   });
 
   it('service-role seam: it is not in the public tree at all (WP3)', () => {
