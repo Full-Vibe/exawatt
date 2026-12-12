@@ -264,7 +264,7 @@ describe('the census recognises a process start by shape', () => {
     expect(
       read(`
         execFile(file, args, { timeout: 5000 }, done);
-        await execFileAsync('git', ['status'], { cwd, timeout });
+        await execFileAsync('fixture-tool', ['status'], { cwd, timeout });
         spawnProcess('ssh', args, { stdio: 'ignore', timeout: 1000 });
         child_process.exec('ls', { timeout: 1 });
       `).timeouts.map(site => site.what)
@@ -274,7 +274,7 @@ describe('the census recognises a process start by shape', () => {
   it('ignores a bound that is not Node’s, and calls that start nothing', () => {
     expect(
       read(`
-        runCommand('git', args, { label: 'git.log', timeoutMs: 5000, maxBuffer });
+        runCommand('fixture-tool', args, { label: 'fixture.log', timeoutMs: 5000, maxBuffer });
         socket.setTimeout(5000);
         fetch(url, { timeout: 5000 });
         spawn(file, args, { cwd, detached: true });
