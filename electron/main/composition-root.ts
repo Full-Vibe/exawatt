@@ -58,7 +58,10 @@ import {
   openMainDiagnostics,
   watchProcessDeaths,
 } from './main-diagnostics';
-import { boundDiagnosticRecorderPerFamily } from './diagnostics-log';
+import {
+  boundDiagnosticRecorderPerFamily,
+  flushDiagnostics,
+} from './diagnostics-log';
 import { createMenuController } from './menu-controller';
 import {
   createRendererRecovery,
@@ -142,6 +145,7 @@ if (!isDev) assertPackagedRendererComposition(process.resourcesPath, buildInfo);
 
 const runtime = new CommandRuntime();
 const mainDiagnostics = openMainDiagnostics(userDataPath());
+app.once('will-quit', flushDiagnostics);
 /** Every native dialog, the renderer's and main's own, takes turns here. */
 const nativeDialogs = createNativeDialogBroker<BrowserWindow>({
   platform: process.platform,

@@ -8,6 +8,7 @@ import {
   boundDiagnosticRecorderPerFamily,
   createDiagnosticsLog,
   diagnosticsLogHealth,
+  flushDiagnostics,
   noopDiagnosticRecorder,
   type DiagnosticsLogHealth,
 } from './diagnostics-log';
@@ -24,6 +25,7 @@ beforeEach(() => {
   vi.setSystemTime(new Date('2026-12-09T12:00:00.000Z'));
 });
 afterEach(() => {
+  flushDiagnostics();
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
@@ -45,11 +47,11 @@ describe('boundDiagnosticRecorder', () => {
     record('x', { n: 3 });
     record('x', { n: 4 });
     record('y', { n: 5 });
-    expect(out.events()).toEqual(['x', 'x']);
+    expect(out.events()).toEqual(['x', 'x', 'x.suppressing']);
 
     vi.advanceTimersByTime(MINUTE);
 
-    expect(out.lines.slice(2)).toEqual([
+    expect(summaries(out)).toEqual([
       {
         event: 'x.suppressed',
         fields: {
@@ -63,7 +65,7 @@ describe('boundDiagnosticRecorder', () => {
     ]);
     // Nothing more is written about that stretch, however long we wait.
     vi.advanceTimersByTime(DAY);
-    expect(out.lines).toHaveLength(3);
+    expect(summaries(out)).toHaveLength(1);
   });
 
   it('writes the summary before the record that ends the stretch, and only once', () => {
@@ -86,6 +88,10 @@ describe('boundDiagnosticRecorder', () => {
     expect(out.lines).toEqual([
       { event: 'x', fields: { n: 1 } },
       {
+        event: 'source.suppressing',
+        fields: { firstEvent: 'x', window: 'minute', limit: 1 },
+      },
+      {
         event: 'source.suppressed',
         fields: {
           suppressed: 1,
@@ -98,7 +104,7 @@ describe('boundDiagnosticRecorder', () => {
       { event: 'x', fields: { n: 3 } },
     ]);
     vi.advanceTimersByTime(DAY);
-    expect(out.lines).toHaveLength(3);
+    expect(summaries(out)).toHaveLength(1);
   });
 
   it('refills every window: the minute, the hour and the day', () => {
@@ -130,7 +136,7 @@ describe('boundDiagnosticRecorder', () => {
     expect(written()).toBe(5);
   });
 
-  it('tells a spent hour after one minute, then the rest when the hour refills', () => {
+  it('announces a hold immediately, then flushes its count once on quit', () => {
     const out = recordingDiagnostics();
     const record = boundDiagnosticRecorder(out.record, {
       perMinute: 10,
@@ -140,39 +146,99 @@ describe('boundDiagnosticRecorder', () => {
     record('x');
     record('x');
     record('x');
+    expect(out.events()).toEqual(['x', 'x', 'x.suppressing']);
+    vi.advanceTimersByTime(SECOND);
     record('x');
-
-    // An app force-quit here must not leave a log that reads as if the
-    // storm had stopped: the count so far is on disk within a minute.
-    vi.advanceTimersByTime(MINUTE);
+    flushDiagnostics();
+    flushDiagnostics();
+    vi.advanceTimersByTime(DAY);
     expect(summaries(out)).toEqual([
       {
         event: 'x.suppressed',
         fields: {
           suppressed: 2,
-          overMs: MINUTE,
+          overMs: SECOND,
           window: 'hour',
           limit: 2,
-          reopensInMs: 59 * MINUTE,
           events: { x: 2 },
         },
       },
     ]);
+  });
 
-    for (let minute = 0; minute < 30; minute += 1) {
-      vi.advanceTimersByTime(MINUTE);
-      record('x');
-    }
-    expect(summaries(out)).toHaveLength(1);
-
-    vi.advanceTimersByTime(HOUR);
-    expect(summaries(out)).toHaveLength(2);
-    expect(summaries(out)[1].fields).toMatchObject({
-      suppressed: 30,
-      window: 'hour',
-      limit: 2,
+  it('expires spent windows and the repeat identity when the clock moves back', () => {
+    const out = recordingDiagnostics();
+    const record = boundDiagnosticRecorder(out.record, {
+      perMinute: 1,
+      perHour: 1,
+      perDay: 1,
+      countRepeats: true,
     });
-    expect(summaries(out)[1].fields).not.toHaveProperty('reopensInMs');
+    record('x');
+    record('x');
+    vi.setSystemTime(new Date('2026-12-08T12:00:00.000Z'));
+    record('x');
+    expect(out.events()).toEqual(['x', 'x.suppressing', 'x.suppressed', 'x']);
+    expect(summaries(out)[0].fields).toMatchObject({
+      suppressed: 1,
+      overMs: 0,
+    });
+  });
+
+  it('does not inspect fields when a record is over budget', () => {
+    const out = recordingDiagnostics();
+    const record = boundDiagnosticRecorder(out.record, {
+      perMinute: 1,
+      perHour: 100,
+      perDay: 100,
+      countRepeats: true,
+    });
+    const read = vi.fn();
+    record('x');
+    record('x', {
+      get data() {
+        return read();
+      },
+    });
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('compares only the redacted, clipped contents of a line', () => {
+    const out = recordingDiagnostics();
+    const record = boundDiagnosticRecorder(out.record, {
+      perMinute: 10,
+      perHour: 100,
+      perDay: 100,
+      countRepeats: true,
+    });
+    record('x', { message: 'token=first', text: 'foo '.repeat(100) + 'first' });
+    record('x', {
+      message: 'token=second',
+      text: 'foo '.repeat(100) + 'second',
+    });
+    flushDiagnostics();
+    expect(summaries(out)[0].fields).toMatchObject({ repeats: 1 });
+  });
+
+  it('does not turn alternating pairs into as many summaries as errors', () => {
+    const out = recordingDiagnostics();
+    const record = boundDiagnosticRecorder(out.record, {
+      perMinute: 100,
+      perHour: 100,
+      perDay: 100,
+      countRepeats: true,
+    });
+    for (let n = 0; n < 40; n++) {
+      record('x', { n });
+      record('x', { n });
+    }
+    vi.advanceTimersByTime(HOUR);
+    expect(out.lines.filter(l => l.event === 'x')).toHaveLength(40);
+    expect(
+      out.lines.filter(l => l.event.endsWith('.suppressing'))
+    ).toHaveLength(1);
+    expect(summaries(out)).toHaveLength(1);
+    expect(summaries(out)[0].fields).toMatchObject({ repeats: 40 });
   });
 
   it('accounts for every record of a day-long flood: written or counted, never lost', () => {
@@ -232,13 +298,15 @@ describe('boundDiagnosticRecorder', () => {
     // The budget is intact for a different failure.
     record('x', { message: 'different' });
 
+    flushDiagnostics();
     expect(out.lines).toEqual([
       { event: 'x', fields: { message: 'same' } },
+      { event: 'x.suppressing', fields: { firstEvent: 'x', repeat: true } },
+      { event: 'x', fields: { message: 'different' } },
       {
         event: 'x.suppressed',
         fields: { suppressed: 0, repeats: 499, overMs: 0, events: { x: 499 } },
       },
-      { event: 'x', fields: { message: 'different' } },
     ]);
   });
 
@@ -261,8 +329,7 @@ describe('boundDiagnosticRecorder', () => {
       0
     );
     expect(counted).toBe(3 * 60 - 3);
-    // One early count and one at the hour, for each hour.
-    expect(summaries(out)).toHaveLength(6);
+    expect(summaries(out)).toHaveLength(3);
   });
 
   it('treats records it cannot compare as distinct', () => {
@@ -273,10 +340,13 @@ describe('boundDiagnosticRecorder', () => {
       perDay: 120,
       countRepeats: true,
     });
-    const circular: Record<string, unknown> = {};
-    circular.self = circular;
-    record('x', circular);
-    record('x', circular);
+    const unreadable = {
+      get value(): never {
+        throw new Error('unavailable');
+      },
+    };
+    record('x', unreadable);
+    record('x', unreadable);
 
     expect(out.events()).toEqual(['x', 'x']);
   });
@@ -317,6 +387,7 @@ describe('budgets that do not starve each other', () => {
     expect(out.events()).toEqual([
       'child.gone',
       'child.gone',
+      'child.suppressing',
       'renderer.gone',
       'renderer.recovery-choice',
       'renderer-server.exited',
@@ -395,13 +466,15 @@ describe('createDiagnosticsLog', () => {
       where: '~',
     });
     expect((line.reason as string).length).toBe(400);
-    expect(diagnosticsLogHealth(logPath)).toEqual({
-      logPath,
-      failingSince: null,
-      error: null,
-      unwritten: [],
-      lost: 0,
-    });
+    expect(diagnosticsLogHealth(logPath)).toBeNull();
+  });
+
+  it('keeps one oversized record from exceeding a generation', () => {
+    const logPath = path.join(directory, 'main.jsonl');
+    const record = createDiagnosticsLog(logPath, 4_096);
+    record('x', { data: Array(16).fill('🙂'.repeat(400)) });
+    expect(fs.statSync(logPath).size).toBeLessThanOrEqual(4_096);
+    expect(read(logPath)[0]).toMatchObject({ event: 'x', truncated: true });
   });
 
   it('keeps at most two generations of its byte cap, whatever is written', () => {
@@ -424,7 +497,6 @@ describe('createDiagnosticsLog', () => {
   });
 
   it('keeps what it cannot write, says so, and writes it when the file opens', () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     // A file where the log's directory should be: the log cannot open.
     const blocker = path.join(directory, 'logs');
     fs.writeFileSync(blocker, '');
@@ -442,8 +514,7 @@ describe('createDiagnosticsLog', () => {
       'first.failure',
       'second.failure',
     ]);
-    // One console line for the whole failure, not one per record.
-    expect(warn).toHaveBeenCalledTimes(1);
+    expect(health).not.toHaveProperty('logPath');
 
     // The obstacle goes away. Nothing new is recorded: the retry writes the
     // held lines by itself.
@@ -452,24 +523,19 @@ describe('createDiagnosticsLog', () => {
 
     const lines = read(logPath);
     expect(lines.map(line => line.event)).toEqual([
-      'diagnostics.log-recovered',
       'first.failure',
       'second.failure',
+      'diagnostics.log-recovered',
     ]);
-    expect(lines[0]).toMatchObject({ held: 2, lost: 0, error: health.error });
-    expect(lines[0].unwritableForMs).toBeGreaterThanOrEqual(30 * SECOND);
+    expect(lines[2]).toMatchObject({ held: 2, lost: 0, error: health.error });
+    expect(lines[2].unwritableForMs).toBeGreaterThanOrEqual(30 * SECOND);
     // Held lines keep the time they were recorded, not the time they landed.
-    expect(lines[1].timestamp).toBe('2026-12-09T12:00:00.000Z');
-    expect(lines[2].timestamp).toBe('2026-12-09T12:00:10.000Z');
-    expect(diagnosticsLogHealth(logPath)).toMatchObject({
-      failingSince: null,
-      error: null,
-      unwritten: [],
-    });
+    expect(lines[0].timestamp).toBe('2026-12-09T12:00:00.000Z');
+    expect(lines[1].timestamp).toBe('2026-12-09T12:00:10.000Z');
+    expect(diagnosticsLogHealth(logPath)).toBeNull();
   });
 
   it('bounds the lines it holds in memory and counts the ones it let go', () => {
-    vi.spyOn(console, 'warn').mockImplementation(() => {});
     const blocker = path.join(directory, 'logs');
     fs.writeFileSync(blocker, '');
     const logPath = path.join(blocker, 'main.jsonl');
@@ -485,7 +551,7 @@ describe('createDiagnosticsLog', () => {
     fs.rmSync(blocker);
     vi.advanceTimersByTime(MINUTE);
     const lines = read(logPath);
-    expect(lines[0]).toMatchObject({
+    expect(lines.at(-1)).toMatchObject({
       event: 'diagnostics.log-recovered',
       held: 100,
       lost: 50,
@@ -493,8 +559,78 @@ describe('createDiagnosticsLog', () => {
     expect(lines).toHaveLength(101);
   });
 
+  it('accounts for a partial drain and further overflow exactly once', () => {
+    const blocker = path.join(directory, 'logs');
+    fs.writeFileSync(blocker, '');
+    const logPath = path.join(blocker, 'main.jsonl');
+    const record = createDiagnosticsLog(logPath);
+    for (let n = 0; n < 101; n++) record('x', { n });
+    fs.rmSync(blocker);
+    const append = fs.appendFileSync;
+    vi.spyOn(fs, 'appendFileSync')
+      .mockImplementationOnce(append)
+      .mockImplementationOnce((file, data, options) => {
+        append(file, String(data).slice(0, 10), options);
+        throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+      });
+    vi.advanceTimersByTime(30 * SECOND);
+    expect(read(logPath)).toEqual([expect.objectContaining({ n: 1 })]);
+    expect(healthOf(logPath)).toMatchObject({ lost: 1, error: 'ENOSPC' });
+    record('x', { n: 101 });
+    record('x', { n: 102 });
+    expect(healthOf(logPath).lost).toBe(2);
+
+    vi.advanceTimersByTime(MINUTE);
+    const lines = read(logPath);
+    expect(lines.slice(0, -1).map(line => line.n)).toEqual([
+      1,
+      ...Array.from({ length: 100 }, (_, i) => i + 3),
+    ]);
+    expect(lines.at(-1)).toMatchObject({
+      event: 'diagnostics.log-recovered',
+      held: 101,
+      lost: 2,
+    });
+    expect(diagnosticsLogHealth(logPath)).toBeNull();
+  });
+
+  it('retries a failed recovery summary even if every held line made it', () => {
+    const blocker = path.join(directory, 'logs');
+    fs.writeFileSync(blocker, '');
+    const logPath = path.join(blocker, 'main.jsonl');
+    const record = createDiagnosticsLog(logPath);
+    record('x');
+    fs.rmSync(blocker);
+    const append = fs.appendFileSync;
+    vi.spyOn(fs, 'appendFileSync')
+      .mockImplementationOnce(append)
+      .mockImplementationOnce(() => {
+        throw new Error('cannot write');
+      });
+    vi.advanceTimersByTime(30 * SECOND);
+    expect(healthOf(logPath).unwritten).toEqual([]);
+    vi.advanceTimersByTime(30 * SECOND);
+    expect(read(logPath).map(l => l.event)).toEqual([
+      'x',
+      'diagnostics.log-recovered',
+    ]);
+    expect(diagnosticsLogHealth(logPath)).toBeNull();
+  });
+
+  it('does not duplicate a complete line when append throws after writing it', () => {
+    const logPath = path.join(directory, 'main.jsonl');
+    const record = createDiagnosticsLog(logPath);
+    const append = fs.appendFileSync;
+    vi.spyOn(fs, 'appendFileSync').mockImplementationOnce((...args) => {
+      append(...args);
+      throw new Error('close failed');
+    });
+    record('x', { text: 'é' });
+    vi.advanceTimersByTime(MINUTE);
+    expect(read(logPath).map(l => l.event)).toEqual(['x']);
+  });
+
   it('does not retry the disk for every record while the log is shut', () => {
-    vi.spyOn(console, 'warn').mockImplementation(() => {});
     const blocker = path.join(directory, 'logs');
     fs.writeFileSync(blocker, '');
     const logPath = path.join(blocker, 'main.jsonl');
@@ -508,14 +644,13 @@ describe('createDiagnosticsLog', () => {
 
     vi.advanceTimersByTime(MINUTE);
     expect(read(logPath).map(line => line.n ?? line.event)).toEqual([
-      'diagnostics.log-recovered',
       0,
       1,
+      'diagnostics.log-recovered',
     ]);
   });
 
   it('makes its directory again when it is removed under a running app', () => {
-    vi.spyOn(console, 'warn').mockImplementation(() => {});
     const logs = path.join(directory, 'logs');
     const logPath = path.join(logs, 'main.jsonl');
     const record = createDiagnosticsLog(logPath);
@@ -528,8 +663,8 @@ describe('createDiagnosticsLog', () => {
     record('after');
 
     expect(read(logPath).map(line => line.event)).toEqual([
-      'diagnostics.log-recovered',
       'while-gone',
+      'diagnostics.log-recovered',
       'after',
     ]);
   });

@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import {
   redactDiagnosticText,
-  redactDiagnosticValue,
+  redactDiagnosticFields,
 } from './diagnostics-redaction';
 
 /**
@@ -50,10 +50,6 @@ export const noopDiagnosticRecorder: DiagnosticRecorder = () => {};
 
 const DEFAULT_MAX_BYTES = 1_000_000;
 const MAX_TEXT_LENGTH = 400;
-
-function clip(value: unknown): unknown {
-  return redactDiagnosticValue(value, 0, MAX_TEXT_LENGTH);
-}
 
 type Schedule = (run: () => void, ms: number) => () => void;
 
@@ -108,64 +104,7 @@ interface BudgetWindow {
   count: number;
 }
 
-/** Consecutive records that were counted instead of written. */
-interface HeldStretch {
-  label: string;
-  since: number;
-  /** When its summary is due if no written record ends it first. */
-  flushAt: number;
-  /** When records like these are written again. */
-  until: number;
-  window: BudgetWindow | null;
-  suppressed: number;
-  repeats: number;
-  events: Map<string, number>;
-}
-
-/** Event names one summary line spells out; the rest are counted as `other`. */
-const MAX_SUMMARY_EVENTS = 8;
-
-function identityOf(event: string, fields: DiagnosticFields): string | null {
-  try {
-    return `${event}\n${JSON.stringify(fields)}`;
-  } catch {
-    // Not comparable, so never a repeat.
-    return null;
-  }
-}
-
-/**
- * Bound a recorder with a budget that refills. Standing instrumentation must
- * never be able to turn a misbehaving fleet into a log that holds nothing
- * else, and must never go dark either.
- *
- * A record is written while every window has room. Otherwise it is held:
- * counted, not written. A stretch of held records leaves one
- * `<label>.suppressed` line when it ends (the next record is written, or the
- * spent window refills), saying what was held (`events`), how many
- * (`suppressed` over budget, `repeats` identical to the line before), over
- * how long (`overMs`) and which window was spent (`window`, `limit`). A
- * reader of a rotated log therefore still learns that records are missing.
- *
- * A stretch that will last longer than a minute (a spent hour or day, or a
- * repeating line) writes its count so far after one minute, with
- * `reopensInMs`, and the rest when it ends. Without that first line, an app
- * force-quit in the middle of an error storm would leave a log that reads as
- * if the storm had stopped by itself.
- *
- * With `countRepeats`, a repeating line is written in full again once an
- * hour, so the rotated log always holds one copy of what is repeating.
- */
-export function boundDiagnosticRecorder(
-  record: DiagnosticRecorder,
-  options: BoundDiagnosticRecorderOptions
-): DiagnosticRecorder {
-  const {
-    now = Date.now,
-    schedule = scheduleUnref,
-    label,
-    countRepeats = false,
-  } = options;
+function budgetWindows(budget: DiagnosticBudget): BudgetWindow[] {
   const window = (
     name: BudgetWindow['name'],
     ms: number,
@@ -177,139 +116,188 @@ export function boundDiagnosticRecorder(
     startedAt: Number.NEGATIVE_INFINITY,
     count: 0,
   });
-  const windows = [
-    window('minute', MINUTE_MS, options.perMinute),
-    window('hour', HOUR_MS, options.perHour),
-    window('day', DAY_MS, options.perDay),
+  return [
+    window('minute', MINUTE_MS, budget.perMinute),
+    window('hour', HOUR_MS, budget.perHour),
+    window('day', DAY_MS, budget.perDay),
   ];
+}
+
+/** Held records share one notice, one timer and one trailing count. */
+interface HeldStretch {
+  label: string;
+  since: number;
+  flushAt: number;
+  window: BudgetWindow | null;
+  suppressed: number;
+  repeats: number;
+  events: Map<string, number>;
+}
+
+/** Event names one summary line spells out. Additional names count as other. */
+const MAX_SUMMARY_EVENTS = 8;
+
+function identityOf(event: string, fields: DiagnosticFields): string | null {
+  try {
+    // Retain only what the log itself can show. In particular two errors
+    // differing only in credentials are the same error for this purpose.
+    return JSON.stringify([
+      redactDiagnosticText(event, MAX_TEXT_LENGTH),
+      redactDiagnosticFields(fields, MAX_TEXT_LENGTH),
+    ]);
+  } catch {
+    return null;
+  }
+}
+
+/** Only sources with an outstanding timer belong here. */
+const pending = new Set<() => void>();
+
+/** The normal quit path runs these synchronously before unref'd timers die. */
+export function flushDiagnostics(): void {
+  for (const flush of [...pending]) flush();
+}
+
+/**
+ * A dropped run is visible even if main wedges immediately: its first held
+ * event writes a notice. Its count follows at refill, on quit, or when a
+ * backwards clock change invalidates the window. A repeat is counted until
+ * the original is an hour old. Different errors can still be written during
+ * that time, but cannot force a summary per pair in an A,A,B,B loop.
+ */
+export function boundDiagnosticRecorder(
+  record: DiagnosticRecorder,
+  options: BoundDiagnosticRecorderOptions
+): DiagnosticRecorder {
+  return withBudget(record, options, []);
+}
+
+function withBudget(
+  record: DiagnosticRecorder,
+  options: BoundDiagnosticRecorderOptions,
+  shared: BudgetWindow[]
+): DiagnosticRecorder {
+  const {
+    now = Date.now,
+    schedule = scheduleUnref,
+    label,
+    countRepeats = false,
+  } = options;
+  const windows = [...budgetWindows(options), ...shared];
   let lastKey: string | null = null;
   let lastKeyAt = 0;
   let held: HeldStretch | null = null;
-  /** The latest reopening a first-minute summary has already announced. */
-  let noticedUntil = 0;
   let cancelFlush: (() => void) | null = null;
 
-  /** The spent window that refills last, if any is spent. */
-  function spentWindow(): BudgetWindow | null {
-    let spent: BudgetWindow | null = null;
-    for (const candidate of windows) {
-      if (candidate.count < candidate.limit) continue;
-      if (
-        !spent ||
-        candidate.startedAt + candidate.ms > spent.startedAt + spent.ms
-      ) {
-        spent = candidate;
-      }
-    }
-    return spent;
-  }
-
-  function flush(at: number, ended: boolean): void {
+  function flush(): void {
+    pending.delete(flush);
     cancelFlush?.();
     cancelFlush = null;
     const stretch = held;
     held = null;
     if (!stretch) return;
-    record(`${stretch.label}.suppressed`, {
-      suppressed: stretch.suppressed,
-      ...(countRepeats ? { repeats: stretch.repeats } : {}),
-      overMs: at - stretch.since,
-      ...(stretch.window
-        ? { window: stretch.window.name, limit: stretch.window.limit }
-        : {}),
-      ...(!ended && stretch.until > at
-        ? { reopensInMs: stretch.until - at }
-        : {}),
-      events: Object.fromEntries(stretch.events),
-    });
+    try {
+      record(`${stretch.label}.suppressed`, {
+        suppressed: stretch.suppressed,
+        ...(countRepeats ? { repeats: stretch.repeats } : {}),
+        overMs: Math.max(0, now() - stretch.since),
+        ...(stretch.window
+          ? { window: stretch.window.name, limit: stretch.window.limit }
+          : {}),
+        events: Object.fromEntries(stretch.events),
+      });
+    } catch {
+      // Neither a timer nor quit can hand an instrumentation failure back.
+    }
   }
 
-  function hold(
-    at: number,
-    event: string,
-    reason: 'suppressed' | 'repeats',
-    until: number,
-    spent: BudgetWindow | null
-  ): void {
+  function hold(at: number, event: string, spent: BudgetWindow | null): void {
+    const first = !held;
     if (!held) {
-      // The first summary of a long stretch comes after a minute; the same
-      // closed period is not announced a second time.
-      const flushAt =
-        until > noticedUntil ? Math.min(until, at + MINUTE_MS) : until;
-      noticedUntil = Math.max(noticedUntil, until);
+      const flushAt = spent ? spent.startedAt + spent.ms : lastKeyAt + HOUR_MS;
       held = {
         label: label ?? event,
         since: at,
         flushAt,
-        until,
         window: spent,
         suppressed: 0,
         repeats: 0,
         events: new Map(),
       };
-      cancelFlush = schedule(() => {
-        try {
-          flush(Math.max(now(), flushAt), false);
-        } catch {
-          // A timer has no caller to tell: the next record meets the same
-          // recorder and its caller hears of it.
-        }
-      }, flushAt - at);
+      cancelFlush = schedule(flush, flushAt - at);
+      pending.add(flush);
     }
-    held[reason] += 1;
-    if (until > held.until) held.until = until;
-    // The summary names the widest window the stretch found spent.
-    if (spent && (!held.window || spent.ms > held.window.ms)) {
-      held.window = spent;
+    if (spent) {
+      held.suppressed += 1;
+      if (!held.window || spent.ms > held.window.ms) held.window = spent;
+    } else {
+      held.repeats += 1;
     }
     const name =
       held.events.has(event) || held.events.size < MAX_SUMMARY_EVENTS
         ? event
         : 'other';
     held.events.set(name, (held.events.get(name) ?? 0) + 1);
+    if (first) {
+      record(`${held.label}.suppressing`, {
+        firstEvent: event,
+        ...(spent
+          ? { window: spent.name, limit: spent.limit }
+          : { repeat: true }),
+      });
+    }
   }
 
   return (event, fields = {}) => {
     const at = now();
-    // The timer is unref'd and a sleeping machine runs it late: a summary
-    // that is due is written before anything newer.
-    if (held && at >= held.flushAt) flush(at, false);
+    if (held && (at < held.since || at >= held.flushAt)) flush();
+    let spent: BudgetWindow | null = null;
     for (const candidate of windows) {
-      if (at - candidate.startedAt >= candidate.ms) {
+      if (
+        at < candidate.startedAt ||
+        at - candidate.startedAt >= candidate.ms
+      ) {
         candidate.startedAt = at;
         candidate.count = 0;
       }
+      // Wait for the last spent window to reopen.
+      if (
+        candidate.count >= candidate.limit &&
+        (!spent ||
+          candidate.startedAt + candidate.ms > spent.startedAt + spent.ms)
+      ) {
+        spent = candidate;
+      }
+    }
+    if (at < lastKeyAt) lastKey = null;
+    if (spent) {
+      hold(at, event, spent);
+      return;
     }
     const key = countRepeats ? identityOf(event, fields) : null;
     if (key !== null && key === lastKey && at - lastKeyAt < HOUR_MS) {
-      hold(at, event, 'repeats', lastKeyAt + HOUR_MS, null);
+      hold(at, event, null);
       return;
     }
-    const spent = spentWindow();
-    if (spent) {
-      hold(at, event, 'suppressed', spent.startedAt + spent.ms, spent);
-      return;
-    }
-    // This record ends the stretch: its summary goes first, in order.
-    flush(at, true);
     for (const candidate of windows) candidate.count += 1;
+    record(event, fields);
     lastKey = key;
     lastKeyAt = at;
-    record(event, fields);
   };
 }
 
 function boundDiagnosticRecorderPer(
   record: DiagnosticRecorder,
   bounds: Omit<BoundDiagnosticRecorderOptions, 'label'>,
-  keyOf: (event: string) => string
+  keyOf: (event: string) => string,
+  shared: BudgetWindow[] = []
 ): DiagnosticRecorder {
   const byKey = new Map<string, DiagnosticRecorder>();
   return (event, fields) => {
     const key = keyOf(event);
     let bound = byKey.get(key);
     if (!bound) {
-      bound = boundDiagnosticRecorder(record, { ...bounds, label: key });
+      bound = withBudget(record, { ...bounds, label: key }, shared);
       byKey.set(key, bound);
     }
     bound(event, fields);
@@ -338,22 +326,26 @@ export function boundDiagnosticRecorderPerFamily(
  */
 export function boundDiagnosticRecorderPerEvent(
   record: DiagnosticRecorder,
-  bounds: Omit<BoundDiagnosticRecorderOptions, 'label'>
+  bounds: Omit<BoundDiagnosticRecorderOptions, 'label'>,
+  shared?: DiagnosticBudget
 ): DiagnosticRecorder {
-  return boundDiagnosticRecorderPer(record, bounds, event => event);
+  return boundDiagnosticRecorderPer(
+    record,
+    bounds,
+    event => event,
+    shared && budgetWindows(shared)
+  );
 }
 
 /**
- * Whether a log is reaching its file. A bug report is the only thing that
- * leaves the machine, so when a log cannot be written the report builder
- * reads this instead of finding no file and calling that "nothing happened".
+ * Evidence available while a log cannot reach disk. The path stays private.
+ * Any future bundle reader must apply its usual pseudonyms and byte limit.
  */
 export interface DiagnosticsLogHealth {
-  logPath: string;
-  /** ISO time the current run of failed writes began; null while writing. */
-  failingSince: string | null;
+  /** ISO time the current run of failed writes began. */
+  failingSince: string;
   /** The failure's code (`EACCES`, `ENOSPC`, `ENOTDIR`), never a message. */
-  error: string | null;
+  error: string;
   /** Redacted JSONL lines recorded but not yet on disk, oldest first. */
   unwritten: string[];
   /** Lines dropped from `unwritten` because the tail was full. */
@@ -365,13 +357,13 @@ const UNWRITTEN_TAIL_LINES = 100;
 /** How long a log that failed is left alone before the next attempt. */
 const WRITE_RETRY_MS = 30_000;
 
-const openLogs = new Map<string, () => DiagnosticsLogHealth>();
+const failingLogs = new Map<string, () => DiagnosticsLogHealth>();
 
-/** The health of a log this process opened, or null for a path it did not. */
+/** Null for healthy logs and logs this process did not open. */
 export function diagnosticsLogHealth(
   logPath: string
 ): DiagnosticsLogHealth | null {
-  return openLogs.get(path.resolve(logPath))?.() ?? null;
+  return failingLogs.get(path.resolve(logPath))?.() ?? null;
 }
 
 function errorCode(error: unknown): string {
@@ -388,10 +380,10 @@ function errorCode(error: unknown): string {
  * While the file cannot be written (a blocked or deleted directory, a full
  * disk), the newest `UNWRITTEN_TAIL_LINES` lines are kept in memory, already
  * redacted, and the write is tried again every `WRITE_RETRY_MS`. When it
- * works, one `diagnostics.log-recovered` line says how long the log was
- * unwritable and how many lines follow or were lost, then the kept lines are
- * written with their own timestamps. Until then `diagnosticsLogHealth` is
- * where a bug report learns of it.
+ * works, kept lines are written in order with their original timestamps.
+ * Only then does `diagnostics.log-recovered` count all recovered and lost
+ * lines, including any from earlier partial drains. While the failure lasts
+ * `diagnosticsLogHealth` exposes the unwritten tail in process.
  *
  * Rotation is what bounds the disk: the file is renamed to `.1` before a
  * line would take it past `maxBytes`, so a log is at most two generations of
@@ -406,12 +398,13 @@ export function createDiagnosticsLog(
   }: { now?: () => number; schedule?: Schedule } = {}
 ): DiagnosticRecorder {
   const directory = path.dirname(logPath);
+  const key = path.resolve(logPath);
   let directoryReady = false;
   let failure: {
     since: number;
     error: string;
     retryAt: number;
-    announced: boolean;
+    recovered: number;
   } | null = null;
   const unwritten: string[] = [];
   let lost = 0;
@@ -422,11 +415,38 @@ export function createDiagnosticsLog(
       fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
       directoryReady = true;
     }
-    const size = fs.existsSync(logPath) ? fs.statSync(logPath).size : 0;
-    if (size > 0 && size + Buffer.byteLength(line) > maxBytes) {
+    let size = fs.existsSync(logPath) ? fs.statSync(logPath).size : 0;
+    const bytes = Buffer.byteLength(line);
+    if (size > 0 && size + bytes > maxBytes) {
       fs.renameSync(logPath, `${logPath}.1`);
+      size = 0;
     }
-    fs.appendFileSync(logPath, line, { encoding: 'utf8', mode: 0o600 });
+    try {
+      fs.appendFileSync(logPath, line, { encoding: 'utf8', mode: 0o600 });
+    } catch (error) {
+      // An append can write a prefix before a full disk stops it, or throw
+      // on close after writing the entire line. Only roll back bytes that
+      // match this writer's own incomplete line. A complete line stays put
+      // and must not be replayed.
+      if (!fs.existsSync(logPath)) throw error;
+      const fd = fs.openSync(logPath, 'r+');
+      try {
+        const added = fs.fstatSync(fd).size - size;
+        if (added > 0 && added <= bytes) {
+          const tail = Buffer.alloc(added);
+          if (
+            fs.readSync(fd, tail, 0, added, size) === added &&
+            tail.equals(Buffer.from(line).subarray(0, added))
+          ) {
+            if (added === bytes) return;
+            fs.ftruncateSync(fd, size);
+          }
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+      throw error;
+    }
   }
 
   function lineOf(at: number, event: string, fields: DiagnosticFields): string {
@@ -435,10 +455,14 @@ export function createDiagnosticsLog(
       const safeEvent = redactDiagnosticText(event, MAX_TEXT_LENGTH);
       const entry: DiagnosticFields = { timestamp, event: safeEvent };
       try {
-        for (const [key, value] of Object.entries(fields)) {
-          entry[key] = clip(value);
+        const line = JSON.stringify({
+          ...redactDiagnosticFields(fields, MAX_TEXT_LENGTH),
+          ...entry,
+        });
+        if (Buffer.byteLength(line) + 1 > maxBytes) {
+          return `${JSON.stringify({ ...entry, truncated: true })}\n`;
         }
-        return `${JSON.stringify(entry)}\n`;
+        return `${line}\n`;
       } catch {
         return `${JSON.stringify({
           timestamp,
@@ -456,54 +480,51 @@ export function createDiagnosticsLog(
     directoryReady = false;
     const code = errorCode(error);
     if (!failure) {
-      failure = { since: at, error: code, retryAt: 0, announced: false };
-      // Once per failure, for a development terminal. The packaged app keeps
-      // no console: `diagnosticsLogHealth` and the recovery line carry it.
-      console.warn('[diagnostics] cannot write', path.basename(logPath), code);
+      const episode = { since: at, error: code, retryAt: 0, recovered: 0 };
+      failure = episode;
+      failingLogs.set(key, () => ({
+        failingSince: new Date(episode.since).toISOString(),
+        error: episode.error,
+        unwritten: [...unwritten],
+        lost,
+      }));
     }
     failure.error = code;
     failure.retryAt = at + retryIn;
   }
 
-  /** Write what the failure held back. Throws while the log is still shut. */
+  /** A retry only finishes when its summary is on disk too. */
   function drain(at: number): void {
     if (!failure) return;
-    if (!failure.announced && unwritten.length > 0) {
-      append(
-        lineOf(at, 'diagnostics.log-recovered', {
-          unwritableForMs: at - failure.since,
-          error: failure.error,
-          held: unwritten.length,
-          lost,
-        })
-      );
-      failure.announced = true;
-    }
     while (unwritten.length > 0) {
       append(unwritten[0]);
       unwritten.shift();
+      failure.recovered += 1;
     }
-  }
-
-  /** A write reached the file: the failure, if there was one, is over. */
-  function wrote(): void {
-    if (!failure) return;
+    append(
+      lineOf(at, 'diagnostics.log-recovered', {
+        unwritableForMs: Math.max(0, at - failure.since),
+        error: failure.error,
+        held: failure.recovered,
+        lost,
+      })
+    );
     cancelRetry?.();
     cancelRetry = null;
     failure = null;
+    failingLogs.delete(key);
     lost = 0;
   }
 
   /** Held lines do not wait for the next record to be written. */
   function armRetry(): void {
-    if (cancelRetry || !failure || unwritten.length === 0) return;
+    if (cancelRetry || !failure) return;
     cancelRetry = schedule(
       () => {
         cancelRetry = null;
         const at = now();
         try {
           drain(at);
-          wrote();
         } catch (error) {
           failed(at, error);
           armRetry();
@@ -521,14 +542,6 @@ export function createDiagnosticsLog(
     }
     armRetry();
   }
-
-  openLogs.set(path.resolve(logPath), () => ({
-    logPath,
-    failingSince: failure ? new Date(failure.since).toISOString() : null,
-    error: failure?.error ?? null,
-    unwritten: [...unwritten],
-    lost,
-  }));
 
   // As before, the directory exists from the moment the log is opened. A
   // failure here is the first failed write: the first record tries again.
@@ -550,7 +563,6 @@ export function createDiagnosticsLog(
       try {
         drain(at);
         append(line);
-        wrote();
       } catch (error) {
         failed(at, error);
         keep(line);

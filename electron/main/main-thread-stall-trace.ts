@@ -54,7 +54,7 @@ import {
  * - **Rate limited, and never for good.** Records go through
  *   `boundDiagnosticRecorder` under `STALL_BUDGET`, which refills every
  *   minute, hour and day. A machine that stalls continuously writes its
- *   budget and one `main.stall.suppressed` line per stretch it dropped, with
+ *   budget, an immediate notice and one `main.stall.suppressed` line with
  *   the count. The trace keeps sampling: a budget that lasted the whole run
  *   went dark on the 25th day of one (BUG-360).
  * - **Free when nothing is wrong.** The steady state is one timer callback per
@@ -83,9 +83,8 @@ export const STALL_LOG_MAX_BYTES = 262_144;
  * From the operator's own log (2026-10-22 to 2026-12-09): stalls arrive in
  * clusters, at most 9 inside one hour and 10 on the worst day, on about one
  * day in five, and a record is 485 bytes on average and 1,040 at most. The
- * hour allows three such clusters and the day twelve. A machine that stalls
- * all day writes at most 120 records, about 125 KB at the largest size: a
- * quarter of what rotation keeps, so it cannot push the rest of the log out.
+ * hour allows three such clusters and each fixed 24-hour window twelve.
+ * A sliding day may include two such windows (see main-diagnostics.ts).
  */
 export const STALL_BUDGET: DiagnosticBudget = {
   perMinute: 6,

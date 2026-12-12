@@ -222,9 +222,11 @@ describe('the harness-event log', () => {
       );
     }
     const events = lines(root).map(line => String(line.event));
-    expect(events.filter(event => !event.startsWith('harness.child-'))).toEqual(
-      ['session.start', ...boundaries]
-    );
+    const timeline = ['session.start', ...boundaries];
+    expect(events.filter(event => timeline.includes(event))).toEqual(timeline);
+    expect(
+      events.filter(event => event === 'harness.team.suppressing')
+    ).toHaveLength(1);
     // 800 child lines arrived; the team budget kept its own 120.
     expect(
       events.filter(event => event.startsWith('harness.child-'))

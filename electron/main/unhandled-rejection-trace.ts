@@ -34,11 +34,12 @@ import { RECORDER_FAILURE_PAUSE_MS } from './main-thread-stall-trace';
  *   rejection needs. What is held back is summed in one
  *   `main.unhandled-rejection.suppressed` line per stretch.
  * - **A failing recorder is left alone, then tried again.** A throw from the
- *   recorder or the console never leaves `handle`, and the trace records
+ *   recorder never leaves `handle`, and the trace records
  *   nothing for `RECORDER_FAILURE_PAUSE_MS` instead of retrying into the same
  *   failure. A diagnostics path that can itself throw inside
  *   `process.on('unhandledRejection')` is worse than no diagnostics; so is
- *   one that a single bad write switches off for the run.
+ *   one that a single bad write switches off for the run. A broken development
+ *   console cannot pause a healthy recorder.
  * - **Free when nothing is wrong.** Nothing runs until a rejection has already
  *   escaped, so the trace cannot be the reason main is slow.
  * - **Local only.** One JSONL file beside the logs D28 already writes.
@@ -60,9 +61,7 @@ interface UnhandledRejectionTraceOptions {
 
 /**
  * A healthy run has none of these, so the numbers only shape a bad one: the
- * same burst, hour and day the stall trace allows. Records are at most about
- * 1 KB (a 400-character message and stack), so a day of distinct rejections
- * at the ceiling is about 120 KB of the 512 KB rotation keeps.
+ * same burst, hour and fixed 24-hour window the stall trace allows.
  */
 const UNHANDLED_REJECTION_BUDGET: DiagnosticBudget = {
   perMinute: 6,
@@ -109,7 +108,7 @@ export class UnhandledRejectionTrace {
   private readonly now: () => number;
   private readonly warn: (message: string) => void;
 
-  /** The recorder or the console threw: nothing runs before this time. */
+  /** The recorder threw. */
   private pausedUntil = 0;
 
   constructor(options: UnhandledRejectionTraceOptions) {
@@ -124,7 +123,8 @@ export class UnhandledRejectionTrace {
     this.warn =
       options.warn ??
       ((message: string) => {
-        console.warn(message);
+        if (process.env.NODE_ENV === 'development')
+          process.emitWarning(message);
       });
   }
 
@@ -140,16 +140,26 @@ export class UnhandledRejectionTrace {
   handle(reason: unknown): void {
     const at = this.now();
     if (at < this.pausedUntil) return;
+    let described: ReturnType<typeof describeReason>;
     try {
-      const described = describeReason(reason);
-      this.warn(
-        `[main] unhandled promise rejection: ${described.message ?? 'no message'}`
-      );
+      described = describeReason(reason);
+    } catch {
+      // A rejected object can even have a throwing message getter.
+      described = { name: 'unreadable', message: null, stack: null };
+    }
+    try {
       this.record('main.unhandled-rejection', described);
     } catch {
       // Instrumentation that can break the process it watches is worse than
       // none. Stand back, then try again: never off for the run.
       this.pausedUntil = at + RECORDER_FAILURE_PAUSE_MS;
+    }
+    try {
+      this.warn(
+        `[main] unhandled promise rejection: ${described.message ?? 'no message'}`
+      );
+    } catch {
+      // A development warning is independent of persistent evidence.
     }
   }
 }

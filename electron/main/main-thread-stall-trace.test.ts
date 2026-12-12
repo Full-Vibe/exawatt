@@ -250,6 +250,10 @@ describe('it can never run away', () => {
     );
     expect(stalls).toHaveLength(3);
     expect(suppressed).toEqual([]);
+    expect(h.events.at(-1)).toMatchObject({
+      event: 'main.stall.suppressing',
+      fields: { window: 'minute', limit: 3 },
+    });
 
     // The minute ends: one line says how many stalls it dropped.
     h.timers.fire();
@@ -257,7 +261,7 @@ describe('it can never run away', () => {
       event: 'main.stall.suppressed',
       fields: { suppressed: 7, window: 'minute', limit: 3 },
     });
-    expect(h.events).toHaveLength(4);
+    expect(h.events).toHaveLength(5);
   });
 
   it('reopens the budget on the next minute, so a later stall is not lost', () => {

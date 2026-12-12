@@ -37,30 +37,25 @@ import {
  * written keeps its newest lines in memory, tries again, and says so
  * (`createDiagnosticsLog`, `diagnosticsLogHealth`).
  *
- * ## What a worst day writes (BUG-360)
+ * ## What a looping source writes (BUG-360)
  *
- * Rotation bounds the disk whatever the sources do: at most two generations
- * of `STALL_LOG_MAX_BYTES`, 512 KB. The budgets decide something else: how
- * much of those 512 KB one looping source can take from the others. Every
- * budget refills, so the number that matters is a day at the ceiling, with
- * each line at its largest (strings are cut at 400 characters):
+ * The two 256 KiB generations rotate by byte size. These independent
+ * allowances count full records in FIXED 24-hour windows. An arbitrary
+ * 24 hours can cross a refill and contain up to twice the allowance.
  *
- *   main.stall                     120 a day x 1.04 KB = 125 KB
- *   main.unhandled-rejection       120 a day x 1.0 KB  = 120 KB
- *   renderer.error-boundary        120 a day x 1.5 KB  = 180 KB
- *   renderer.error                 120 a day x 1.5 KB  = 180 KB
- *   renderer.unhandled-rejection   120 a day x 1.5 KB  = 180 KB
- *   child / renderer / renderer-server deaths
- *                              3 x 240 a day x 0.2 KB  = 145 KB
- *   delegation.turn-reclaimed      240 a day x 0.25 KB =  60 KB
+ *   main.stall                         120
+ *   main.unhandled-rejection           120
+ *   all renderer errors together        48 (24 per kind)
+ *   child / renderer / server deaths   240 each
+ *   delegation.turn-reclaimed          240
  *
- * plus at most a few dozen `.suppressed` summary lines per source. One
- * source alone tops out at about a third of what rotation keeps, so it
- * cannot push a day of the others out. All of them at the ceiling at once
- * write about 1 MB, which turns the two generations over twice: the log
- * then holds the last half day, and every stretch that was dropped is named
- * in a summary line inside it. The run-long budgets these replace wrote less
- * on such a day and then nothing for the rest of the run.
+ * For example, at 1.5 KB per render error, a page looping across all
+ * three kinds writes about 72 KB per window, or 144 KB spanning a refill,
+ * plus notices and counts. A repeat starts one tally until the hour is up,
+ * even when other records intervene. A spent budget starts a tally until
+ * refill. Each tally adds a notice and a final count. These are estimates
+ * of space used, never a guarantee of retention: encoded byte lengths,
+ * other sources, restarts and clock resets can all change what survives.
  *
  * Sources that write straight to this log are one line per rare event and
  * have no budget. One that can repeat belongs behind

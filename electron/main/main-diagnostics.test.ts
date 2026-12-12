@@ -2,7 +2,7 @@ import { EventEmitter } from 'events';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   __resetMainAnalyticsForTests,
   drainMainAnalyticsEvents,
@@ -34,8 +34,7 @@ describe('openMainDiagnostics', () => {
     });
   });
 
-  it('opens when the log cannot be written, and keeps the record where a report can read it', () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  it('opens when the log cannot be written, and keeps the record in memory', () => {
     const blocked = path.join(userData, 'a-file');
     fs.writeFileSync(blocked, '');
 
@@ -49,7 +48,6 @@ describe('openMainDiagnostics', () => {
     expect(health?.unwritten.map(line => JSON.parse(line))).toEqual([
       expect.objectContaining({ event: 'quit.failed', stage: 'confirm' }),
     ]);
-    warn.mockRestore();
   });
 });
 

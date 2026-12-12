@@ -21,7 +21,9 @@ interface Recorded {
 }
 
 function harness(
-  overrides: Partial<ConstructorParameters<typeof UnhandledRejectionTrace>[0]> = {}
+  overrides: Partial<
+    ConstructorParameters<typeof UnhandledRejectionTrace>[0]
+  > = {}
 ) {
   let now = 1_000_000;
   const events: Recorded[] = [];
@@ -60,7 +62,9 @@ afterEach(() => {
 describe('UnhandledRejectionTrace', () => {
   it('records the rejection with its name, message, and a bounded stack', () => {
     const h = harness();
-    const reason = new TypeError("Cannot read properties of null (reading 'type')");
+    const reason = new TypeError(
+      "Cannot read properties of null (reading 'type')"
+    );
 
     h.trace.handle(reason);
 
@@ -106,6 +110,7 @@ describe('UnhandledRejectionTrace', () => {
       'main.unhandled-rejection',
       'main.unhandled-rejection',
       'main.unhandled-rejection',
+      'main.unhandled-rejection.suppressing',
     ]);
 
     // The window turns over: the suppressed count is written once, and the
@@ -116,10 +121,11 @@ describe('UnhandledRejectionTrace', () => {
       'main.unhandled-rejection',
       'main.unhandled-rejection',
       'main.unhandled-rejection',
+      'main.unhandled-rejection.suppressing',
       'main.unhandled-rejection.suppressed',
       'main.unhandled-rejection',
     ]);
-    expect(h.events[3]!.fields).toMatchObject({
+    expect(h.events[4]!.fields).toMatchObject({
       suppressed: 7,
       window: 'minute',
       limit: 3,
@@ -137,11 +143,12 @@ describe('UnhandledRejectionTrace', () => {
     expect(h.events.map(event => event.event)).toEqual([
       'main.unhandled-rejection',
       'main.unhandled-rejection',
+      'main.unhandled-rejection.suppressing',
       'main.unhandled-rejection.suppressed',
       'main.unhandled-rejection',
     ]);
-    expect(h.events[2]!.fields).toMatchObject({ suppressed: 3, window: 'day' });
-    expect(h.events[3]!.fields).toMatchObject({ message: 'day two' });
+    expect(h.events[3]!.fields).toMatchObject({ suppressed: 3, window: 'day' });
+    expect(h.events[4]!.fields).toMatchObject({ message: 'day two' });
   });
 
   it('counts one rejection looping instead of spending the budget on it', () => {
@@ -150,13 +157,15 @@ describe('UnhandledRejectionTrace', () => {
     const looping = new Error('socket closed');
     for (let index = 0; index < 1_000; index += 1) h.trace.handle(looping);
     h.trace.handle(new Error('a different failure, the one that matters'));
+    h.timers.fire();
 
     expect(h.events.map(event => event.event)).toEqual([
       'main.unhandled-rejection',
-      'main.unhandled-rejection.suppressed',
+      'main.unhandled-rejection.suppressing',
       'main.unhandled-rejection',
+      'main.unhandled-rejection.suppressed',
     ]);
-    expect(h.events[1]!.fields).toMatchObject({ repeats: 999, suppressed: 0 });
+    expect(h.events[3]!.fields).toMatchObject({ repeats: 999, suppressed: 0 });
   });
 
   it('records the last rejection of a 25-day run as readily as the first', () => {
@@ -198,14 +207,16 @@ describe('UnhandledRejectionTrace', () => {
     expect(written.map(event => event.fields.message)).toEqual(['third']);
   });
 
-  it('stands back when the console itself throws', () => {
+  it('keeps recording even when the console throws', () => {
     const h = harness({
       warn: () => {
         throw new Error('no console');
       },
     });
     expect(() => h.trace.handle(new Error('first'))).not.toThrow();
-    expect(h.trace.isPaused).toBe(true);
+    expect(h.trace.isPaused).toBe(false);
+    h.trace.handle(new Error('second'));
+    expect(h.events.map(e => e.fields.message)).toEqual(['first', 'second']);
   });
 });
 
@@ -219,13 +230,13 @@ describe('installUnhandledRejectionTrace', () => {
     installUnhandledRejectionTrace(second.trace, target);
     expect(target.listenerCount('unhandledRejection')).toBe(1);
 
-    target.emit('unhandledRejection', new Error('escaped'));
+    target.emit('unhandledRejection', new Error('escaped'), Promise.resolve());
     expect(first.events).toHaveLength(0);
     expect(second.events).toHaveLength(1);
 
     uninstallUnhandledRejectionTrace();
     expect(target.listenerCount('unhandledRejection')).toBe(0);
-    target.emit('unhandledRejection', new Error('after'));
+    target.emit('unhandledRejection', new Error('after'), Promise.resolve());
     expect(second.events).toHaveLength(1);
   });
 });
