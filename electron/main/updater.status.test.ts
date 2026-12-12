@@ -186,30 +186,30 @@ afterEach(() => {
 });
 
 async function updater(options: { shuttingDown?: () => boolean } = {}) {
-  const module = await import('./updater');
+  const updaterModule = await import('./updater');
   const { UPDATE_CHECK_POLICY, UPDATES_NOT_STARTED_DIALOG } =
     await import('./update-check-scheduler');
   const restartForUpdate = vi.fn(async () => true);
-  module.registerProductUpdater({
+  updaterModule.registerProductUpdater({
     feedUrl: 'https://updates.example.test/macos',
     mainDiagnostics: world.mainDiagnostics,
     countLiveSessions: () => 0,
     restartForUpdate,
     isShuttingDown: options.shuttingDown ?? (() => false),
   });
-  const status = () => module.currentUpdateStatus();
+  const status = () => updaterModule.currentUpdateStatus();
   const dialogs: Array<Record<string, unknown>> = [];
   const checkFromMenu = () =>
-    module.checkForUpdatesFromMenu({
+    updaterModule.checkForUpdatesFromMenu({
       messageBox: async (_parent, shown) => {
         dialogs.push(shown as unknown as Record<string, unknown>);
         return { response: 0, checkboxChecked: false };
       },
-    } as Parameters<typeof module.checkForUpdatesFromMenu>[0]);
+    } as Parameters<typeof updaterModule.checkForUpdatesFromMenu>[0]);
   const restart = (version: string) =>
     world.handlers.get('app:restart-update')!({}, version);
   return {
-    ...module,
+    ...updaterModule,
     policy: UPDATE_CHECK_POLICY,
     notStartedDialog: UPDATES_NOT_STARTED_DIALOG,
     status,
