@@ -36,7 +36,7 @@ export type Authentication =
   | { status: 'unavailable'; cause: unknown };
 
 /** Every account-service call a request makes is bounded by this. */
-const ACCOUNT_CALL_TIMEOUT_MS = 5_000;
+export const ACCOUNT_CALL_TIMEOUT_MS = 5_000;
 
 /**
  * A refusal is an answer FROM the account service about the credential: a

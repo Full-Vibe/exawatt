@@ -91,6 +91,8 @@ export interface ServiceRouteContext<Body> {
   body: Body;
   /** Aborts when the deadline passes. Pass it to every outbound call. */
   signal: AbortSignal;
+  /** Time left for optional work before the route must return. */
+  remainingMs(): number;
   /** Name the step about to run, so a failure or the deadline can say where. */
   phase(name: string): void;
   /** Add non-content facts to the request's record. */
@@ -277,6 +279,10 @@ export async function runServiceRoute<Body = undefined>(
         user: authentication.user,
         body,
         signal: deadline.signal,
+        remainingMs() {
+          const limit = config.deadlineMs ?? SERVICE_ROUTE_DEADLINE_MS;
+          return Math.max(0, limit - Math.max(0, now() - startedAt));
+        },
         phase(name) {
           phase = name;
         },
