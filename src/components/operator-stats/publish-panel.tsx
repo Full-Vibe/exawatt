@@ -10,9 +10,14 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
-import type { Session, UserIdentity } from '@supabase/supabase-js';
+import type { Session } from '@supabase/supabase-js';
 import type { ProductUpdateStatus } from '@exawatt/core/desktop-bridge';
 import { disableOperatorStatsProfile } from '@exawatt/core/distribution';
+import {
+  boundedAccountCall,
+  readGithub,
+  readSession,
+} from '@/lib/operator-stats/account';
 import { createOptionalClient } from '@/lib/supabase/client';
 import { resolvedDistribution } from '@/lib/distribution/resolved';
 import { useLatestRequest } from '@/hooks/use-latest-request';
@@ -74,12 +79,12 @@ const SERVER_SYNC_STATE: OperatorStatsSyncState = {
 // says what happened instead of sending him looking for it.
 const SYNC_FAILURE_COPY: Record<OperatorStatsSyncFailure, string> = {
   'local-scan': 'Local usage scan failed. Sync will retry automatically.',
-  'local-state':
-    'Publishing state could not be saved. Restart Exawatt to retry.',
+  'local-state': 'Publishing settings unavailable. Try syncing again.',
   'local-contract': 'Publishing stopped. The last sync was declined.',
   account: 'Couldn’t check your account. Sync will retry automatically.',
   timeout: 'The last sync didn’t finish. Sync will retry automatically.',
-  network: 'Couldn’t reach the publishing service. Sync will retry automatically.',
+  network:
+    'Couldn’t reach the publishing service. Sync will retry automatically.',
   unauthorized: 'Sign in again to resume publishing.',
   identity: 'Relink GitHub to resume publishing.',
   rejected: 'Publishing stopped. The last sync was declined.',
@@ -130,8 +135,17 @@ function useNewerVersion(): string | null {
   return version;
 }
 
-function findGithub(identities: UserIdentity[] | null | undefined) {
-  return identities?.find(identity => identity.provider === 'github') ?? null;
+type PanelAccount =
+  | { status: 'checking' | 'failed' | 'signed-out' }
+  | { status: 'signed-in'; session: Session; linked: boolean };
+
+function recordAccountFailure(
+  step: 'session' | 'identity' | 'link',
+  timedOut: boolean
+) {
+  void window.electron?.operatorStats
+    ?.recordAccountFailure?.(step, timedOut)
+    .catch(() => undefined);
 }
 
 export function PublishPanel() {
@@ -144,11 +158,9 @@ export function PublishPanel() {
     () => (operatorStatsEndpoint ? createOptionalClient(distribution) : null),
     [distribution, operatorStatsEndpoint]
   );
-  const [session, setSession] = useState<Session | null>(null);
-  // Identities as the SERVER currently knows them. The session's own copy was
-  // snapshotted when its token was issued, so it can be an hour behind a link
-  // that already succeeded.
-  const [identities, setIdentities] = useState<UserIdentity[] | null>(null);
+  const [account, setAccount] = useState<PanelAccount>({ status: 'checking' });
+  const session = account.status === 'signed-in' ? account.session : null;
+  const accountRequests = useLatestRequest();
   const [inElectron, setInElectron] = useState(false);
   const [preference, setPreference] = useState<
     'loading' | 'ready' | 'unreadable'
@@ -168,13 +180,45 @@ export function PublishPanel() {
   );
   const newerVersion = useNewerVersion();
 
-  const refreshIdentities = useCallback(async () => {
-    if (!supabase) return null;
-    const { data } = await supabase.auth.getUserIdentities();
-    const list = data?.identities ?? null;
-    if (list) setIdentities(list);
-    return findGithub(list);
-  }, [supabase]);
+  // The session snapshot may predate a successful link. Only a verified
+  // empty identity list permits linking. A failed check gives a retry.
+  const checkAccount = useCallback(
+    async (known?: Session | null) => {
+      const ticket = accountRequests.begin();
+      setAccount({ status: 'checking' });
+      const current =
+        known === undefined
+          ? await readSession(supabase)
+          : known
+            ? { status: 'found' as const, value: known }
+            : { status: 'absent' as const };
+      if (!ticket.current) return null;
+      if (current.status === 'failed') {
+        recordAccountFailure('session', current.timedOut === true);
+        setAccount({ status: 'failed' });
+        return null;
+      }
+      if (current.status === 'absent') {
+        setAccount({ status: 'signed-out' });
+        return null;
+      }
+      const github = await readGithub(supabase);
+      if (!ticket.current) return null;
+      if (github.status === 'failed') {
+        recordAccountFailure('identity', github.timedOut === true);
+        setAccount({ status: 'failed' });
+        return null;
+      }
+      const result = {
+        status: 'signed-in' as const,
+        session: current.value,
+        linked: github.status === 'found',
+      };
+      setAccount(result);
+      return result;
+    },
+    [accountRequests, supabase]
+  );
 
   /**
    * One entry point for every verdict on a link attempt, from the web return
@@ -195,29 +239,31 @@ export function PublishPanel() {
       if (isAuthLinkSuccess(raw)) {
         setError(null);
         setMessage(linkOutcomeMessage(raw));
-        await refreshIdentities();
+        await checkAccount();
         return;
       }
       setMessage(null);
       setError(linkOutcomeMessage(raw));
     },
-    [refreshIdentities]
+    [checkAccount]
   );
 
   useEffect(() => {
     setInElectron(Boolean(window.electron?.isElectron));
-    if (!supabase) return;
-    void supabase.auth
-      .getSession()
-      .then(({ data }) => setSession(data.session));
-    const { data } = supabase.auth.onAuthStateChange((_event, next) =>
-      setSession(next)
-    );
+    if (!supabase) {
+      setAccount({ status: 'signed-out' });
+      return;
+    }
+    void checkAccount();
+    const { data } = supabase.auth.onAuthStateChange((event, next) => {
+      // getSession above owns the initial answer, including its error.
+      if (event !== 'INITIAL_SESSION') void checkAccount(next);
+    });
     const offElectron = window.electron?.auth?.onComplete(() => {
       linkInFlight.current = false;
-      void supabase.auth.getSession().then(({ data: next }) => {
-        setSession(next.session);
-        window.location.reload();
+      setBusy(false);
+      void checkAccount().then(result => {
+        if (result) window.location.reload();
       });
     });
     // A desktop link that Supabase answered without a code — including the
@@ -227,7 +273,7 @@ export function PublishPanel() {
     });
     const offAuthError = window.electron?.auth?.onError(cause => {
       if (!linkInFlight.current) return;
-      console.error('[operator-stats] GitHub link failed', cause);
+      recordAccountFailure('link', false);
       void reportLinkOutcome(classifyLinkOutcome(cause));
     });
     return () => {
@@ -236,7 +282,7 @@ export function PublishPanel() {
       offLinkOutcome?.();
       offAuthError?.();
     };
-  }, [supabase, reportLinkOutcome]);
+  }, [supabase, reportLinkOutcome, checkAccount]);
 
   // The publishing preference, live. The settings store is the single source
   // of truth; Settings → Privacy writes through the same bridge.
@@ -276,18 +322,6 @@ export function PublishPanel() {
     void reportLinkOutcome(outcome);
   }, [reportLinkOutcome]);
 
-  const userId = session?.user.id ?? null;
-  // Ask the server who this account is linked to, rather than trusting the
-  // session's own snapshot. That snapshot is what made a completed link look
-  // unfinished: the panel kept offering "Link GitHub" for an identity that was
-  // already there, and signing out and back in did not shake it loose.
-  useEffect(() => {
-    if (!userId) return;
-    void refreshIdentities();
-  }, [userId, refreshIdentities]);
-
-  const github = findGithub(identities ?? session?.user.identities);
-
   async function linkGithub() {
     if (!supabase) return;
     setBusy(true);
@@ -298,50 +332,51 @@ export function PublishPanel() {
       // still renders as unlinked while the session's snapshot is stale, so
       // the button that looks like the fix is the one that fails — which is
       // exactly how an operator ended up reading `Identity is already linked`.
-      if (await refreshIdentities()) {
+      const verified = await checkAccount();
+      if (!verified) return;
+      if (verified.linked) {
         setMessage(LINK_SUCCESS_MESSAGES.already_linked);
-        setBusy(false);
         return;
       }
       linkInFlight.current = true;
-      if (window.electron?.auth) {
+      const auth = window.electron?.auth;
+      if (auth) {
         const account = distribution.account;
         if (!account) throw new Error('Authentication is not configured.');
-        // Main builds its own Supabase client and has no session of its own,
-        // and `linkIdentity` refuses without one. Read it fresh rather than
-        // from state so a token refreshed since mount is the one that travels.
-        const { data: live } = await supabase.auth.getSession();
-        if (!live.session) {
-          throw new Error('Auth session missing. Sign in again.');
-        }
-        await window.electron.auth.linkGithub({
-          supabaseUrl: account.supabaseUrl,
-          supabaseAnonKey: account.supabaseAnonKey,
-          redirectTo: `${window.location.origin}/auth/electron-callback`,
-          session: {
-            accessToken: live.session.access_token,
-            refreshToken: live.session.refresh_token,
-          },
-        });
+        await boundedAccountCall(() =>
+          auth.linkGithub({
+            supabaseUrl: account.supabaseUrl,
+            supabaseAnonKey: account.supabaseAnonKey,
+            redirectTo: `${window.location.origin}/auth/electron-callback`,
+            session: {
+              accessToken: verified.session.access_token,
+              refreshToken: verified.session.refresh_token,
+            },
+          })
+        );
       } else {
         const callback = new URL('/auth/callback', window.location.origin);
         callback.searchParams.set(AUTH_INTENT_PARAM, 'link');
         // The attempt returns to the surface that started it. The route
         // validates this against open redirects and falls back on its own.
         callback.searchParams.set('next', window.location.pathname);
-        const { error: linkError } = await supabase.auth.linkIdentity({
-          provider: 'github',
-          options: { redirectTo: callback.toString() },
-        });
+        const { error: linkError } = await boundedAccountCall(() =>
+          supabase.auth.linkIdentity({
+            provider: 'github',
+            options: { redirectTo: callback.toString() },
+          })
+        );
         if (linkError) throw linkError;
       }
     } catch (cause) {
-      // The provider's own words stay diagnosable here and are never rendered.
-      console.error('[operator-stats] GitHub link failed', cause);
+      recordAccountFailure(
+        'link',
+        cause instanceof DOMException && cause.name === 'TimeoutError'
+      );
       await reportLinkOutcome(classifyLinkOutcome(cause));
-      return;
+    } finally {
+      setBusy(false);
     }
-    setBusy(false);
   }
 
   async function setPublishing(next: boolean) {
@@ -424,6 +459,35 @@ export function PublishPanel() {
     );
   }
 
+  if (account.status === 'checking' || account.status === 'failed') {
+    const failed = account.status === 'failed';
+    return (
+      <aside
+        className={styles.publishPanel}
+        data-account-state={account.status}
+      >
+        <div>
+          <h2>Operator publishing</h2>
+          <p
+            className={failed ? styles.error : styles.syncStatus}
+            role={failed ? 'alert' : 'status'}
+          >
+            {failed ? 'Couldn’t check your account.' : 'Checking your account…'}
+          </p>
+        </div>
+        {failed && (
+          <button
+            type="button"
+            className={styles.button}
+            onClick={() => void checkAccount()}
+          >
+            Try again
+          </button>
+        )}
+      </aside>
+    );
+  }
+
   if (!session) {
     return (
       <aside className={styles.publishPanel}>
@@ -441,7 +505,7 @@ export function PublishPanel() {
     );
   }
 
-  if (!github) {
+  if (account.status === 'signed-in' && !account.linked) {
     return (
       <aside className={styles.publishPanel}>
         <div>

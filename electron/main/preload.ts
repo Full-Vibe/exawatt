@@ -489,6 +489,8 @@ const bridge = {
   operatorStats: {
     plan: request => invoke('operator-stats:plan', request),
     record: event => invoke('operator-stats:record', event),
+    recordAccountFailure: (step, timedOut) =>
+      invoke('operator-stats:account-failed', step, timedOut),
   },
   // BUG-016: the command engine's own state. Every other member of this bridge
   // is a service that only exists once bootstrap succeeded; this one reports

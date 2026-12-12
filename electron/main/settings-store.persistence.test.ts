@@ -197,7 +197,7 @@ describe('appearance settings persistence', () => {
       retryable: false,
       status: 400,
       code: 'invalid_request',
-      detail: 'runs[128].elapsedMs is out of bounds',
+      detail: 'problem reading',
     });
 
     const failing = loadSettings().operatorProfile;
@@ -213,7 +213,7 @@ describe('appearance settings persistence', () => {
       },
     });
     // The reason is logged, never stored.
-    expect(JSON.stringify(failing)).not.toContain('elapsedMs');
+    expect(failing?.lastFailure).not.toHaveProperty('detail');
 
     recordOperatorStatsSync({
       kind: 'published',

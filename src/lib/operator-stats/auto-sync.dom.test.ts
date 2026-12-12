@@ -12,6 +12,7 @@ import {
   OPERATOR_STATS_SYNC_DEADLINE_MS,
   OPERATOR_STATS_SYNC_INTERVAL_MS,
   __resetOperatorStatsSyncForTests,
+  hydrateOperatorStatsSyncState,
   readOperatorStatsSyncState,
   runOperatorStatsSync,
   startOperatorStatsAutoSync,
@@ -289,7 +290,7 @@ describe('runOperatorStatsSync', () => {
             title: 'Invalid request',
             status: 400,
             code: 'invalid_request',
-            detail: 'coverage spans too many days',
+            detail: 'private text https://private.example/?token=private_token',
             retryable: false,
             schemaVersion: 1,
           },
@@ -312,7 +313,7 @@ describe('runOperatorStatsSync', () => {
         kind: 'failed',
         failure: 'rejected',
         retryable: false,
-        detail: 'coverage spans too many days',
+        detail: 'problem reading',
       })
     );
     expect(readOperatorStatsSyncState()).toMatchObject({
@@ -365,6 +366,99 @@ describe('runOperatorStatsSync', () => {
     }
   );
 
+  it.each(['session', 'identity'] as const)(
+    'keeps %s network failures recordable without Supabase prose',
+    async step => {
+      const { record } = installBridge({ autoPublish: true });
+      const { auth } = installSupabase();
+      const error = {
+        status: 0,
+        message: 'private text https://private.example/?token=private_token',
+      };
+      if (step === 'session')
+        auth.getSession.mockResolvedValue({ data: { session: null }, error });
+      else auth.getUserIdentities.mockResolvedValue({ data: null, error });
+
+      await runOperatorStatsSync();
+
+      expect(record).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          failure: 'account',
+          status: null,
+          detail: step,
+        })
+      );
+      expect(JSON.stringify(record.mock.calls)).not.toContain('private');
+    }
+  );
+
+  it.each(['initial', 'before posting'] as const)(
+    'records an unreadable preference (%s) without uploading',
+    async step => {
+      const { settings, record } = installBridge({ autoPublish: true });
+      installSupabase();
+      const fetcher = vi.fn();
+      vi.stubGlobal('fetch', fetcher);
+      if (step === 'before posting') {
+        const current = await settings.get();
+        settings.get
+          .mockResolvedValueOnce(current)
+          .mockResolvedValueOnce(current);
+      }
+      settings.get.mockRejectedValueOnce(new Error('private settings error'));
+      hydrateOperatorStatsSyncState({
+        lastSyncedAt: '2026-01-01T00:00:00.000Z',
+      });
+
+      expect(await runOperatorStatsSync()).toMatchObject({
+        outcome: 'failed',
+        failure: 'local-state',
+      });
+      expect(readOperatorStatsSyncState().lastOutcome).toBe('failed');
+      expect(fetcher).not.toHaveBeenCalled();
+      expect(record).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          failure: 'local-state',
+          detail: 'preference',
+        })
+      );
+    }
+  );
+
+  it('ignores an old timeout reply and stale broadcast after a newer sync succeeds', async () => {
+    vi.useFakeTimers();
+    const { record, plan } = installBridge({ autoPublish: true });
+    installSupabase();
+    vi.stubGlobal('fetch', async () => serviceResponse(PUBLISH_RESPONSE));
+    plan.mockImplementationOnce(() => new Promise(() => undefined));
+    let reply!: (settings: ExawattSettings) => void;
+    const pending = new Promise<ExawattSettings>(resolve => {
+      reply = resolve;
+    });
+    record.mockImplementationOnce(() => pending);
+    const first = runOperatorStatsSync();
+    await vi.advanceTimersByTimeAsync(OPERATOR_STATS_SYNC_DEADLINE_MS);
+    expect((await first).failure).toBe('timeout');
+    const stale = {
+      autoPublish: true,
+      lastSyncedAt: '2026-01-01T00:00:00.000Z',
+      lastFailure: {
+        at: new Date().toISOString(),
+        failure: 'timeout' as const,
+        code: null,
+        retryable: true,
+      },
+    };
+    vi.advanceTimersByTime(1);
+    expect((await runOperatorStatsSync()).outcome).toBe('synced');
+    const current = readOperatorStatsSyncState();
+    reply({ operatorProfile: stale });
+    await pending;
+    expect(readOperatorStatsSyncState()).toEqual(current);
+    hydrateOperatorStatsSyncState(stale);
+    expect(readOperatorStatsSyncState()).toEqual(current);
+  });
+
   it('a real signed-out answer is still signed out, with nothing recorded', async () => {
     const { record } = installBridge({ autoPublish: true });
     installSupabase().auth.getSession.mockResolvedValue({
@@ -393,7 +487,10 @@ describe('runOperatorStatsSync', () => {
     expect(readOperatorStatsSyncState().phase).toBe('syncing');
     await vi.advanceTimersByTimeAsync(1);
 
-    expect(await stuck).toMatchObject({ outcome: 'failed', failure: 'timeout' });
+    expect(await stuck).toMatchObject({
+      outcome: 'failed',
+      failure: 'timeout',
+    });
     expect(readOperatorStatsSyncState()).toMatchObject({
       phase: 'idle',
       lastOutcome: 'failed',

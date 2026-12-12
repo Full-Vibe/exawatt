@@ -93,6 +93,8 @@ interface DesktopOperatorStatsApi {
   /** Folds one sync step into the durable record; a failure is also written
    *  to the diagnostics log. */
   record: BridgeInvoke<'operator-stats:record'>;
+  /** A panel account check is diagnostic only. It never changes sync state. */
+  recordAccountFailure: BridgeInvoke<'operator-stats:account-failed'>;
 }
 
 /**

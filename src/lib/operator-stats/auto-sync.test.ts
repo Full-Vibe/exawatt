@@ -428,7 +428,10 @@ describe('performOperatorStatsSync account lookups', () => {
 
     const result = await performOperatorStatsSync(deps);
 
-    expect(result).toMatchObject({ outcome: 'failed', failure: 'unauthorized' });
+    expect(result).toMatchObject({
+      outcome: 'failed',
+      failure: 'unauthorized',
+    });
     expect(deps.events[0]).toMatchObject({
       failure: 'unauthorized',
       retryable: false,
@@ -455,10 +458,38 @@ describe('performOperatorStatsSync failures', () => {
       retryable: true,
       status: 200,
     });
-    expect(
-      deps.events[0].kind === 'failed' && deps.events[0].detail
-    ).toContain('reading');
+    expect(deps.events[0].kind === 'failed' && deps.events[0].detail).toContain(
+      'reading'
+    );
   });
+
+  it.each(['hosted-profile', 'publish'] as const)(
+    'discards a successful %s reply received after abandonment',
+    async step => {
+      const abandon = new AbortController();
+      const recordPublicationState = vi.fn(async () => {});
+      const deps = buildDeps({
+        getPublicationState: async () =>
+          step === 'publish' ? { startedAt: new Date().toISOString() } : {},
+        getHostedProfileState: async () => {
+          abandon.abort();
+          return { ok: true, status: 200, profile: null };
+        },
+        post: async () => {
+          abandon.abort();
+          return { ok: true, status: 200 };
+        },
+        recordPublicationState,
+      });
+      const result = await performOperatorStatsSync(deps, {
+        signal: abandon.signal,
+        at: () => {},
+      });
+      expect(result.failure).toBe('timeout');
+      expect(recordPublicationState).not.toHaveBeenCalled();
+      expect(deps.events).toEqual([]);
+    }
+  );
 
   it('a run its executor let go of sends and records nothing more', async () => {
     const abandon = new AbortController();
@@ -528,7 +559,7 @@ describe('performOperatorStatsSync failures', () => {
         retryable: false,
         status: 400,
         code: 'invalid_request',
-        detail: 'runs[128].elapsedMs is out of bounds',
+        detail: 'problem reading',
       },
     ]);
     expect(deps.captureSpy).toHaveBeenCalledWith('invalid_response', 400);
@@ -665,7 +696,7 @@ describe('performOperatorStatsSync failures', () => {
       expect.objectContaining({
         failure: 'local-contract',
         retryable: false,
-        detail: expect.stringContaining('violates the contract'),
+        detail: 'plan',
       }),
     ]);
   });

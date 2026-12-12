@@ -315,6 +315,10 @@ interface RequestTable {
     [request: OperatorStatsPlanRequest],
     OperatorStatsPublicationPlan
   >;
+  'operator-stats:account-failed': Call<
+    [step: 'session' | 'identity' | 'link', timedOut: boolean],
+    void
+  >;
   'operator-stats:record': Call<
     [event: OperatorStatsSyncEvent],
     ExawattSettings

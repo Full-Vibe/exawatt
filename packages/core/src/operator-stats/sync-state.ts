@@ -1,4 +1,3 @@
-import { COMPATIBLE_SERVICE_PROBLEM_DETAIL_MAX } from '../distribution/service-protocol';
 import { isCalendarDate } from './calendar';
 import type { OperatorStatsCoverage } from './types';
 
@@ -61,19 +60,44 @@ export type OperatorStatsSyncEvent =
   | ({
       kind: 'failed';
       status: number | null;
-      /** Field-level reason from the local planner or the service. Logged,
-       *  never stored in settings and never rendered. */
-      detail: string | null;
+      /** Classified diagnostic, never stored in settings or rendered. */
+      detail: OperatorStatsSyncDetail | null;
     } & OperatorStatsSyncFailureRecord);
 
-/**
- * The longest `detail` a sync record carries. It is the service codec's own
- * bound, so the longest detail a conforming service can send is recordable,
- * and the recorder clips to it instead of refusing: a refused record is a
- * failure nobody hears about (BUG-356).
- */
-export const OPERATOR_STATS_SYNC_DETAIL_MAX =
-  COMPATIBLE_SERVICE_PROBLEM_DETAIL_MAX;
+/** Diagnostics carry only the failing step or a classified hosted outcome.
+ * Discard arbitrary prose at the IPC boundary without losing the failure. */
+const SYNC_DETAILS = [
+  'preference',
+  'session',
+  'identity',
+  'publication-state',
+  'hosted-profile',
+  'plan',
+  'publish',
+  'record',
+  'session timeout',
+  'identity timeout',
+  'timeout sending',
+  'timeout reading',
+  'aborted sending',
+  'aborted reading',
+  'transport sending',
+  'transport reading',
+  'protocol reading',
+  'problem reading',
+] as const;
+
+export type OperatorStatsSyncDetail = (typeof SYNC_DETAILS)[number];
+
+/** Supabase uses status 0 for a network failure with no HTTP response. */
+export function operatorStatsHttpStatus(value: unknown): number | null {
+  return typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= 100 &&
+    value <= 599
+    ? value
+    : null;
+}
 
 const CODE = /^[a-z0-9_]{1,64}$/;
 
@@ -142,28 +166,13 @@ export function parseOperatorStatsSyncEvent(
   }
   if (raw.kind === 'failed') {
     const record = parseOperatorStatsSyncFailureRecord(raw);
-    const status = raw.status;
-    const detail = raw.detail;
-    if (
-      !record ||
-      !(
-        status === null ||
-        (Number.isInteger(status) &&
-          Number(status) >= 100 &&
-          Number(status) <= 599)
-      ) ||
-      !(detail === null || typeof detail === 'string')
-    ) {
-      return null;
-    }
+    if (!record) return null;
+    const detail = raw.detail as OperatorStatsSyncDetail;
     return {
       kind: 'failed',
       ...record,
-      status: status as number | null,
-      detail:
-        detail === null
-          ? null
-          : detail.slice(0, OPERATOR_STATS_SYNC_DETAIL_MAX),
+      status: operatorStatsHttpStatus(raw.status),
+      detail: SYNC_DETAILS.includes(detail) ? detail : null,
     };
   }
   return null;

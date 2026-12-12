@@ -47,12 +47,12 @@ import type {
 } from '@exawatt/core';
 import {
   isTerminalSyncFailure,
-  OPERATOR_STATS_SYNC_DETAIL_MAX,
+  operatorStatsHttpStatus,
+  type OperatorStatsSyncDetail,
 } from '@exawatt/core';
 import {
   classifyCompatibleServiceFailure,
   getOperatorStatsProfile,
-  isCompatibleServiceProblemError,
   publishOperatorStats,
 } from '@exawatt/core/distribution';
 import {
@@ -64,6 +64,8 @@ import {
 import { createOptionalClient } from '@/lib/supabase/client';
 import { isOperatorAutoPublishEnabled } from '@/lib/hosted-features/contract';
 import { resolvedDistribution } from '@/lib/distribution/resolved';
+
+import { readGithub, readSession, type AccountLookup } from './account';
 
 export type { OperatorStatsSyncFailure } from '@exawatt/core';
 
@@ -123,17 +125,6 @@ export interface OperatorStatsPlanRequest {
   cursor: OperatorStatsPublicationCursor | null;
 }
 
-/**
- * What the account service said. `absent` is an answer (nobody is signed in,
- * no GitHub identity is linked); `failed` is the lack of one, and the two
- * can never be the same value: a failed lookup used to read as signed out or
- * unlinked, and the panel went on saying "Up to date" (BUG-356).
- */
-type AccountLookup<T> =
-  | { status: 'found'; value: T }
-  | { status: 'absent' }
-  | { status: 'failed'; httpStatus: number | null; detail: string | null };
-
 /** The step a sync is on, so one that never ends says where it stopped. */
 type OperatorStatsSyncStep =
   | 'preference'
@@ -183,10 +174,6 @@ export interface OperatorStatsSyncDeps {
   timezone: () => string;
 }
 
-function findGithub(identities: UserIdentity[] | null | undefined) {
-  return identities?.find(identity => identity.provider === 'github') ?? null;
-}
-
 /** One publication as it is sent — decision `0029`'s allowlisted aggregate
  *  for the dates it covers, plus the GitHub-seeded identity, nothing else. */
 export function buildPublishBody(
@@ -214,7 +201,7 @@ interface SyncFailure {
   retryable: boolean;
   status: number | null;
   code: string | null;
-  detail: string | null;
+  detail: OperatorStatsSyncDetail | null;
 }
 
 /**
@@ -257,9 +244,7 @@ function hostedFailure(
       retryable: call.retryable,
       status: call.status,
       code: call.code,
-      detail: isCompatibleServiceProblemError(cause)
-        ? (cause.problem.detail ?? null)
-        : null,
+      detail: 'problem reading',
     };
   }
   const timedOut =
@@ -276,9 +261,14 @@ function hostedFailure(
   return {
     failure: call.class === 'protocol' ? 'service' : 'network',
     retryable: call.retryable,
-    status: call.status,
-    code: null,
-    detail: detailOf(cause),
+    status: operatorStatsHttpStatus(call.status),
+    code: call.code,
+    detail:
+      call.class === 'protocol'
+        ? 'protocol reading'
+        : call.reason && call.stage
+          ? `${call.reason} ${call.stage}`
+          : null,
   };
 }
 
@@ -297,40 +287,29 @@ function statusFailure(status: number, deps: OperatorStatsSyncDeps) {
   } satisfies SyncFailure;
 }
 
-function detailOf(cause: unknown): string | null {
-  return cause instanceof Error
-    ? cause.message.slice(0, OPERATOR_STATS_SYNC_DETAIL_MAX)
-    : null;
-}
-
 /** A lookup the account service did not answer. A session it rejected has
  *  its own remedy; anything else is the service, and is tried again. */
 function accountFailure(
-  lookup: { httpStatus: number | null; detail: string | null },
+  lookup: Extract<AccountLookup<unknown>, { status: 'failed' }>,
   step: 'session' | 'identity'
 ): SyncFailure {
   const rejected = lookup.httpStatus === 401 || lookup.httpStatus === 403;
   return {
     failure: rejected ? 'unauthorized' : 'account',
     retryable: !rejected,
-    status: lookup.httpStatus,
+    status: operatorStatsHttpStatus(lookup.httpStatus),
     code: null,
-    detail: `${step} lookup failed${lookup.detail ? `: ${lookup.detail}` : ''}`.slice(
-      0,
-      OPERATOR_STATS_SYNC_DETAIL_MAX
-    ),
+    detail: lookup.timedOut ? `${step} timeout` : step,
   };
 }
 
-/** Runs a lookup so that one which throws is the same outcome as one which
- *  reports its failure: `failed`, never `absent`. */
 async function lookedUp<T>(
   read: () => Promise<AccountLookup<T>>
 ): Promise<AccountLookup<T>> {
   try {
     return await read();
-  } catch (cause) {
-    return { status: 'failed', httpStatus: null, detail: detailOf(cause) };
+  } catch {
+    return { status: 'failed', httpStatus: null };
   }
 }
 
@@ -371,12 +350,35 @@ export async function performOperatorStatsSync(
     return { outcome: 'failed', snapshot: null, failure: failure.failure };
   };
 
-  run?.at('preference');
-  if (!(await deps.isAutoPublishEnabled())) {
-    return { outcome: 'paused', snapshot: null, failure: null };
-  }
+  const timedOut = {
+    outcome: 'failed',
+    snapshot: null,
+    failure: 'timeout',
+  } as const;
+  const checkPreference = async (): Promise<OperatorStatsSyncResult | null> => {
+    run?.at('preference');
+    try {
+      const enabled = await deps.isAutoPublishEnabled();
+      if (abandoned()) return timedOut;
+      return enabled
+        ? null
+        : { outcome: 'paused', snapshot: null, failure: null };
+    } catch {
+      return failed({
+        failure: 'local-state',
+        retryable: true,
+        status: null,
+        code: null,
+        detail: 'preference',
+      });
+    }
+  };
+
+  const gate = await checkPreference();
+  if (gate) return gate;
   run?.at('session');
   const sessionLookup = await lookedUp(deps.getSession);
+  if (abandoned()) return timedOut;
   if (sessionLookup.status === 'absent') {
     return { outcome: 'signed-out', snapshot: null, failure: null };
   }
@@ -386,6 +388,7 @@ export async function performOperatorStatsSync(
   const session = sessionLookup.value;
   run?.at('identity');
   const githubLookup = await lookedUp(deps.getGithubIdentity);
+  if (abandoned()) return timedOut;
   if (githubLookup.status === 'absent') {
     return { outcome: 'unlinked', snapshot: null, failure: null };
   }
@@ -398,13 +401,14 @@ export async function performOperatorStatsSync(
   let publication: OperatorProfilePublicationState;
   try {
     publication = await deps.getPublicationState();
-  } catch (cause) {
+    if (abandoned()) return timedOut;
+  } catch {
     return failed({
       failure: 'local-state',
       retryable: true,
       status: null,
       code: null,
-      detail: detailOf(cause),
+      detail: 'publication-state',
     });
   }
 
@@ -420,8 +424,10 @@ export async function performOperatorStatsSync(
         run?.signal
       );
     } catch (cause) {
+      if (abandoned()) return timedOut;
       return failed(hostedFailure(cause, deps));
     }
+    if (abandoned()) return timedOut;
     if (!hosted.ok) return failed(statusFailure(hosted.status, deps));
     // Existing profiles prove an earlier consent boundary. New profiles start
     // exactly now. Persist before scanning so a renderer-port change can never
@@ -437,13 +443,14 @@ export async function performOperatorStatsSync(
             }
           : { profileEnabled: false }),
       });
-    } catch (cause) {
+      if (abandoned()) return timedOut;
+    } catch {
       return failed({
         failure: 'local-state',
         retryable: true,
         status: null,
         code: null,
-        detail: detailOf(cause),
+        detail: 'publication-state',
       });
     }
   }
@@ -469,20 +476,18 @@ export async function performOperatorStatsSync(
       retryable: !contract,
       status: null,
       code: null,
-      detail: detailOf(cause),
+      detail: 'plan',
     });
   }
 
+  if (abandoned()) return timedOut;
   const last = plan.publications.length - 1;
   for (const [index, next] of plan.publications.entries()) {
     // The switch may have flipped while planning or sending. Once it is off,
     // nothing more leaves — re-check before every network write.
-    if (!(await deps.isAutoPublishEnabled())) {
-      return { outcome: 'paused', snapshot: null, failure: null };
-    }
-    if (abandoned()) {
-      return { outcome: 'failed', snapshot: null, failure: 'timeout' };
-    }
+    if (abandoned()) return timedOut;
+    const gate = await checkPreference();
+    if (gate) return gate;
     run?.at('publish');
     try {
       const response = await deps.post(
@@ -490,6 +495,7 @@ export async function performOperatorStatsSync(
         session.access_token,
         run?.signal
       );
+      if (abandoned()) return timedOut;
       if (!response.ok) return failed(statusFailure(response.status, deps));
     } catch (cause) {
       if (abandoned()) {
@@ -511,6 +517,7 @@ export async function performOperatorStatsSync(
     }
   }
 
+  if (abandoned()) return timedOut;
   return {
     outcome: 'synced',
     failure: null,
@@ -571,26 +578,21 @@ export function hydrateOperatorStatsSyncState(
   const parsed = publication?.lastSyncedAt
     ? Date.parse(publication.lastSyncedAt)
     : NaN;
-  const lastSyncedAt = Number.isFinite(parsed) ? parsed : state.lastSyncedAt;
   const patch: Partial<OperatorStatsSyncState> = {};
-  if (lastSyncedAt !== state.lastSyncedAt) patch.lastSyncedAt = lastSyncedAt;
-  if (publication?.lastFailure) {
-    const at = Date.parse(publication.lastFailure.at);
-    if (Number.isFinite(at)) failedAt = Math.max(failedAt ?? 0, at);
-    if (
-      state.lastOutcome !== 'failed' ||
-      state.lastFailure !== publication.lastFailure.failure
-    ) {
-      patch.lastOutcome = 'failed';
-      patch.lastFailure = publication.lastFailure.failure;
-    }
-  } else if (
-    state.lastOutcome === 'failed' &&
-    Number.isFinite(parsed) &&
-    failedAt !== null &&
-    parsed >= failedAt
-  ) {
-    // A success recorded after the failure cleared it.
+  const previousSuccess = state.lastSyncedAt ?? -Infinity;
+  if (Number.isFinite(parsed) && parsed > previousSuccess) {
+    patch.lastSyncedAt = parsed;
+  }
+  // Initial reads, change broadcasts and IPC responses can arrive in any
+  // order. A stale record must not replace either a newer failure or success.
+  const failure = publication?.lastFailure;
+  const at = failure ? Date.parse(failure.at) : NaN;
+  const latestSuccess = patch.lastSyncedAt ?? previousSuccess;
+  if (failure && at > latestSuccess && at > (failedAt ?? -Infinity)) {
+    failedAt = at;
+    patch.lastOutcome = 'failed';
+    patch.lastFailure = failure.failure;
+  } else if (failedAt !== null && parsed > failedAt) {
     patch.lastOutcome = 'synced';
     patch.lastFailure = null;
     failedAt = null;
@@ -608,7 +610,7 @@ export function subscribeOperatorStatsSync(listener: () => void): () => void {
  * interval, flip-on, Sync now) can never double-post.
  * ------------------------------------------------------------------ */
 
-function defaultDeps(): OperatorStatsSyncDeps | null {
+function defaultDeps(signal: AbortSignal): OperatorStatsSyncDeps | null {
   const distribution = resolvedDistribution();
   const endpoint = distribution.services.operatorStats;
   // Service absence is checked before the desktop bridge, settings, account
@@ -620,47 +622,11 @@ function defaultDeps(): OperatorStatsSyncDeps | null {
   const supabase = createOptionalClient(distribution);
   return {
     isAutoPublishEnabled: async () => {
-      if (!settingsBridge) return false;
-      try {
-        const read = await settingsBridge.get();
-        // An unreadable preference is not consent.
-        return (
-          read.status === 'ready' && isOperatorAutoPublishEnabled(read.settings)
-        );
-      } catch {
-        // An unreadable preference is not consent.
-        return false;
-      }
+      if (!settingsBridge) throw new Error('Publishing preference unavailable');
+      return isOperatorAutoPublishEnabled(settingsOrThrow(await settingsBridge.get()));
     },
-    getSession: async () => {
-      if (!supabase) return { status: 'absent' };
-      const { data, error } = await supabase.auth.getSession();
-      if (error) {
-        return {
-          status: 'failed',
-          httpStatus: error.status ?? null,
-          detail: error.message,
-        };
-      }
-      return data.session
-        ? { status: 'found', value: data.session }
-        : { status: 'absent' };
-    },
-    getGithubIdentity: async () => {
-      if (!supabase) return { status: 'absent' };
-      // Server truth, not the session's snapshot — a stale snapshot is what
-      // made a completed link look unfinished (see publish-panel.tsx).
-      const { data, error } = await supabase.auth.getUserIdentities();
-      if (error || !data) {
-        return {
-          status: 'failed',
-          httpStatus: error?.status ?? null,
-          detail: error?.message ?? null,
-        };
-      }
-      const github = findGithub(data.identities);
-      return github ? { status: 'found', value: github } : { status: 'absent' };
-    },
+    getSession: () => readSession(supabase),
+    getGithubIdentity: () => readGithub(supabase),
     getPublicationState: async () => {
       if (!settingsBridge) return {};
       // Unreadable is a failed read, never "nothing published yet".
@@ -683,7 +649,8 @@ function defaultDeps(): OperatorStatsSyncDeps | null {
       }
       const settings =
         await settingsBridge.recordOperatorProfileState(publication);
-      hydrateOperatorStatsSyncState(settings.operatorProfile);
+      if (!signal.aborted)
+        hydrateOperatorStatsSyncState(settings.operatorProfile);
     },
     plan: request => localApi.plan(request),
     post: async (body, accessToken, signal) => {
@@ -696,8 +663,9 @@ function defaultDeps(): OperatorStatsSyncDeps | null {
       return { ok: true, status: 200 };
     },
     recordSync: async event => {
-      const settings = await localApi.record(event);
-      hydrateOperatorStatsSyncState(settings.operatorProfile);
+      // The executor commits its own result. Settings broadcasts carry
+      // other windows' updates. Never re-apply a delayed IPC reply.
+      await localApi.record(event);
     },
     captureFailure: (failure, statusCode) => {
       captureAnalyticsEvent({
@@ -728,7 +696,8 @@ export function runOperatorStatsSync(): Promise<OperatorStatsSyncResult> {
       failure: null,
     });
   }
-  const deps = defaultDeps();
+  const abandon = new AbortController();
+  const deps = defaultDeps(abandon.signal);
   if (!deps) {
     return Promise.resolve({
       outcome: 'unavailable',
@@ -741,7 +710,6 @@ export function runOperatorStatsSync(): Promise<OperatorStatsSyncResult> {
   // the account service, the local scan), `inFlight` clears, the panel stops
   // saying "Syncing…" and Sync now works again (BUG-356). The run it lets go
   // of is aborted, so it sends and records nothing afterwards.
-  const abandon = new AbortController();
   let step: OperatorStatsSyncStep = 'preference';
   let timer: number | undefined;
   const deadline = new Promise<OperatorStatsSyncResult>(resolve => {
@@ -757,7 +725,7 @@ export function runOperatorStatsSync(): Promise<OperatorStatsSyncResult> {
           retryable: true,
           status: null,
           code: null,
-          detail: `No answer from the ${step} step within ${OPERATOR_STATS_SYNC_DEADLINE_MS} ms`,
+          detail: step,
         })
         .catch(() => undefined);
       resolve({ outcome: 'failed', snapshot: null, failure: 'timeout' });
@@ -769,7 +737,9 @@ export function runOperatorStatsSync(): Promise<OperatorStatsSyncResult> {
       at: next => {
         step = next;
       },
-    }).catch((cause: unknown): OperatorStatsSyncResult => {
+    }).catch((): OperatorStatsSyncResult => {
+      if (abandon.signal.aborted)
+        return { outcome: 'failed', snapshot: null, failure: 'timeout' };
       // Nothing in a sync is meant to throw past its own handling, so this
       // is a defect; it still leaves its line.
       void deps
@@ -780,9 +750,7 @@ export function runOperatorStatsSync(): Promise<OperatorStatsSyncResult> {
           retryable: true,
           status: null,
           code: null,
-          detail: `The ${step} step threw${
-            cause instanceof Error ? `: ${cause.message}` : ''
-          }`.slice(0, OPERATOR_STATS_SYNC_DETAIL_MAX),
+          detail: step,
         })
         .catch(() => undefined);
       return { outcome: 'failed', snapshot: null, failure: 'service' };

@@ -8,6 +8,7 @@ import {
   vi,
   type Mock,
 } from 'vitest';
+import { COMPATIBLE_SERVICE_DEADLINE_MS } from '@exawatt/core/distribution';
 import { PublishPanel } from './publish-panel';
 import {
   GENERIC_LINK_FAILURE,
@@ -162,13 +163,24 @@ function buildClient(
   const answer =
     options.linkIdentity ?? (async () => ({ data: {}, error: null }));
   const linkIdentity = vi.fn(async (_credentials: LinkCredentials) => answer());
-  const getUserIdentities = vi.fn(async () => ({
-    data: { identities: options.identities ?? [] },
-    error: null,
-  }));
+  type AccountError = { message: string; status: number };
+  const getUserIdentities = vi.fn(
+    async (): Promise<{
+      data: { identities: unknown[] } | null;
+      error: AccountError | null;
+    }> => ({
+      data: { identities: options.identities ?? [] },
+      error: null,
+    })
+  );
   return {
     auth: {
-      getSession: vi.fn(async () => ({ data: { session: SESSION } })),
+      getSession: vi.fn(
+        async (): Promise<{
+          data: { session: typeof SESSION | null };
+          error: AccountError | null;
+        }> => ({ data: { session: SESSION }, error: null })
+      ),
       onAuthStateChange: vi.fn(() => ({
         data: { subscription: { unsubscribe: vi.fn() } },
       })),
@@ -318,8 +330,102 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+describe('account checks before offering or starting a GitHub link', () => {
+  const error = {
+    status: 0,
+    message: 'private text https://private.example/?token=private_token',
+  };
+  for (const step of ['session', 'identity'] as const) {
+    it.each(['reported', 'rejected', 'unanswered'] as const)(
+      `offers a retry after a ${step} check is %s, without starting a link`,
+      async mode => {
+        vi.useFakeTimers();
+        const recordAccountFailure = vi.fn(async () => {});
+        installBridgeDouble({ operatorStats: { recordAccountFailure } });
+        const { auth } = client.current!;
+        if (mode === 'reported') {
+          if (step === 'session')
+            auth.getSession.mockResolvedValueOnce({
+              data: { session: null },
+              error,
+            });
+          else
+            auth.getUserIdentities.mockResolvedValueOnce({ data: null, error });
+        } else {
+          const read =
+            step === 'session' ? auth.getSession : auth.getUserIdentities;
+          if (mode === 'rejected')
+            read.mockRejectedValueOnce(new Error(error.message));
+          else read.mockImplementationOnce(() => new Promise<never>(() => {}));
+        }
+
+        await mount();
+        if (mode === 'unanswered') {
+          expect(screen.queryByRole('button')).toBeNull();
+          await act(() =>
+            vi.advanceTimersByTimeAsync(COMPATIBLE_SERVICE_DEADLINE_MS)
+          );
+        }
+
+        expect(screen.getByRole('alert')).not.toHaveTextContent('private');
+        expect(screen.queryByRole('link')).toBeNull();
+        expect(recordAccountFailure).toHaveBeenCalledExactlyOnceWith(
+          step,
+          mode === 'unanswered'
+        );
+        await act(async () => screen.getByRole('button').click());
+        expect(screen.queryByRole('alert')).toBeNull();
+        expect(auth.linkIdentity).not.toHaveBeenCalled();
+      }
+    );
+  }
+
+  it.each(['reported', 'rejected', 'unanswered'] as const)(
+    'does not link when the preflight identity check is %s',
+    async mode => {
+      vi.useFakeTimers();
+      const { auth } = client.current!;
+      const linkGithub = vi.fn();
+      electronAuth(linkGithub);
+      await mount();
+      const read = auth.getUserIdentities;
+      if (mode === 'reported')
+        read.mockResolvedValueOnce({ data: null, error });
+      else if (mode === 'rejected')
+        read.mockRejectedValueOnce(new Error(error.message));
+      else read.mockImplementationOnce(() => new Promise<never>(() => {}));
+
+      await act(async () => screen.getByRole('button').click());
+      if (mode === 'unanswered')
+        await act(() =>
+          vi.advanceTimersByTimeAsync(COMPATIBLE_SERVICE_DEADLINE_MS)
+        );
+      expect(screen.getByRole('alert')).toBeTruthy();
+      expect(screen.getByRole('button')).toBeEnabled();
+      await act(async () => screen.getByRole('button').click());
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(linkGithub).not.toHaveBeenCalled();
+      expect(auth.linkIdentity).not.toHaveBeenCalled();
+    }
+  );
+
+  it('releases a link request that never answers', async () => {
+    vi.useFakeTimers();
+    electronAuth(vi.fn(() => new Promise<never>(() => {})));
+    await mount();
+    await act(async () => screen.getByRole('button').click());
+    expect(screen.getByRole('button')).toBeDisabled();
+    await act(() =>
+      vi.advanceTimersByTimeAsync(COMPATIBLE_SERVICE_DEADLINE_MS)
+    );
+    expect(screen.getByRole('alert')).toBeTruthy();
+    expect(screen.getByRole('button')).toBeEnabled();
+  });
 });
 
 describe('an already-linked GitHub reads as done, not failed', () => {
@@ -836,7 +942,7 @@ describe('honest sync status while publishing is on', () => {
     }
   );
 
-  it.each(['account', 'timeout'] as const)(
+  it.each(['account', 'timeout', 'local-state'] as const)(
     'shows a failed %s sync as failed and still retrying, with the profile age',
     async failure => {
       electronPanel({ autoPublish: true, published: true });

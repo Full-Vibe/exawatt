@@ -1,9 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import {
-  localLogAssurance,
-  OPERATOR_STATS_SYNC_DETAIL_MAX,
-  type ConsumptionSample,
-} from '@exawatt/core';
+import { localLogAssurance, type ConsumptionSample } from '@exawatt/core';
 import { COMPATIBLE_SERVICE_PROBLEM_DETAIL_MAX } from '@exawatt/core/distribution';
 import {
   planLocalOperatorStats,
@@ -108,7 +104,7 @@ describe('Operator stats sync record', () => {
       retryable: false,
       status: 400,
       code: 'invalid_request',
-      detail: 'runs[128].elapsedMs is out of bounds',
+      detail: 'problem reading',
     };
 
     recordOperatorStatsSyncEvent(event, record, persist);
@@ -118,7 +114,7 @@ describe('Operator stats sync record', () => {
       retryable: false,
       status: 400,
       code: 'invalid_request',
-      detail: 'runs[128].elapsedMs is out of bounds',
+      detail: 'problem reading',
     });
     expect(persist).toHaveBeenCalledWith(event);
   });
@@ -147,7 +143,12 @@ describe('Operator stats sync record', () => {
     const persist = vi.fn(() => ({}));
     expect(() =>
       recordOperatorStatsSyncEvent(
-        { kind: 'published', at: 'yesterday', coverage: null },
+        {
+          kind: 'published',
+          at: 'yesterday',
+          coverage: null,
+          'private text': 'secret',
+        },
         record,
         persist
       )
@@ -160,7 +161,7 @@ describe('Operator stats sync record', () => {
 
   // BUG-356 (8.6): the service codec allows a longer detail than this
   // recorder used to accept, so those failures were never recorded at all.
-  it('records a failure whose detail is as long as the service may send, clipped to the shared bound', () => {
+  it('records a refusal without copying any private detail or token prefix', () => {
     const record = vi.fn();
     const persist = vi.fn(() => ({}));
     const failure = {
@@ -178,18 +179,49 @@ describe('Operator stats sync record', () => {
       persist
     );
     recordOperatorStatsSyncEvent(
-      { ...failure, detail: 'd'.repeat(OPERATOR_STATS_SYNC_DETAIL_MAX * 4) },
+      {
+        ...failure,
+        detail: 'd'.repeat(480) + 'Bearer secret_token_straddling_the_clip',
+      },
       record,
       persist
     );
 
-    expect(OPERATOR_STATS_SYNC_DETAIL_MAX).toBe(
-      COMPATIBLE_SERVICE_PROBLEM_DETAIL_MAX
-    );
     expect(persist).toHaveBeenCalledTimes(2);
     for (const [event, fields] of record.mock.calls) {
       expect(event).toBe('operator-stats.sync-failed');
-      expect(fields.detail).toBe('d'.repeat(OPERATOR_STATS_SYNC_DETAIL_MAX));
+      expect(fields.detail).toBeNull();
     }
   });
+
+  it.each(['session', 'identity'])(
+    'persists %s network errors through the real IPC parser',
+    detail => {
+      const record = vi.fn();
+      const persist = vi.fn(() => ({}));
+      recordOperatorStatsSyncEvent(
+        {
+          kind: 'failed',
+          at: SINCE,
+          failure: 'account',
+          retryable: true,
+          status: 0,
+          code: null,
+          detail,
+        },
+        record,
+        persist
+      );
+      const event = expect.objectContaining({
+        failure: 'account',
+        status: null,
+        detail,
+      });
+      expect(persist).toHaveBeenCalledExactlyOnceWith(event);
+      expect(record).toHaveBeenCalledExactlyOnceWith(
+        'operator-stats.sync-failed',
+        event
+      );
+    }
+  );
 });

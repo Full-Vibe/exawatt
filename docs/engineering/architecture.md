@@ -657,8 +657,9 @@ succeed is handed to main over `feedback:record-delivery` and written to
 `logs/main.jsonl` (`feedback.send-failed`, `feedback.send-partial`,
 `feedback.sent-after-retry`, `feedback.sent-without-image`) with its stage,
 failure class, status, duration and attempt id, and never the report's
-content. One classification (`src/lib/feedback/delivery.ts`) feeds that
-record, the composer's wording and the analytics count. The screenshot and
+content. Both sides reconstruct diagnostic names and messages from the
+failure class. Neither copies exception text, headers or service prose.
+One classification (`src/lib/feedback/delivery.ts`) feeds that record, the composer's wording and the analytics count. The screenshot and
 app-details reads each have a deadline (`src/lib/feedback/evidence.ts`; main
 bounds `capturePage()` itself), so opening the composer cannot hang. Retry
 permission honors the service's explicit flag independently of failure certainty;
@@ -749,12 +750,15 @@ The consent boundary, last successful sync, cached hosted visibility, the
 publication cursor (last covered local date and the Run derivation the hosted
 history reflects), and the last failed sync live beside that preference in
 Electron's settings store, written by main through `operator-stats:record`,
-which also logs every failure to `logs/main.jsonl`. A sync always ends: its
-hosted calls carry the client deadline and the executor has its own, recording
-the step it stopped in. Signed out and unlinked are answers from the account
-service; a lookup that failed is a failed sync with a recorded reason. They are not in renderer
-`localStorage`: packaged Electron serves each launch from a different localhost
-port, so origin-scoped storage is not durable application state. An owner-only
+which also logs every failure to `logs/main.jsonl`. Packaged Electron serves
+each launch from a different localhost port, so these records need durable
+storage outside renderer `localStorage`. Hosted calls carry a client deadline
+and the executor has its own. It records the step that timed out and ignores
+late replies. The panel and executor share bounded account checks
+(`src/lib/operator-stats/account.ts`). Only a confirmed absence offers sign-in
+or GitHub linking. An unanswered check fails the sync or offers a panel retry.
+Panel-only checks use `operator-stats:account-failed` to log the step and
+timeout flag without changing the durable sync outcome. An owner-only
 authenticated metadata read recovers the original hosted `joined_at` boundary
 for profiles created before this repair; new profiles anchor at the switch-on
 instant and never upload pre-consent history. The renderer owns account auth,

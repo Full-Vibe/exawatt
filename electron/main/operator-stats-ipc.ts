@@ -129,6 +129,18 @@ export function registerOperatorStatsIPC(
     }
     return plan;
   });
+  handleTrusted(
+    'operator-stats:account-failed',
+    (_event, step: unknown, timedOut: unknown) => {
+      record('operator-stats.account-failed', {
+        step:
+          step === 'identity' || step === 'session' || step === 'link'
+            ? step
+            : null,
+        timedOut: timedOut === true,
+      });
+    }
+  );
   handleTrusted('operator-stats:record', (_event, raw: unknown) =>
     recordOperatorStatsSyncEvent(raw, record)
   );
@@ -151,7 +163,9 @@ export function recordOperatorStatsSyncEvent(
     record('operator-stats.record-invalid', {
       fields:
         raw && typeof raw === 'object' && !Array.isArray(raw)
-          ? Object.keys(raw).slice(0, 32)
+          ? ['kind', 'at', 'coverage', 'failure', 'status'].filter(key =>
+              Object.hasOwn(raw, key)
+            )
           : typeof raw,
     });
     throw new Error('Invalid operator stats sync event');
