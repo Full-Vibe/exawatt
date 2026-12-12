@@ -22,6 +22,9 @@ import type { ITheme } from '@xterm/xterm';
 import { ChevronDown, ChevronUp, X } from 'lucide-react';
 import '@xterm/xterm/css/xterm.css';
 import { useAppearance } from '@/components/appearance/appearance-provider';
+import { callBridge } from '@/lib/bridge';
+import { PaneRetry, reportPaneFailure } from './workspace-pane-boundary';
+import { replayTerminal } from './terminal-replay';
 import { CommandMenu } from './command-menu';
 import { registerTerminalCommandHandle } from './terminal-command-handles';
 import { FOCUS_ACTIVE_TERMINAL_EVENT } from './session-jump';
@@ -90,6 +93,8 @@ export function TerminalPane({
   useEffect(() => {
     if (layout !== 'hidden') setHasBeenVisible(true);
   }, [layout]);
+  const [attempt, setAttempt] = useState(0);
+  const [failedSession, setFailedSession] = useState<string | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResult, setSearchResult] = useState('0/0');
@@ -109,6 +114,7 @@ export function TerminalPane({
   } | null>(null);
   // latest xterm handle for activation and live font refresh
   const termRef = useRef<{
+    ensureRenderer(): void;
     focus(): void;
     fit(): void;
     copySelection(): void;
@@ -150,13 +156,18 @@ export function TerminalPane({
     (target: TerminalTarget) => {
       const api = window.electron?.pty;
       if (!api) return;
-      const opened =
+      void callBridge('pty.openTarget', () =>
         target.kind === 'url'
           ? api.openExternal(target.url)
-          : api.openPath(target.path, cwd);
-      void opened.catch((error: unknown) => {
+          : api.openPath(target.path, cwd)
+      ).then(outcome => {
+        if (outcome.status === 'answered') return;
+        if (outcome.status === 'unanswered') {
+          setNotice('Check whether the link opened before trying again.');
+          return;
+        }
         setNotice(
-          `Could not open ${terminalTargetLabel(target)}: ${describeOpenFailure(error)}`
+          `Could not open ${terminalTargetLabel(target)}: ${describeOpenFailure(outcome.error)}`
         );
       });
     },
@@ -192,7 +203,9 @@ export function TerminalPane({
         selectAll: () => termRef.current?.selectAll(),
         openLink: link => openTargetFromTerminal(link),
         copyLink: link => {
-          void window.electron?.pty?.copyText(terminalTargetCopyText(link));
+          void callBridge('pty.copyText', () =>
+            window.electron!.pty.copyText(terminalTargetCopyText(link))
+          );
         },
       }),
     [sessionId]
@@ -211,15 +224,23 @@ export function TerminalPane({
     const api = window.electron?.pty;
     if (!hasBeenVisible || !el || !paneEl || !api) return;
     let disposed = false;
+    const controller = new AbortController();
     // resources register the moment they exist (NOT in a batch at the end):
     // the destructor can run between any two awaits, and anything created
     // before it must still be released — splice makes disposal idempotent
     const cleanup: Array<() => void> = [];
     const dispose = () => {
-      for (const fn of cleanup.splice(0)) fn();
+      controller.abort();
+      for (const fn of cleanup.splice(0).reverse()) {
+        try {
+          fn();
+        } catch {
+          reportPaneFailure('Terminal cleanup failed');
+        }
+      }
     };
 
-    (async () => {
+    void (async () => {
       const [{ Terminal }, { FitAddon }, { SearchAddon }, { WebglAddon }] =
         await Promise.all([
           import('@xterm/xterm'),
@@ -276,14 +297,32 @@ export function TerminalPane({
         searchRef.current = null;
       });
       term.open(el);
-      try {
-        const webgl = new WebglAddon();
-        term.loadAddon(webgl);
-        const contextLoss = webgl.onContextLoss(() => webgl.dispose());
-        cleanup.push(() => contextLoss.dispose());
-      } catch {
-        // Canvas renderer remains active when WebGL is unavailable.
-      }
+      // Hidden terminals may be evicted when the browser exhausts its
+      // context pool. Reclaim on reveal, never by evicting another visible
+      // terminal from a hidden one. xterm restores its DOM renderer on disposal.
+      let accelerated = false;
+      let retryFrame: number | undefined;
+      const ensureRenderer = () => {
+        if (disposed || accelerated || layoutRef.current === 'hidden') return;
+        try {
+          const webgl = new WebglAddon();
+          term.loadAddon(webgl);
+          accelerated = true;
+          webgl.onContextLoss(() => {
+            if (disposed) return;
+            reportPaneFailure('Terminal WebGL context lost');
+            accelerated = false;
+            webgl.dispose();
+            retryFrame = requestAnimationFrame(ensureRenderer);
+          });
+        } catch {
+          reportPaneFailure('Terminal WebGL unavailable');
+        }
+      };
+      ensureRenderer();
+      cleanup.push(() => {
+        if (retryFrame !== undefined) cancelAnimationFrame(retryFrame);
+      });
       // ONE provider for recognised text: URLs and local paths come out of
       // the same vocabulary, so priority ordering between competing
       // providers can no longer decide that a line's paths do not exist.
@@ -330,7 +369,13 @@ export function TerminalPane({
       // Everything xterm sends to the PTY goes through one line, so keys
       // pressed while a paste reads the clipboard follow the paste.
       const input = createTerminalInputOrder((data, operatorEngaged) => {
-        void api.write(sessionId, data, operatorEngaged);
+        if (disposed) return;
+        void callBridge('pty.write', () =>
+          api.write(sessionId, data, operatorEngaged)
+        ).then(result => {
+          if (!disposed && result.status !== 'answered')
+            setNotice('Check the terminal before sending that input again.');
+        });
       });
       // paste is ONE verb with ONE implementation (D28): ⌘V, Edit ▸ Paste and
       // the menu's Paste all read the clipboard in main, which turns copied
@@ -340,7 +385,17 @@ export function TerminalPane({
       // data event fires synchronously, so the mark labels it operator input.
       const paste = () =>
         input.paste(
-          async () => (await api.clipboardRead()).text,
+          async () => {
+            // The preload deadline bounds this queue turn, including the
+            // clipboard read. No late answer can overtake a released key.
+            const clip = await callBridge('pty.clipboardRead', () =>
+              api.clipboardRead()
+            );
+            if (clip.status === 'answered') return clip.value.text;
+            if (!disposed)
+              setNotice('Couldn’t read the clipboard. Try pasting again.');
+            return '';
+          },
           text => {
             if (disposed) return;
             markOperatorInput();
@@ -381,7 +436,8 @@ export function TerminalPane({
             break;
           case 'copy': {
             const selection = term.getSelection();
-            if (selection) void api.copyText(selection);
+            if (selection)
+              void callBridge('pty.copyText', () => api.copyText(selection));
             break;
           }
           case 'paste':
@@ -412,15 +468,20 @@ export function TerminalPane({
         measure: el,
         term,
         fit: () => fit.fit(),
-        resize: (cols, rows) => void api.resize(sessionId, cols, rows),
+        resize: (cols, rows) =>
+          void callBridge('pty.resize', () =>
+            api.resize(sessionId, cols, rows)
+          ),
         frozen: () => layoutRef.current === 'hidden', // frozen while hidden
       });
       termRef.current = {
+        ensureRenderer,
         focus: () => term.focus(),
         fit: syncSize,
         copySelection: () => {
           const selection = term.getSelection();
-          if (selection) void api.copyText(selection);
+          if (selection)
+            void callBridge('pty.copyText', () => api.copyText(selection));
         },
         paste,
         selectAll: () => term.selectAll(),
@@ -465,45 +526,20 @@ export function TerminalPane({
       });
       cleanup.push(() => rendered.dispose());
 
-      // Subscribe before taking the replay snapshot. Absolute cursors make the
-      // handoff lossless without replaying bytes emitted during the IPC call.
-      let snapshotCursor = Number.POSITIVE_INFINITY;
-      const pendingData: Array<{ data: string; cursor: number }> = [];
-      const offData = api.onData(({ id, data, cursor }) => {
-        if (id !== sessionId) return;
-        if (snapshotCursor === Number.POSITIVE_INFINITY) {
-          pendingData.push({ data, cursor });
-        } else if (cursor > snapshotCursor) {
-          writeAt(data, cursor);
-          snapshotCursor = cursor;
-        }
+      const replayed = await replayTerminal({
+        api,
+        sessionId,
+        signal: controller.signal,
+        onDispose: off => cleanup.push(off),
+        writeAt,
+        painted: cursor => liveness.painted(cursor),
       });
-      cleanup.push(offData);
-      const snapshot = await api.bufferSnapshot(sessionId);
-      if (disposed) {
-        // unmounted while the buffer fetch was in flight — the destructor
-        // already ran; release what was created since
+      if (disposed) return;
+      if (!replayed) {
         dispose();
+        setFailedSession(sessionId);
         return;
       }
-      const catchup = await api.bufferSince(sessionId, snapshot.cursor);
-      if (disposed) {
-        dispose();
-        return;
-      }
-      // the replay's last write carries its cursor; an empty replay has
-      // nothing to paint up to it
-      if (snapshot.text && catchup.text) term.write(snapshot.text);
-      const replayTail = catchup.text || snapshot.text;
-      if (replayTail) writeAt(replayTail, catchup.cursor);
-      else liveness.painted(catchup.cursor);
-      snapshotCursor = catchup.cursor;
-      for (const item of pendingData) {
-        if (item.cursor <= snapshotCursor) continue;
-        writeAt(item.data, item.cursor);
-        snapshotCursor = item.cursor;
-      }
-      pendingData.length = 0;
       syncSize();
       if (activeRef.current) term.focus();
       // Late re-sync for TUIs that were mid-init when a resize landed
@@ -515,9 +551,14 @@ export function TerminalPane({
         syncSize();
         if (layoutRef.current === 'hidden') return;
         const { cols, rows } = term;
-        void api
-          .resize(sessionId, cols, rows > 1 ? rows - 1 : rows + 1)
-          .then(() => api.resize(sessionId, cols, rows));
+        void callBridge('pty.resize', () =>
+          api.resize(sessionId, cols, rows > 1 ? rows - 1 : rows + 1)
+        ).then(() => {
+          if (!disposed)
+            void callBridge('pty.resize', () =>
+              api.resize(sessionId, term.cols, term.rows)
+            );
+        });
       }, 1500);
       cleanup.push(() => clearTimeout(resync));
 
@@ -553,13 +594,18 @@ export function TerminalPane({
             delete w.__XTERMS__[sessionId];
         });
       }
-    })();
+    })().catch(() => {
+      if (disposed) return;
+      reportPaneFailure('Terminal attachment failed');
+      dispose();
+      setFailedSession(sessionId);
+    });
 
     return () => {
       disposed = true;
       dispose();
     };
-  }, [cwd, hasBeenVisible, sessionId]);
+  }, [attempt, hasBeenVisible, sessionId]);
 
   useEffect(() => {
     if (!searchOpen || !searchQuery) {
@@ -617,7 +663,10 @@ export function TerminalPane({
   useEffect(() => {
     livenessRef.current?.shown(layout !== 'hidden');
     if (!termRef.current) return;
-    if (layout !== 'hidden') termRef.current.fit();
+    if (layout !== 'hidden') {
+      termRef.current.ensureRenderer();
+      termRef.current.fit();
+    }
     if (active) termRef.current.focus();
   }, [active, layout]);
 
@@ -664,6 +713,15 @@ export function TerminalPane({
       }}
     >
       <div ref={container} className="absolute inset-0" />
+      {failedSession === sessionId && (
+        <PaneRetry
+          message="Couldn’t connect to this terminal."
+          retry={() => {
+            setFailedSession(null);
+            setAttempt(previous => previous + 1);
+          }}
+        />
+      )}
       {searchOpen && (
         <div
           ref={searchBar}

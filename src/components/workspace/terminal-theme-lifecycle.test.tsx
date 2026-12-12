@@ -14,7 +14,11 @@ import {
 import type { ResolvedAppearance } from '@/lib/appearance/types';
 import { TerminalPane } from './terminal-pane';
 import { resolveTerminalFont } from './terminal-font';
-import { installBridgeDouble } from '@/test-support/desktop-bridge-double';
+import { WorkspacePaneBoundary } from './workspace-pane-boundary';
+import {
+  installBridgeDouble,
+  unansweredBridgeCall,
+} from '@/test-support/desktop-bridge-double';
 
 const xterm = vi.hoisted(() => {
   const state = {
@@ -22,6 +26,7 @@ const xterm = vi.hoisted(() => {
     terminals: [] as MockTerminal[],
     fitCalls: 0,
     disposeCalls: 0,
+    lost: [] as Array<() => void>,
   };
 
   class MockTerminal {
@@ -101,7 +106,8 @@ const xterm = vi.hoisted(() => {
   }
 
   class WebglAddon {
-    onContextLoss() {
+    onContextLoss(listener: () => void) {
+      state.lost.push(listener);
       return { dispose: vi.fn() };
     }
     dispose() {}
@@ -148,6 +154,7 @@ beforeEach(() => {
   xterm.state.terminals.length = 0;
   xterm.state.fitCalls = 0;
   xterm.state.disposeCalls = 0;
+  xterm.state.lost.length = 0;
 
   class ResizeObserverMock {
     observe() {}
@@ -179,6 +186,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -370,5 +378,127 @@ describe('terminal paste', () => {
     view.unmount();
     await act(async () => settle({ kind: 'text', text: 'late' }));
     expect(pty.write).not.toHaveBeenCalled();
+  });
+});
+
+describe('terminal recovery', () => {
+  const pane = <TerminalPane active cwd="/tmp" sessionId="live-1" />;
+
+  it('recreates a lost renderer without replaying the terminal, even after cwd changes', async () => {
+    const view = render(pane);
+    await waitFor(() => expect(xterm.state.lost).toHaveLength(1));
+    const term = xterm.state.terminals[0];
+    view.rerender(<TerminalPane active cwd="/other" sessionId="live-1" />);
+    xterm.state.lost[0]();
+    await waitFor(() => expect(xterm.state.lost).toHaveLength(2));
+    expect(xterm.state.terminals).toEqual([term]);
+  });
+
+  it('keeps the subscription through both unanswered reads and replays raced output once', async () => {
+    const pty = window.electron!.pty;
+    vi.useFakeTimers();
+    vi.mocked(pty.bufferSnapshot).mockImplementationOnce(
+      unansweredBridgeCall('pty:buffer-snapshot', 50)
+    );
+    vi.mocked(pty.bufferSince)
+      .mockImplementationOnce(unansweredBridgeCall('pty:buffer-since', 50))
+      .mockImplementationOnce(async () => {
+        const receive = vi.mocked(pty.onData).mock.calls[0][0];
+        for (const cursor of [2, 3])
+          receive({
+            id: 'live-1',
+            durableSessionId: 'd',
+            cursor,
+            data: String(cursor),
+          });
+        return { text: '2', cursor: 2, truncated: false };
+      });
+    const view = render(pane);
+    await act(async () => {
+      await vi.dynamicImportSettled();
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(pty.onData).toHaveBeenCalledOnce();
+    expect(xterm.state.terminals[0].writes.join('')).toBe('live history23');
+    expect(view.queryByRole('alert')).toBeNull();
+  });
+
+  it('rejects an incomplete replay, releases the listener and lets the operator retry', async () => {
+    const pty = window.electron!.pty;
+    vi.useFakeTimers();
+    vi.mocked(pty.bufferSince).mockImplementation(async () => {
+      vi.mocked(pty.onData).mock.calls[0][0]({
+        id: 'live-1',
+        durableSessionId: 'd',
+        cursor: 2,
+        data: 'a'.repeat(1024 * 1024),
+      });
+      return { text: '', cursor: 1, truncated: false };
+    });
+    const view = render(pane);
+    await act(async () => {
+      await vi.dynamicImportSettled();
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(vi.mocked(pty.onData).mock.results[0].value).toHaveBeenCalledOnce();
+    expect(xterm.state.terminals[0].writes).toEqual([]);
+    vi.mocked(pty.bufferSince).mockResolvedValue({
+      text: '',
+      cursor: 1,
+      truncated: false,
+    });
+    fireEvent.click(view.getByRole('button'));
+    await act(async () => {
+      await vi.dynamicImportSettled();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(view.queryByRole('alert')).toBeNull();
+    expect(xterm.state.terminals.at(-1)?.writes).toEqual(['live history']);
+  });
+
+  it('lets queued keys through in order after an unanswered paste', async () => {
+    const pty = window.electron!.pty;
+    render(pane);
+    await waitFor(() =>
+      expect(xterm.state.terminals[0]?.dataListeners).toHaveLength(1)
+    );
+    vi.useFakeTimers();
+    vi.mocked(pty.clipboardRead).mockImplementation(
+      unansweredBridgeCall('pty:clipboard-read', 50)
+    );
+    const term = xterm.state.terminals[0];
+    term.keyHandler!(new KeyboardEvent('keydown', { key: 'v', metaKey: true }));
+    term.dataListeners[0]('a');
+    term.dataListeners[0]('b');
+    expect(pty.write).not.toHaveBeenCalled();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(vi.mocked(pty.write).mock.calls.map(([, key]) => key)).toEqual([
+      'a',
+      'b',
+    ]);
+  });
+
+  it('contains a render error and retries just that tab', async () => {
+    let broken = true;
+    function Fault() {
+      if (broken) throw new Error('pane failed');
+      return <output />;
+    }
+    const view = render(
+      <>
+        <WorkspacePaneBoundary layout="left">{pane}</WorkspacePaneBoundary>
+        <WorkspacePaneBoundary layout="right">
+          <Fault />
+        </WorkspacePaneBoundary>
+      </>,
+      { onCaughtError: () => undefined }
+    );
+    await waitFor(() => expect(xterm.state.terminals).toHaveLength(1));
+    broken = false;
+    fireEvent.click(view.getByRole('button'));
+    expect(view.queryByRole('alert')).toBeNull();
+    expect(xterm.state.disposeCalls).toBe(0);
   });
 });

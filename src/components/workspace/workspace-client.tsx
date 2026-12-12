@@ -17,12 +17,12 @@ import { observeSettings } from '@/lib/settings/settings-read';
  * same session system (see docs/product/operator-workflow.md).
  */
 import { sessionTabSource } from './harnesses';
+import { WorkspacePaneBoundary } from './workspace-pane-boundary';
 import { WorkspaceStorageRecovery } from './workspace-storage-recovery';
 import { WorkspaceLoading, workspaceStageSurface } from './workspace-stage';
 import { sessionDelegationBusy } from './session-status';
 import { LiveSessionModelControl } from './live-session-model-control';
 import {
-  Fragment,
   useCallback,
   useEffect,
   useEffectEvent,
@@ -2495,20 +2495,21 @@ export function WorkspaceClient() {
                         // used to mount only while visible, so ⌘2 then ⌘1
                         // threw all three away (BUG-148).
                         return (
-                          <RemoteAgentPane
-                            key={tab.id}
-                            layout={layout}
-                            onActivate={
-                              tab.id !== activeTab?.id
-                                ? () => selectTab(dir, tab.id)
-                                : undefined
-                            }
-                            onApproveWriteAccess={approveSourceWriteAccess}
-                            onReconnect={reconnectSource}
-                            onRequestWriteAccess={requestSourceWriteAccess}
-                            roster={remoteRoster}
-                            tab={tab}
-                          />
+                          <WorkspacePaneBoundary key={tab.id} layout={layout}>
+                            <RemoteAgentPane
+                              layout={layout}
+                              onActivate={
+                                tab.id !== activeTab?.id
+                                  ? () => selectTab(dir, tab.id)
+                                  : undefined
+                              }
+                              onApproveWriteAccess={approveSourceWriteAccess}
+                              onReconnect={reconnectSource}
+                              onRequestWriteAccess={requestSourceWriteAccess}
+                              roster={remoteRoster}
+                              tab={tab}
+                            />
+                          </WorkspacePaneBoundary>
                         );
                       }
                       const incarnation =
@@ -2519,7 +2520,7 @@ export function WorkspaceClient() {
                         // keeps the xterm and its buffer across the exit.
                         const ended = tab.sessionId === null;
                         return (
-                          <Fragment key={tab.id}>
+                          <WorkspacePaneBoundary key={tab.id} layout={layout}>
                             <TerminalPane
                               key={incarnation}
                               sessionId={incarnation}
@@ -2546,7 +2547,7 @@ export function WorkspaceClient() {
                                 />
                               </div>
                             )}
-                          </Fragment>
+                          </WorkspacePaneBoundary>
                         );
                       }
                       if (layout === 'hidden') return null;
@@ -2560,43 +2561,44 @@ export function WorkspaceClient() {
                       const project = projects.find(p => p.dir === dir);
                       if (!project) return null;
                       return (
-                        <div
-                          key={tab.id}
-                          data-pane={layout}
-                          className={LAYOUT_CLASS[layout]}
-                          style={
-                            layout === 'right'
-                              ? {
-                                  borderLeft: `1px solid ${HUD.strokeSoft}`,
-                                }
-                              : undefined
-                          }
-                          onMouseDown={
-                            tab.id !== activeTab?.id
-                              ? () => selectTab(dir, tab.id)
-                              : undefined
-                          }
-                        >
-                          {tab.resumeState === 'resuming' ? (
-                            <p
-                              className="absolute inset-0 flex items-center justify-center text-sm"
-                              style={{ color: HUD.textDim }}
-                            >
-                              {sessionLifecyclePresentation(tab).line}
-                            </p>
-                          ) : (
-                            <div className="absolute inset-0 flex min-h-0 flex-col">
-                              <SessionRestorePanel
-                                tab={tab}
-                                onResumeTab={resumeTab}
-                              />
-                              <PausedAgentRecord
-                                tab={tab}
-                                summary={summaries[tab.durableSessionId]}
-                              />
-                            </div>
-                          )}
-                        </div>
+                        <WorkspacePaneBoundary key={tab.id} layout={layout}>
+                          <div
+                            data-pane={layout}
+                            className={LAYOUT_CLASS[layout]}
+                            style={
+                              layout === 'right'
+                                ? {
+                                    borderLeft: `1px solid ${HUD.strokeSoft}`,
+                                  }
+                                : undefined
+                            }
+                            onMouseDown={
+                              tab.id !== activeTab?.id
+                                ? () => selectTab(dir, tab.id)
+                                : undefined
+                            }
+                          >
+                            {tab.resumeState === 'resuming' ? (
+                              <p
+                                className="absolute inset-0 flex items-center justify-center text-sm"
+                                style={{ color: HUD.textDim }}
+                              >
+                                {sessionLifecyclePresentation(tab).line}
+                              </p>
+                            ) : (
+                              <div className="absolute inset-0 flex min-h-0 flex-col">
+                                <SessionRestorePanel
+                                  tab={tab}
+                                  onResumeTab={resumeTab}
+                                />
+                                <PausedAgentRecord
+                                  tab={tab}
+                                  summary={summaries[tab.durableSessionId]}
+                                />
+                              </div>
+                            )}
+                          </div>
+                        </WorkspacePaneBoundary>
                       );
                     })}
                   {/* the new-Agent surface: the ⌘T draft tab's pane once one
@@ -2623,57 +2625,64 @@ export function WorkspaceClient() {
                           : undefined
                       }
                     >
-                      <ComposerViewport>
-                        <AgentComposer
-                          projectDir={composerProject.dir}
-                          projectName={composerProject.name}
-                          initialSource={
-                            composerTab?.draftSource &&
-                            isAgentSourceId(composerTab.draftSource)
-                              ? composerTab.draftSource
-                              : // ENG-046 O3: an empty Project opened from a
-                                // suggestion recommends the harness that
-                                // knows its folder.
-                                !composerTab
-                                ? suggestedSources[composerProject.dir]
-                                : undefined
-                          }
-                          initialTask={composerTab?.draftTask ?? undefined}
-                          initialModel={composerTab?.draftModel ?? undefined}
-                          initialEffort={composerTab?.draftEffort ?? undefined}
-                          initialWorktree={composerTab?.draftWorktree}
-                          initialBranch={composerTab?.draftBranch ?? undefined}
-                          initialRoadmapItemId={
-                            composerTab?.draftRoadmapItemId ?? undefined
-                          }
-                          roadmapItems={launchRoadmapItems}
-                          onLaunch={opts =>
-                            launch(
+                      <WorkspacePaneBoundary layout="full">
+                        <ComposerViewport>
+                          <AgentComposer
+                            projectDir={composerProject.dir}
+                            projectName={composerProject.name}
+                            initialSource={
+                              composerTab?.draftSource &&
+                              isAgentSourceId(composerTab.draftSource)
+                                ? composerTab.draftSource
+                                : // ENG-046 O3: an empty Project opened from a
+                                  // suggestion recommends the harness that
+                                  // knows its folder.
+                                  !composerTab
+                                  ? suggestedSources[composerProject.dir]
+                                  : undefined
+                            }
+                            initialTask={composerTab?.draftTask ?? undefined}
+                            initialModel={composerTab?.draftModel ?? undefined}
+                            initialEffort={
+                              composerTab?.draftEffort ?? undefined
+                            }
+                            initialWorktree={composerTab?.draftWorktree}
+                            initialBranch={
+                              composerTab?.draftBranch ?? undefined
+                            }
+                            initialRoadmapItemId={
+                              composerTab?.draftRoadmapItemId ?? undefined
+                            }
+                            roadmapItems={launchRoadmapItems}
+                            onLaunch={opts =>
+                              launch(
+                                composerTab
+                                  ? { ...opts, reuseTabId: composerTab.id }
+                                  : opts
+                              )
+                            }
+                            onReopenConversation={durableSessionId =>
+                              reopenClosedSession(
+                                durableSessionId,
+                                composerTab?.id
+                              )
+                            }
+                            onUserInteraction={() =>
+                              retainProject(composerProject.dir)
+                            }
+                            onDraftChange={
                               composerTab
-                                ? { ...opts, reuseTabId: composerTab.id }
-                                : opts
-                            )
-                          }
-                          onReopenConversation={durableSessionId =>
-                            reopenClosedSession(
-                              durableSessionId,
-                              composerTab?.id
-                            )
-                          }
-                          onUserInteraction={() =>
-                            retainProject(composerProject.dir)
-                          }
-                          onDraftChange={
-                            composerTab
-                              ? patch => updateDraft(composerTab.id, patch)
-                              : undefined
-                          }
-                          onDraftIntent={patch => {
-                            if (composerTab) updateDraft(composerTab.id, patch);
-                            else createDraftTab(composerProject.dir, patch);
-                          }}
-                        />
-                      </ComposerViewport>
+                                ? patch => updateDraft(composerTab.id, patch)
+                                : undefined
+                            }
+                            onDraftIntent={patch => {
+                              if (composerTab)
+                                updateDraft(composerTab.id, patch);
+                              else createDraftTab(composerProject.dir, patch);
+                            }}
+                          />
+                        </ComposerViewport>
+                      </WorkspacePaneBoundary>
                     </div>
                   )}
                 </>
