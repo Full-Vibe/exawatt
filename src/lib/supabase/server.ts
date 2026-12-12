@@ -2,6 +2,14 @@ import { createServerClient } from '@supabase/ssr';
 import { cookies } from 'next/headers';
 import type { DistributionContractV2 } from '@exawatt/core/distribution';
 import { resolvedDistribution } from '@/lib/distribution/resolved';
+import { boundedFetch } from '@/lib/server/authenticated-supabase';
+
+/**
+ * Every call this client makes is bounded. Without it a stalled account
+ * service held a page render or server action open until the platform ended
+ * the function, and nothing said why (BUG-363).
+ */
+const ACCOUNT_CALL_TIMEOUT_MS = 8_000;
 
 export async function createOptionalServerClient(
   distribution: DistributionContractV2
@@ -11,6 +19,7 @@ export async function createOptionalServerClient(
   const cookieStore = await cookies();
 
   return createServerClient(account.supabaseUrl, account.supabaseAnonKey, {
+    global: { fetch: boundedFetch(fetch, ACCOUNT_CALL_TIMEOUT_MS) },
     cookies: {
       getAll() {
         return cookieStore.getAll();

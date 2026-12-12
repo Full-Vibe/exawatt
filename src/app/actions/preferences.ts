@@ -1,5 +1,8 @@
 'use server';
 
+import type { User } from '@supabase/supabase-js';
+import { failureCause } from '@/lib/server/failure-cause';
+import { lookUpUser } from '@/lib/server/authenticated-supabase';
 import { accountServerClient } from '@/lib/supabase/server';
 import type { ShortcutOverride } from '@/types/shortcuts';
 
@@ -28,14 +31,38 @@ export type ShortcutSyncOutcome =
   | { status: 'error'; message: string }
   | { status: 'synced' };
 
+const SYNC_UNAVAILABLE = 'The account service did not answer';
+
+/**
+ * Who holds the session, as the three answers the account service can give.
+ * `unavailable` is not `signed-out`: reading a slow or failing lookup as
+ * "nobody is signed in" stopped a signed-in person's shortcuts syncing with
+ * nothing to say why (BUG-363).
+ */
+async function sessionUser(
+  supabase: Parameters<typeof lookUpUser>[0]
+): Promise<
+  { status: 'ok'; user: User } | { status: 'signed-out' } | { status: 'error' }
+> {
+  const lookup = await lookUpUser(supabase);
+  if (lookup.status === 'ok') return lookup;
+  if (lookup.status === 'rejected') return { status: 'signed-out' };
+  console.error(
+    JSON.stringify({
+      event: 'preferences.account-unavailable',
+      cause: failureCause(lookup.cause),
+    })
+  );
+  return { status: 'error' };
+}
+
 export async function getKeyboardShortcuts(): Promise<RemoteShortcutOverrides> {
   const supabase = await accountServerClient();
   if (!supabase) return { status: 'unavailable' };
 
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return { status: 'signed-out' };
+  const session = await sessionUser(supabase);
+  if (session.status !== 'ok') return session;
+  const { user } = session;
 
   const { data, error } = await supabase
     .from('user_preferences')
@@ -62,10 +89,12 @@ export async function updateKeyboardShortcuts(
   const supabase = await accountServerClient();
   if (!supabase) return { status: 'unavailable' };
 
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return { status: 'signed-out' };
+  const session = await sessionUser(supabase);
+  if (session.status === 'error') {
+    return { status: 'error', message: SYNC_UNAVAILABLE };
+  }
+  if (session.status !== 'ok') return session;
+  const { user } = session;
 
   const { error } = await supabase.from('user_preferences').upsert(
     {
@@ -88,10 +117,12 @@ export async function resetKeyboardShortcuts(): Promise<ShortcutSyncOutcome> {
   const supabase = await accountServerClient();
   if (!supabase) return { status: 'unavailable' };
 
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return { status: 'signed-out' };
+  const session = await sessionUser(supabase);
+  if (session.status === 'error') {
+    return { status: 'error', message: SYNC_UNAVAILABLE };
+  }
+  if (session.status !== 'ok') return session;
+  const { user } = session;
 
   const { error } = await supabase
     .from('user_preferences')
