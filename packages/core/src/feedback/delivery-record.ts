@@ -32,11 +32,7 @@ export type FeedbackDeliveryOutcome =
 
 /** Where a send was when it stopped: before any request existed, before
  *  response headers, or after them. */
-const FEEDBACK_DELIVERY_STAGES = [
-  'preparing',
-  'sending',
-  'reading',
-] as const;
+const FEEDBACK_DELIVERY_STAGES = ['preparing', 'sending', 'reading'] as const;
 
 export type FeedbackDeliveryStage = (typeof FEEDBACK_DELIVERY_STAGES)[number];
 
@@ -92,14 +88,34 @@ export interface FeedbackDeliveryRecord {
   certainty: (typeof CERTAINTIES)[number] | null;
   /** The receipt's own word on whether this key was already saved. */
   duplicate: boolean | null;
-  /** The thrown value's name and message. Platform or client text, never the
-   *  report's. */
+  /** Fixed diagnostics derived from the classification at both ends. */
   errorName: string | null;
   errorMessage: string | null;
 }
 
-const FEEDBACK_DELIVERY_ERROR_NAME_MAX = 80;
-export const FEEDBACK_DELIVERY_ERROR_MESSAGE_MAX = 300;
+// Neither a platform exception nor a service response is safe diagnostic
+// text. Reconstruct these fields in main, even for an older renderer.
+const DESCRIPTIONS: Record<FeedbackDeliveryFailure, [string, string | null]> = {
+  timeout: ['TimeoutError', 'The service deadline passed.'],
+  aborted: ['AbortError', 'The request was cancelled.'],
+  transport: ['TransportError', 'The connection failed.'],
+  'response-lost': ['ResponseLostError', 'The response body was lost.'],
+  protocol: ['CompatibleServiceProtocolError', 'Invalid service response.'],
+  problem: ['CompatibleServiceProblemError', null],
+  'signed-out': ['FeedbackSignedOutError', 'Sign-in required.'],
+  'not-configured': ['FeedbackNotConfiguredError', 'No feedback service.'],
+  'too-large': ['ProductFeedbackRequestSizeError', 'Report too large.'],
+  unknown: ['UnknownError', null],
+};
+
+export function describeFeedbackFailure(
+  failure: FeedbackDeliveryFailure | null
+) {
+  const [errorName, errorMessage] = failure
+    ? DESCRIPTIONS[failure]
+    : [null, null];
+  return { errorName, errorMessage };
+}
 
 const UUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -118,12 +134,6 @@ function bounded(value: unknown, minimum: number, maximum: number) {
     : null;
 }
 
-function clipped(value: unknown, maximum: number): string | null {
-  return typeof value === 'string' && value.length > 0
-    ? value.slice(0, maximum)
-    : null;
-}
-
 function flag(value: unknown): boolean | null {
   return typeof value === 'boolean' ? value : null;
 }
@@ -131,7 +141,7 @@ function flag(value: unknown): boolean | null {
 /**
  * Validates a record crossing the renderer→main boundary. Only an outcome
  * main does not know is refused. Every other field is normalized instead: an
- * over-long string is clipped and a value of the wrong shape becomes null,
+ * untrusted message is discarded and a value of the wrong shape becomes null,
  * because a record with one field missing still says the send failed, and a
  * refused record says nothing (the defect BUG-356 found in the operator-stats
  * recorder).
@@ -143,6 +153,7 @@ export function parseFeedbackDeliveryRecord(
   const raw = value as Record<string, unknown>;
   const outcome = member(FEEDBACK_DELIVERY_OUTCOMES, raw.outcome);
   if (!outcome) return null;
+  const failure = member(FEEDBACK_DELIVERY_FAILURES, raw.failure);
   const status = bounded(raw.status, 0, 999);
   return {
     outcome,
@@ -160,18 +171,13 @@ export function parseFeedbackDeliveryRecord(
     hasDetails: raw.hasDetails === true,
     requestBytes: bounded(raw.requestBytes, 0, Number.MAX_SAFE_INTEGER),
     stage: member(FEEDBACK_DELIVERY_STAGES, raw.stage),
-    failure: member(FEEDBACK_DELIVERY_FAILURES, raw.failure),
+    failure,
     reason: member(REASONS, raw.reason),
     status: status !== null && status >= 100 && status <= 599 ? status : null,
-    code:
-      typeof raw.code === 'string' && CODE.test(raw.code) ? raw.code : null,
+    code: typeof raw.code === 'string' && CODE.test(raw.code) ? raw.code : null,
     retryable: flag(raw.retryable),
     certainty: member(CERTAINTIES, raw.certainty),
     duplicate: flag(raw.duplicate),
-    errorName: clipped(raw.errorName, FEEDBACK_DELIVERY_ERROR_NAME_MAX),
-    errorMessage: clipped(
-      raw.errorMessage,
-      FEEDBACK_DELIVERY_ERROR_MESSAGE_MAX
-    ),
+    ...describeFeedbackFailure(failure),
   };
 }

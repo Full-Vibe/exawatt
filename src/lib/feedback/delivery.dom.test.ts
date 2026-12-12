@@ -4,6 +4,7 @@ import {
   CompatibleServiceProtocolError,
   CompatibleServiceUnansweredError,
   FEEDBACK_REQUEST_DEADLINE_MS,
+  fetchCompatibleService,
   ProductFeedbackRequestSizeError,
 } from '@exawatt/core/distribution';
 import { parseFeedbackDeliveryRecord } from '@exawatt/core';
@@ -91,7 +92,6 @@ describe('classifyFeedbackFailure', () => {
         certainty: 'unconfirmed',
         cause: 'service',
         analytics: 'server_error',
-        errorMessage: null,
       },
     },
     {
@@ -173,7 +173,6 @@ describe('classifyFeedbackFailure', () => {
         retryable: true,
         certainty: 'unconfirmed',
         analytics: 'unknown',
-        errorName: 'RangeError',
       },
     },
   ])('$name', ({ cause, expected }) => {
@@ -190,18 +189,44 @@ describe('classifyFeedbackFailure', () => {
     expect(classifyFeedbackFailure(cause, null).cause).toBe('unreachable');
   });
 
-  it('reads the platform error an unanswered call wraps', () => {
-    const cause = new CompatibleServiceUnansweredError(
-      'transport',
-      'sending',
-      null,
-      { cause: new TypeError('Failed to fetch') }
-    );
-    expect(classifyFeedbackFailure(cause, true)).toMatchObject({
-      errorName: 'TypeError',
-      errorMessage: 'Failed to fetch',
-    });
-  });
+  it.each(['transport', 'header'] as const)(
+    'keeps private %s text out of the exception message and the record',
+    async source => {
+      const secret =
+        'private report https://private.example/?token=private_token';
+      const cause = await fetchCompatibleService(
+        { url: 'https://example.test', protocolVersion: 1 },
+        {},
+        async () => {
+          if (source === 'transport')
+            throw Object.assign(new Error(secret), { name: secret });
+          return new Response(null, {
+            headers: { 'Exawatt-Service-Version': secret },
+          });
+        }
+      ).catch((error: Error) => error);
+      expect(cause).toBeInstanceOf(Error);
+      if (!(cause instanceof Error)) throw new Error('Expected a failure');
+      const failure = classifyFeedbackFailure(cause, true);
+      const record = feedbackDeliveryRecord({
+        outcome: 'failed',
+        request: REQUEST,
+        sends: 1,
+        durationMs: 12,
+        failure,
+      });
+      expect(record.failure).toBe(
+        source === 'transport' ? 'transport' : 'protocol'
+      );
+      expect(
+        JSON.stringify([
+          cause.message,
+          record,
+          parseFeedbackDeliveryRecord(record),
+        ])
+      ).not.toContain('private');
+    }
+  );
 });
 
 describe('feedbackDeliveryRecord', () => {

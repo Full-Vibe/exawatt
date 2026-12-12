@@ -1556,8 +1556,7 @@ describe('feedback delivery is recorded and bounded', () => {
           retryable: true,
           certainty: 'unconfirmed',
           online,
-          errorName: 'TypeError',
-          errorMessage: 'Failed to fetch',
+          errorName: 'TransportError',
         })
       );
       expect(

@@ -218,8 +218,9 @@ retry, no durable outbox" above are unchanged.
   `feedback.sent-after-retry` or `feedback.sent-without-image` to
   `logs/main.jsonl`: stage, failure class, HTTP status, problem code,
   duration, attempt id, which send of the attempt it was, the client deadline
-  and `navigator.onLine`. The record type has no field for the message, the
-  image, the token or the endpoint, and main emits only declared fields. A
+  and `navigator.onLine`. The renderer and main derive diagnostic names and
+  messages from the classification. Raw exceptions, service text, images,
+  tokens and endpoints stay out of the record. Main emits only declared fields. A
   first-try success is not recorded. The record never decides a send's
   outcome.
 

@@ -64,26 +64,12 @@ export class CompatibleServiceUnansweredError extends Error {
     readonly status: number | null,
     options?: ErrorOptions
   ) {
-    // Read by shape, not `instanceof Error`: an abort reason is a
-    // DOMException, which need not share this realm's Error.
-    const cause: unknown = options?.cause;
-    const said =
-      cause && typeof cause === 'object' && 'message' in cause
-        ? cause.message
-        : null;
-    super(
-      `Compatible service did not answer: ${reason} while ${stage}${
-        typeof said === 'string' && said ? ` (${said})` : ''
-      }`,
-      options
-    );
+    super(`Compatible service did not answer: ${reason} while ${stage}`, options);
     this.name = 'CompatibleServiceUnansweredError';
   }
 }
 
-/** The longest problem `detail` the codec accepts. Anything that records a
- *  detail clips to this same bound, so no conforming answer is unrecordable
- *  (BUG-356: a 301-character detail used to be refused by the recorder). */
+/** The longest problem `detail` the codec accepts. Never copy it into a log. */
 export const COMPATIBLE_SERVICE_PROBLEM_DETAIL_MAX = 500;
 
 export interface CompatibleServiceProblemV1 {
@@ -109,7 +95,7 @@ export class CompatibleServiceProblemError extends Error {
     readonly problem: CompatibleServiceProblemV1,
     retryAfterSeconds: number | null = null
   ) {
-    super(`${problem.status}: ${problem.detail ?? problem.title}`);
+    super(`Compatible service refused the request (HTTP ${problem.status})`);
     this.name = 'CompatibleServiceProblemError';
     this.status = problem.status;
     this.code = problem.code;
@@ -269,8 +255,8 @@ export async function fetchCompatibleService(
     throw protocolError(
       endpoint,
       'incompatible_response_version',
-      `Compatible service responded with protocol ${received}; expected ${endpoint.protocolVersion}`,
-      received,
+      `Compatible service did not respond with protocol ${endpoint.protocolVersion}`,
+      /^[0-9]{1,6}$/.test(received) ? received : null,
       response.status
     );
   }

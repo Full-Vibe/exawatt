@@ -360,11 +360,7 @@ export function appChannels(deps: {
       // the abandoned capture holds nothing.
       let timer: ReturnType<typeof setTimeout> | undefined;
       const capture = win.capturePage();
-      capture.catch((cause: unknown) =>
-        deps.record('feedback.capture-failed', {
-          error: cause instanceof Error ? cause.message : String(cause),
-        })
-      );
+      capture.catch(() => deps.record('feedback.capture-failed', {}));
       const image = await Promise.race([
         capture,
         new Promise<never>((_resolve, reject) => {

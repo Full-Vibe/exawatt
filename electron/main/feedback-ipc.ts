@@ -18,7 +18,7 @@ const FEEDBACK_DELIVERY_EVENTS: Record<FeedbackDeliveryOutcome, string> = {
  * renderer posts to the hosted route itself, so this record is the only way
  * main's log learns that a send failed, at which stage, and why.
  *
- * The parser clips and nulls what it does not accept; only an outcome it does
+ * The parser discards what it does not accept; only an outcome it does
  * not know is refused, and that refusal is itself written down, so no report
  * of a failed send can vanish at this boundary.
  */
@@ -29,10 +29,12 @@ export function recordFeedbackDelivery(
   const delivery = parseFeedbackDeliveryRecord(raw);
   if (!delivery) {
     record('feedback.record-invalid', {
-      // Names only: a malformed record's values are not known to be safe.
+      // Even a field name may contain the report. Only check known keys.
       fields:
         raw && typeof raw === 'object' && !Array.isArray(raw)
-          ? Object.keys(raw).slice(0, 32)
+          ? ['outcome', 'stage', 'failure', 'status'].filter(key =>
+              Object.hasOwn(raw, key)
+            )
           : typeof raw,
     });
     throw new Error('Invalid feedback delivery record');

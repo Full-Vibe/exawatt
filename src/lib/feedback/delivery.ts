@@ -1,14 +1,13 @@
-import type {
-  FeedbackDeliveryFailure,
-  FeedbackDeliveryOutcome,
-  FeedbackDeliveryRecord,
-  FeedbackDeliveryStage,
+import {
+  describeFeedbackFailure,
+  type FeedbackDeliveryFailure,
+  type FeedbackDeliveryOutcome,
+  type FeedbackDeliveryRecord,
+  type FeedbackDeliveryStage,
 } from '@exawatt/core';
 import {
   classifyCompatibleServiceFailure,
   FEEDBACK_REQUEST_DEADLINE_MS,
-  isCompatibleServiceProblemError,
-  isCompatibleServiceUnansweredError,
   ProductFeedbackRequestSizeError,
   type CompatibleServiceUnansweredReason,
 } from '@exawatt/core/distribution';
@@ -63,35 +62,6 @@ export interface FeedbackFailure {
   /** The class counted in analytics; null for a failure that is not a hosted
    *  call failing (an over-size report is the user's to fix). */
   analytics: HostedFailure | null;
-  errorName: string | null;
-  errorMessage: string | null;
-}
-
-function described(cause: unknown): Pick<
-  FeedbackFailure,
-  'errorName' | 'errorMessage'
-> {
-  // A problem's text is the service's `detail`, written about one report;
-  // the record keeps its status and code and leaves the prose out.
-  if (isCompatibleServiceProblemError(cause)) {
-    return { errorName: cause.name, errorMessage: null };
-  }
-  // An unanswered call wraps the platform's own error; that is the one worth
-  // reading ("Failed to fetch", "The service deadline passed."). It is read
-  // by shape: a DOMException need not share this realm's Error.
-  const origin: unknown =
-    isCompatibleServiceUnansweredError(cause) && cause.cause
-      ? cause.cause
-      : cause;
-  if (!origin || typeof origin !== 'object') {
-    return { errorName: null, errorMessage: null };
-  }
-  const name = 'name' in origin ? origin.name : null;
-  const message = 'message' in origin ? origin.message : null;
-  return {
-    errorName: typeof name === 'string' ? name : null,
-    errorMessage: typeof message === 'string' ? message : null,
-  };
 }
 
 /** `online` is `navigator.onLine`: false is reliable, true is not. */
@@ -99,7 +69,6 @@ export function classifyFeedbackFailure(
   cause: unknown,
   online: boolean | null
 ): FeedbackFailure {
-  const text = described(cause);
   const beforeSending = (
     failure: FeedbackDeliveryFailure,
     retryable: boolean,
@@ -115,7 +84,6 @@ export function classifyFeedbackFailure(
     certainty: 'not_accepted',
     cause: actionable,
     analytics,
-    ...text,
   });
   if (cause instanceof ProductFeedbackRequestSizeError) {
     return beforeSending('too-large', false, null, null);
@@ -135,7 +103,6 @@ export function classifyFeedbackFailure(
     status: call.status,
     code: call.code,
     retryable: call.retryable,
-    ...text,
   };
   const unreachable: FeedbackFailureCause =
     online === false ? 'offline' : 'unreachable';
@@ -255,8 +222,7 @@ export function feedbackDeliveryRecord(input: {
     retryable: failure?.retryable ?? null,
     certainty: input.certainty ?? failure?.certainty ?? null,
     duplicate: input.duplicate ?? null,
-    errorName: failure?.errorName ?? null,
-    errorMessage: failure?.errorMessage ?? null,
+    ...describeFeedbackFailure(failure?.failure ?? null),
   };
 }
 

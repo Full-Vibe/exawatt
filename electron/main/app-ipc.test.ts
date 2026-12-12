@@ -557,6 +557,7 @@ describe('appChannels', () => {
       expect(recorded.map(entry => entry.event)).toEqual([
         'feedback.capture-failed',
       ]);
+      expect(JSON.stringify(recorded)).not.toContain('compositor gone');
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();

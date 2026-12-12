@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
-  FEEDBACK_DELIVERY_ERROR_MESSAGE_MAX,
+  describeFeedbackFailure,
   FEEDBACK_DELIVERY_OUTCOMES,
   type FeedbackDeliveryRecord,
 } from '@exawatt/core';
@@ -38,8 +38,7 @@ function delivery(
     retryable: true,
     certainty: 'unconfirmed',
     duplicate: null,
-    errorName: 'TimeoutError',
-    errorMessage: 'The service deadline passed.',
+    ...describeFeedbackFailure('timeout'),
     ...overrides,
   };
 }
@@ -86,7 +85,7 @@ describe('recordFeedbackDelivery', () => {
     });
   });
 
-  it('clips and nulls what it does not accept rather than dropping the record', () => {
+  it('discards untrusted exception text, including a token straddling the old clip', () => {
     const record = vi.fn();
     recordFeedbackDelivery(
       {
@@ -95,7 +94,8 @@ describe('recordFeedbackDelivery', () => {
         stage: 'elsewhere',
         status: 9_000,
         code: 'Has Spaces',
-        errorMessage: 'm'.repeat(FEEDBACK_DELIVERY_ERROR_MESSAGE_MAX * 3),
+        errorName: 'private report text',
+        errorMessage: 'm'.repeat(283) + 'Bearer private_token_at_the_limit',
       },
       record
     );
@@ -106,7 +106,7 @@ describe('recordFeedbackDelivery', () => {
       status: null,
       code: null,
       failure: 'timeout',
-      errorMessage: 'm'.repeat(FEEDBACK_DELIVERY_ERROR_MESSAGE_MAX),
+      ...describeFeedbackFailure('timeout'),
     });
   });
 
@@ -144,7 +144,7 @@ describe('recordFeedbackDelivery', () => {
       recordFeedbackDelivery({ outcome: 'vanished', message: 'text' }, record)
     ).toThrow(/Invalid feedback delivery record/);
     expect(record).toHaveBeenCalledExactlyOnceWith('feedback.record-invalid', {
-      fields: ['outcome', 'message'],
+      fields: ['outcome'],
     });
     expect(() => recordFeedbackDelivery('nonsense', record)).toThrow();
     expect(record).toHaveBeenLastCalledWith('feedback.record-invalid', {
