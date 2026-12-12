@@ -81,7 +81,6 @@ import {
   CONNECTED_AGENT_PLAN_FILE,
   validStoredPlan,
 } from './connected-agent-projection-plan';
-import * as os from 'os';
 import { hydrateGoalVisual, retainGoalVisual } from './goal-visual-store';
 import {
   loadSettings,
