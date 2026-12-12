@@ -556,8 +556,7 @@ describe('a usage folder that cannot be read (BUG-364)', () => {
   it.skipIf(asRoot)(
     'is an incomplete pass: marks kept, harness still installed, view refused',
     async () => {
-      const recorded: Array<[string, Record<string, unknown> | undefined]> =
-        [];
+      const recorded: Array<[string, Record<string, unknown> | undefined]> = [];
       const fileSystem = new FullReadCounter();
       const service = makeService({
         fileSystem,
@@ -585,9 +584,7 @@ describe('a usage folder that cannot be read (BUG-364)', () => {
       expect(recorded).toContainEqual([
         'consumption.scan-incomplete',
         {
-          sources: [
-            { source: 'claude-code', unreadable: 1, truncated: false },
-          ],
+          sources: [{ source: 'claude-code', unreadable: 1, truncated: false }],
         },
       ]);
       expect(recorded).toContainEqual([
@@ -600,9 +597,7 @@ describe('a usage folder that cannot be read (BUG-364)', () => {
       await service.settle();
 
       expect((await service.snapshot()).incompleteSources).toEqual([]);
-      expect((await service.settledSampleView(0)).samples).toHaveLength(
-        before
-      );
+      expect((await service.settledSampleView(0)).samples).toHaveLength(before);
       expect(recorded.map(([event]) => event)).toContain(
         'consumption.scan-complete-again'
       );
@@ -612,7 +607,42 @@ describe('a usage folder that cannot be read (BUG-364)', () => {
     }
   );
 
-  it('reports a listing the file cap cut short, and still serves the view', async () => {
+  it('drains delayed siblings after rejection and requires a new successful pass', async () => {
+    const fileSystem = new NodeConsumptionFileSystem();
+    const service = makeService({ fileSystem });
+    await service.settledSampleView(0);
+    const original = fileSystem.listFiles.bind(fileSystem);
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    let entered!: () => void;
+    const delayed = new Promise<void>(resolve => {
+      entered = resolve;
+    });
+    const listing = vi
+      .spyOn(fileSystem, 'listFiles')
+      .mockImplementation(async dir => {
+        if (dir === claudeRoot) throw new Error('failed listing');
+        if (dir === codexRoot) {
+          entered();
+          await blocked;
+        }
+        return original(dir);
+      });
+    service.rescan();
+    await delayed;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const during = await service.snapshot();
+    release();
+    expect(during.scanState.phase).not.toBe('idle');
+    await expect(service.settledSampleView(0)).rejects.toThrow(/incomplete/);
+    listing.mockRestore();
+    service.rescan();
+    await expect(service.settledSampleView(0)).resolves.toBeDefined();
+  });
+
+  it('refuses a view the file cap cut short', async () => {
     const recorded: Array<[string, Record<string, unknown> | undefined]> = [];
     const service = makeService({
       fileSystem: new NodeConsumptionFileSystem({ maxFiles: 1 }),
@@ -630,7 +660,9 @@ describe('a usage folder that cannot be read (BUG-364)', () => {
     expect(recorded.map(([event]) => event)).toContain(
       'consumption.scan-incomplete'
     );
-    await expect(service.settledSampleView(0)).resolves.toBeDefined();
+    await expect(service.settledSampleView(0)).rejects.toThrow(
+      /could not be read completely/
+    );
   });
 });
 
@@ -798,6 +830,37 @@ describe('state saved before BUG-249', () => {
       await fs.promises.readFile(metaPath, 'utf8')
     );
     await fs.promises.writeFile(metaPath, JSON.stringify(legacyMeta));
+    // A successful stat followed by a failed read, and a capped listing,
+    // both leave the Grok repair owing across process restarts.
+    for (const failure of ['read', 'cap'] as const) {
+      const real = new NodeConsumptionFileSystem();
+      const interrupted = makeService({
+        fileSystem: {
+          listFiles: async dir =>
+            dir === grokRoot && failure === 'cap'
+              ? {
+                  files: [],
+                  coverage: {
+                    status: 'incomplete',
+                    unreadable: 0,
+                    truncated: true,
+                  },
+                }
+              : real.listFiles(dir),
+          readFrom: async (file, from, max) =>
+            file === grokFile ? null : real.readFrom(file, from, max),
+        },
+      });
+      await expect(interrupted.settledSampleView(0)).rejects.toThrow(
+        /could not be read completely/
+      );
+      expect((await interrupted.snapshot()).incompleteSources).toContainEqual({
+        source: 'grok',
+        unreadable: failure === 'read' ? 1 : 0,
+        truncated: failure === 'cap',
+      });
+      await interrupted.dispose();
+    }
     const readsBefore = new Map(reads.fullReads);
 
     const repaired = makeService({ fileSystem: reads });

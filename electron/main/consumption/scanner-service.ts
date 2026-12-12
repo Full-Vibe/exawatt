@@ -205,6 +205,8 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
   private lastScanAt: string | null = null;
   private corpusBytes: number | null = null;
   private firstScanComplete = false;
+  /** Hydrated successes cannot certify a later failed or cancelled pass. */
+  private latestPassFinished = false;
   private revision = 0;
   private cancelled = false;
   private progressBySource = new Map<
@@ -311,7 +313,7 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
     await this.ready;
     this.kickIfStale();
     await this.settle();
-    if (!this.firstScanComplete) {
+    if (!this.firstScanComplete || !this.latestPassFinished) {
       throw this.refusal('scan-unfinished', 'Local usage scan is incomplete');
     }
     // A scan run in memory beside unreadable history holds only what the
@@ -324,7 +326,7 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
     }
     // A folder that exists and could not be read may hold any amount of
     // usage. A count without it is not the operator's count.
-    const unread = this.incompleteSources.filter(entry => entry.unreadable > 0);
+    const unread = this.incompleteSources;
     if (unread.length > 0) {
       throw this.refusal(
         'folders-unreadable',
@@ -508,6 +510,7 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
   private async runPass(): Promise<void> {
     const abort = { aborted: false };
     this.passAbort = abort;
+    this.latestPassFinished = false;
     if (this.store.blocked) {
       // The saved scan could not be read at launch (BUG-247). Read it again;
       // once it reads, it replaces the in-memory scan, and this pass re-reads
@@ -638,7 +641,9 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
     const incompleteSources: ConsumptionIncompleteSource[] = [];
     const returnedMarks: ConsumptionWatermarks = {};
     try {
-      const results = await Promise.all(
+      // The adapters share a streaming sink. Even after one rejects the pass
+      // owns it until every sibling has stopped writing.
+      const settled = await Promise.allSettled(
         adapters.map(adapter =>
           adapter.scan(
             this.fileSystem,
@@ -646,8 +651,10 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
           )
         )
       );
-      for (let i = 0; i < results.length; i += 1) {
-        const result = results[i];
+      for (let i = 0; i < settled.length; i += 1) {
+        const outcome = settled[i];
+        if (outcome.status === 'rejected') throw outcome.reason;
+        const result = outcome.value;
         passDiagnostics.value = addDiagnostics(
           passDiagnostics.value,
           result.diagnostics
@@ -704,7 +711,10 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
         this.cancelled = false;
         // Only a completed pass has re-read every owed file, so only it
         // retires the repair; an interrupted one leaves it owed.
-        this.repairVersion = CONSUMPTION_STATE_REPAIR_VERSION;
+        this.latestPassFinished = true;
+        if (!incompleteSources.some(entry => reread.has(entry.source))) {
+          this.repairVersion = CONSUMPTION_STATE_REPAIR_VERSION;
+        }
       }
       this.phase = 'idle';
       this.progressBySource = new Map();

@@ -103,7 +103,7 @@ interface ChunkedFileRead {
   truncatedFinal: boolean;
   /** The pass's abort signal fired while reading this file. */
   aborted: boolean;
-  /** The very first read failed — nothing was read at all. */
+  /** A read failed before reaching the listed file boundary. */
   unreadable: boolean;
 }
 
@@ -135,15 +135,15 @@ async function readCompleteLines(
       };
     }
     const chunk = await fs.readFrom(file.path, offset, chunkBytes);
-    if (!chunk) {
-      // Vanished mid-read (rotation): keep what this pass already parsed. It
-      // is only "unreadable" if not even the first read succeeded.
+    if (!chunk || (chunk.toByte === offset && offset < file.size)) {
+      // A file may disappear or shrink after stat, even between chunks.
+      // Parsed samples are idempotent, so retry from the prior watermark.
       return {
         consumedBytes: offset,
         bytesRead,
         truncatedFinal: false,
         aborted: false,
-        unreadable: bytesRead === 0,
+        unreadable: true,
       };
     }
     const read = Math.max(0, chunk.toByte - chunk.fromByte);
@@ -282,6 +282,16 @@ function finishPass(
   collapseWindows: boolean,
   sinkMode: boolean
 ): ConsumptionSourceScan {
+  // A successful stat does not guarantee the file could actually be read.
+  if (pass.diagnostics.filesUnreadable > 0) {
+    const listing =
+      pass.coverage.status === 'incomplete' ? pass.coverage : null;
+    pass.coverage = {
+      status: 'incomplete',
+      unreadable: (listing?.unreadable ?? 0) + pass.diagnostics.filesUnreadable,
+      truncated: listing?.truncated ?? false,
+    };
+  }
   if (sinkMode) {
     // Everything already streamed out. The parse-level counters in
     // `diagnostics` (samplesEmitted, planWindowsEmitted) stand as-is; the
