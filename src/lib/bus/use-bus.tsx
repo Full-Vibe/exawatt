@@ -133,6 +133,7 @@ function useLedgers(projectIds: readonly string[]) {
     };
   }, [client, projectIds, reads]);
 
+  const publishSent = current.push;
   const send = useCallback(
     async (projectId: string, to: string, text: string) => {
       const ticket = reads.current();
@@ -147,11 +148,11 @@ function useLedgers(projectIds: readonly string[]) {
         result.record.projectId === projectId &&
         ticket.current
       ) {
-        current.push?.(result.record);
+        publishSent?.(result.record);
       }
       return result;
     },
-    [client, reads, current.push]
+    [client, reads, publishSent]
   );
 
   // Never expose the previous Project's messages while the effect switches.

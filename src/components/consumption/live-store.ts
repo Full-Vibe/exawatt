@@ -49,7 +49,12 @@ import {
   type LiveConsumptionSnapshot,
 } from '@exawatt/core';
 import { extractLocalWorkspaceProjects } from '@/lib/fleet/local-workspace-sessions';
-import { readBridge, readRetry, type BridgeOutcome } from '@/lib/bridge';
+import {
+  readBridge,
+  readRetry,
+  reportFailure,
+  type BridgeOutcome,
+} from '@/lib/bridge';
 import type { DemoConsumption } from './demo-source';
 import {
   LIVE_WINDOW_DAYS,
@@ -506,6 +511,7 @@ async function refetch(): Promise<void> {
     } while (pullAgain);
   } catch {
     // Building the view threw. Nothing new was applied.
+    reportFailure('usage.buildView');
     pullFailed();
   } finally {
     pulling = false;

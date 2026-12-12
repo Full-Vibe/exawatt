@@ -146,7 +146,8 @@ describe('readBridge', () => {
           answers ? Promise.resolve([]) : Promise.reject(new Error('down')),
       },
     });
-    const poll = () => readBridge('pty.list', () => window.electron!.pty.list());
+    const poll = () =>
+      readBridge('pty.list', () => window.electron!.pty.list());
 
     expect((await poll()).status).toBe('failed');
     expect((await poll()).status).toBe('failed');
@@ -164,6 +165,29 @@ describe('readBridge', () => {
     answers = false;
     await poll();
     expect(reports).toHaveLength(2);
+  });
+
+  it('preserves a typed refusal, reports it once and contains a malformed answer', async () => {
+    const reports = bridge();
+    const answer = { ok: false, reason: 'private' };
+    const read = () =>
+      readBridge(
+        'bus.list',
+        async () => answer,
+        result => result.ok
+      );
+    expect(await read()).toEqual({ status: 'answered', value: answer });
+    await read();
+    await expect(
+      readBridge(
+        'bus.list',
+        async () => null,
+        () => {
+          throw new Error('malformed');
+        }
+      )
+    ).resolves.toMatchObject({ status: 'failed' });
+    expect(reports).toEqual([{ label: 'bus.list' }]);
   });
 
   it('keeps each label to its own run', async () => {
