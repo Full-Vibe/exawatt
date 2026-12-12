@@ -3,6 +3,7 @@ import { COMMUNITY_DISTRIBUTION, commandVerbCapabilities } from '@exawatt/core';
 import { describe, expect, it } from 'vitest';
 import {
   availabilityMenuCommands,
+  buildStartupMenuTemplate,
   defaultMenuAccelerators,
 } from './application-menu';
 import { createMenuController } from './menu-controller';
@@ -152,5 +153,31 @@ describe('createMenuController', () => {
     expect(installed).toHaveLength(1);
     await call('feedback:set-authenticated', true);
     expect(installed).toHaveLength(2);
+  });
+});
+
+describe('startup menu', () => {
+  it('offers quit during setup, retry after failure and checks only with a feed', () => {
+    const retry = () => {};
+    const check = () => {};
+    const menu = (failed: boolean, hasFeed: boolean) =>
+      flatten(
+        buildStartupMenuTemplate({
+          appName: 'Orbit',
+          version: '1.0.0',
+          buildSha: 'abcdef',
+          canRetryStartup: failed,
+          onRetryStartup: retry,
+          onCheckForUpdates: hasFeed ? check : undefined,
+          onReloadWindow: () => {},
+        })
+      );
+    const starting = menu(false, false);
+    expect(starting.some(row => row.role === 'quit')).toBe(true);
+    expect(starting.find(row => row.click === retry)?.enabled).toBe(false);
+    expect(starting.some(row => row.click === check)).toBe(false);
+    const failed = menu(true, true);
+    expect(failed.find(row => row.click === retry)?.enabled).toBe(true);
+    expect(failed.some(row => row.click === check)).toBe(true);
   });
 });

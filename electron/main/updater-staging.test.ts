@@ -172,7 +172,7 @@ describe('native staging', () => {
     expect(listeners(native)).toEqual({ downloaded: 0, error: 0 });
   });
 
-  it('asks again for the current download when a caller outlives a replaced check', async () => {
+  it('refuses the old request and stages the replacement only for a fresh caller', async () => {
     const native = nativeDouble();
     const { staging: stage, events } = staging(native);
     const first = stage.stage();
@@ -185,7 +185,7 @@ describe('native staging', () => {
     expect(native.checkForUpdates).toHaveBeenCalledTimes(2);
 
     native.emit('update-downloaded');
-    await expect(first).resolves.toBeNull();
+    await expect(first).resolves.toEqual(expect.any(String));
     await expect(second).resolves.toBeNull();
     expect(stage.stagedVersion).toBe('1.2.0');
     expect(events.accepted).toHaveBeenCalledWith({

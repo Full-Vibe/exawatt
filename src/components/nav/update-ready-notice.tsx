@@ -88,7 +88,7 @@ export function UpdateReadyNotice() {
   // The Cancel request itself did not reach main (BUG-355, 7.4).
   const [cancelFailed, setCancelFailed] = useState(false);
   // The request to restart never reached main, so nothing else will say so.
-  const [restartUnsent, setRestartUnsent] = useState(false);
+  const [unsentVersion, setUnsentVersion] = useState<string | null>(null);
   const installedReads = useLatestRequest();
   const statusReads = useLatestRequest();
   const dismissalReads = useLatestRequest();
@@ -252,7 +252,7 @@ export function UpdateReadyNotice() {
   // check, a newer download and a refused install, so the restart stays
   // offered beside whatever the line above says (BUG-365).
   const readyVersion =
-    !shutdownActive && !showLocal && !news
+    !shutdownActive && !installRefused && !showLocal && !news
       ? (status?.ready?.version ?? null)
       : null;
 
@@ -261,7 +261,7 @@ export function UpdateReadyNotice() {
   const restartToUpdate = (version: string) => {
     const updates = window.electron?.app?.updates;
     if (!updates) return;
-    setRestartUnsent(false);
+    setUnsentVersion(null);
     void updates
       .restart(version)
       .then(outcome => {
@@ -272,9 +272,9 @@ export function UpdateReadyNotice() {
           .then(next => {
             if (ticket.current) setStatus(next);
           })
-          .catch(() => undefined);
+          .catch(() => setUnsentVersion(version));
       })
-      .catch(() => setRestartUnsent(true));
+      .catch(() => setUnsentVersion(version));
   };
 
   return (
@@ -291,7 +291,7 @@ export function UpdateReadyNotice() {
                   (status?.phase === 'checking' ||
                     status?.phase === 'downloading'))
               ? 'pending'
-              : readyVersion && restartUnsent
+              : readyVersion && unsentVersion === readyVersion
                 ? 'error'
                 : showLocal || status?.phase === 'downloaded'
                   ? 'success'
@@ -307,7 +307,7 @@ export function UpdateReadyNotice() {
               ? WAITING_ON[waitingOn]
               : shutdownActive && shutdown.cancellable
                 ? 'If the dialog is missing, cancel and try again.'
-                : readyVersion && restartUnsent
+                : readyVersion && unsentVersion === readyVersion
                   ? 'The restart did not start. Try again.'
                 : !shutdownActive &&
                     !news &&

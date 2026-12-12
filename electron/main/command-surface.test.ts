@@ -184,6 +184,13 @@ function dependencies(
   const { contract, packaged, ...rest } = overrides;
   const deps: Dependencies = {
     runtime,
+    launch: {
+      registerAppearance: vi.fn(),
+      ensureWindow: vi.fn(),
+      installPermissions: vi.fn(),
+      installServices: vi.fn(),
+    },
+    showWorkspaceFailure: vi.fn(),
     isDev: false,
     isTest: false,
     env: {},
@@ -391,6 +398,103 @@ describe('bootstrapCommandSurface', () => {
     expect(runtime.shutdownCoordinator).toBeNull();
   });
 
+  it('has appearance IPC for a failure window and retries permissions before bootstrap', async () => {
+    const { deps, runtime } = dependencies();
+    const { launch } = deps;
+    launch.installPermissions = vi.fn().mockImplementationOnce(() => {
+      throw new Error('permissions unavailable');
+    });
+    await expect(bootstrapCommandSurface(deps)).rejects.toThrow(
+      'permissions unavailable'
+    );
+    expect(runtime.startup.failed).toBe('permissions');
+    expect(launch.registerAppearance).toHaveBeenCalledBefore(
+      launch.ensureWindow
+    );
+    expect(launch.ensureWindow).toHaveBeenCalledBefore(
+      launch.installPermissions
+    );
+    expect(launch.installServices).not.toHaveBeenCalled();
+    expect(runtime.startupComplete).toBe(false);
+    await bootstrapCommandSurface(deps);
+    expect(launch.registerAppearance).toHaveBeenCalledOnce();
+    expect(launch.installPermissions).toHaveBeenCalledTimes(2);
+    expect(launch.installServices).toHaveBeenCalledOnce();
+    expect(runtime.startupComplete).toBe(true);
+  });
+
+  it('joins a pending renderer on retry and publishes its progress only for the new attempt', async () => {
+    let resolve!: (url: string) => void;
+    const renderer = new Promise<string>(done => {
+      resolve = done;
+    });
+    const rendererReady = vi.fn(() => renderer);
+    const { deps } = dependencies({ rendererReady });
+    const load = deps.loadRuntime!;
+    deps.loadRuntime = vi
+      .fn(load)
+      .mockRejectedValueOnce(new Error('import failed'));
+    await expect(bootstrapCommandSurface(deps)).rejects.toThrow(
+      'import failed'
+    );
+    const retry = bootstrapCommandSurface(deps);
+    resolve('http://127.0.0.1:23456');
+    await retry;
+    expect(rendererReady).toHaveBeenCalledOnce();
+    expect(world.log.filter(line => line.startsWith('trust:'))).toHaveLength(1);
+  });
+
+  it('keeps a failed splash when a sibling finishes without a retry', async () => {
+    let resolve!: (url: string) => void;
+    const renderer = new Promise<string>(done => {
+      resolve = done;
+    });
+    const update = vi.fn();
+    const { deps } = dependencies({
+      rendererReady: () => renderer,
+      loadRuntime: async () => {
+        throw new Error('import failed');
+      },
+      startupScreen: { update },
+    });
+    await expect(bootstrapCommandSurface(deps)).rejects.toThrow(
+      'import failed'
+    );
+    resolve('http://127.0.0.1:23456');
+    await new Promise(done => setImmediate(done));
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('does not read the current run as a previous run while persistence recovers', async () => {
+    const modules = fakeModules();
+    const Store = modules.runState.RunStateStore;
+    let finish!: () => void;
+    const pending = new Promise<void>(done => {
+      finish = done;
+    });
+    const begin = vi.fn(async () => {
+      await pending;
+      return new Store().begin();
+    });
+    modules.runState.RunStateStore = class extends Store {
+      begin = begin;
+    };
+    const sessions = modules.sessionManager.ptySessions;
+    sessions.configurePersistence = vi
+      .fn(sessions.configurePersistence)
+      .mockRejectedValueOnce(new Error('index failed'));
+    const { deps } = dependencies({
+      loadRuntime: async () => modules as never,
+    });
+    await expect(bootstrapCommandSurface(deps)).rejects.toThrow('index failed');
+    const retry = bootstrapCommandSurface(deps);
+    await new Promise(done => setImmediate(done));
+    expect(sessions.configurePersistence).toHaveBeenCalledTimes(2);
+    expect(begin).toHaveBeenCalledOnce();
+    finish();
+    await retry;
+  });
+
   it('retries a workspace load another navigation interrupted', async () => {
     let loads = 0;
     const { deps } = dependencies({
@@ -418,6 +522,7 @@ describe('bootstrapCommandSurface', () => {
     // The engine is up; one navigation failing is not a failed bootstrap.
     await bootstrapCommandSurface(deps);
 
+    expect(deps.showWorkspaceFailure).toHaveBeenCalledOnce();
     expect(world.log).toContain('engine:ready');
     expect(world.log).not.toContain('engine:paused');
     expect(runtime.startupComplete).toBe(true);
@@ -426,6 +531,25 @@ describe('bootstrapCommandSurface', () => {
       true
     );
     expect(world.log).toContain('renderer:prune');
+  });
+
+  it('starts checks before a pending first workspace load and reports its deadline', async () => {
+    let complete!: (outcome: 'timed-out') => void;
+    const pending = new Promise<'timed-out'>(done => {
+      complete = done;
+    });
+    const { deps, runtime } = dependencies({
+      contract: OFFICIAL,
+      enterWorkspace: () => pending,
+    });
+    const started = bootstrapCommandSurface(deps);
+    await new Promise(done => setImmediate(done));
+    expect(runtime.startupComplete).toBe(true);
+    expect(world.log).toContain('updater:start(signed=true)');
+    expect(world.log).toContain('watch:installed-build');
+    complete('timed-out');
+    await started;
+    expect(deps.showWorkspaceFailure).toHaveBeenCalledOnce();
   });
 
   it('leaves the renderer cache alone in development', async () => {

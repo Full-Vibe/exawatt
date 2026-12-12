@@ -26,8 +26,8 @@ import type {
  *   `error` and rejects. A request that never settles keeps the same promise
  *   as "the check in progress" for every later call; only ending its request
  *   (`session.closeAllConnections`) settles it, as a failure.
- * - A download reports through `download-progress`, `update-downloaded` and
- *   `error` only.
+ * - Downloads report through events and the check's separate downloadPromise.
+ *   The promise rejects even after an error event, and on cancellation.
  * - The native updater's `checkForUpdates()` returns nothing and answers
  *   with `update-downloaded` or `error`.
  */
@@ -37,6 +37,10 @@ const world = vi.hoisted(() => ({
   records: [] as Array<[string, Record<string, unknown> | undefined]>,
   sent: [] as unknown[],
   feed: 'latest' as 'latest' | 'newer' | 'offline' | 'stall',
+  download: null as Promise<string[]> | null,
+  setFeedURL: vi.fn(),
+  install: vi.fn(),
+  mainDiagnostics: vi.fn(),
   feedCalls: 0,
   feedRequests: 0,
   aborts: 0,
@@ -74,8 +78,8 @@ vi.mock('electron-updater', () => ({
   autoUpdater: {
     on: (event: string, listener: (...args: never[]) => void) =>
       void world.listeners.set(event, listener),
-    setFeedURL: () => undefined,
-    quitAndInstall: () => undefined,
+    setFeedURL: world.setFeedURL,
+    quitAndInstall: world.install,
     checkForUpdates: () => {
       world.feedCalls += 1;
       if (world.stalled) return world.stalled.promise;
@@ -101,7 +105,10 @@ vi.mock('electron-updater', () => ({
       }
       if (world.feed === 'newer') {
         emit('update-available', { version: '1.1.0' });
-        return Promise.resolve({ isUpdateAvailable: true });
+        return Promise.resolve({
+          isUpdateAvailable: true,
+          downloadPromise: world.download,
+        });
       }
       emit('update-not-available', { version: '1.0.0' });
       return Promise.resolve({ isUpdateAvailable: false });
@@ -162,6 +169,10 @@ beforeEach(() => {
   world.records.length = 0;
   world.sent.length = 0;
   world.feed = 'latest';
+  world.download = null;
+  world.install.mockReset();
+  world.mainDiagnostics.mockReset();
+  world.setFeedURL.mockReset();
   world.feedCalls = 0;
   world.feedRequests = 0;
   world.aborts = 0;
@@ -181,6 +192,7 @@ async function updater(options: { shuttingDown?: () => boolean } = {}) {
   const restartForUpdate = vi.fn(async () => true);
   module.registerProductUpdater({
     feedUrl: 'https://updates.example.test/macos',
+    mainDiagnostics: world.mainDiagnostics,
     countLiveSessions: () => 0,
     restartForUpdate,
     isShuttingDown: options.shuttingDown ?? (() => false),
@@ -212,6 +224,45 @@ const events = () => world.records.map(([event]) => event);
 const lastSent = () => world.sent.at(-1) as ProductUpdateStatus;
 
 describe('product update status', () => {
+  it('retries registration when the feed could not be configured', async () => {
+    world.setFeedURL.mockImplementationOnce(() => {
+      throw new Error('feed unavailable');
+    });
+    await expect(updater()).rejects.toThrow('feed unavailable');
+    const loaded = await updater();
+    loaded.startProductUpdater(true, null);
+    await loaded.checkFromMenu();
+    expect(world.setFeedURL).toHaveBeenCalledTimes(2);
+    expect(world.feedCalls).toBe(1);
+    expect(loaded.restart('1.1.0')).toBe('not-ready');
+  });
+
+  it.each([true, false])(
+    'observes the separate download rejection (error event: %s)',
+    async withEvent => {
+      const loaded = await updater();
+      let reject!: (reason: Error) => void;
+      world.download = new Promise<string[]>((_resolve, fail) => {
+        reject = fail;
+      });
+      world.feed = 'newer';
+      loaded.startProductUpdater(true, null);
+      await vi.advanceTimersByTimeAsync(loaded.policy.firstCheckMs);
+      const error = new Error('download stopped');
+      if (withEvent) emit('error', error);
+      reject(error);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(world.mainDiagnostics).toHaveBeenCalledWith(
+        'updater.download-failed',
+        expect.objectContaining({ message: error.message })
+      );
+      expect(loaded.status()).toMatchObject({
+        phase: 'error',
+        error: error.message,
+      });
+    }
+  );
+
   // BUG-365 (11.4): a menu check before the updater started used to say the
   // copy "was installed directly rather than from a signed release".
   it('says it has not started, which is not a claim about the build', async () => {
@@ -467,6 +518,68 @@ describe('Restart to Update', () => {
     expect(events()).toContain('updater.restart-superseded');
   });
 
+  it('never changes the requested release during confirmation', async () => {
+    const loaded = await ready();
+    loaded.restartForUpdate.mockImplementation(() => new Promise(() => {}));
+    loaded.restart('1.1.0');
+    emit('update-downloaded', { version: '1.2.0' });
+    expect(loaded.restart('1.2.0')).toBe('superseded');
+    await expect(loaded.prepareProductUpdate()).resolves.toEqual(
+      expect.any(String)
+    );
+    expect(world.native!.listenerCount('update-downloaded')).toBe(0);
+    expect(loaded.restartForUpdate).toHaveBeenCalledOnce();
+  });
+
+  it('refuses a replacement during staging before stopping sessions', async () => {
+    const loaded = await ready();
+    loaded.restartForUpdate.mockImplementation(() => new Promise(() => {}));
+    loaded.restart('1.1.0');
+    const preparing = loaded.prepareProductUpdate();
+    emit('update-downloaded', { version: '1.2.0' });
+    await expect(preparing).resolves.toEqual(expect.any(String));
+    world.native!.emit('update-downloaded');
+    expect(loaded.status().ready).toEqual({ version: '1.2.0', staged: false });
+    expect(world.install).not.toHaveBeenCalled();
+  });
+
+  it('refuses a replacement after staging and records the originally requested version', async () => {
+    const loaded = await ready();
+    loaded.restartForUpdate.mockImplementation(() => new Promise(() => {}));
+    loaded.restart('1.1.0');
+    const preparing = loaded.prepareProductUpdate();
+    world.native!.emit('update-downloaded');
+    await expect(preparing).resolves.toBeNull();
+    emit('update-downloaded', { version: '1.2.0' });
+    const reason = await loaded.installProductUpdate();
+    expect(reason).toBeTruthy();
+    expect(loaded.installFailure(reason).toVersion).toBe('1.1.0');
+    expect(world.install).not.toHaveBeenCalled();
+  });
+
+  it('broadcasts an install refusal before returning to the relaunch owner', async () => {
+    const loaded = await ready();
+    loaded.restartForUpdate.mockImplementation(() => new Promise(() => {}));
+    loaded.restart('1.1.0');
+    const preparing = loaded.prepareProductUpdate();
+    world.native!.emit('update-downloaded');
+    await expect(preparing).resolves.toBeNull();
+    const installing = loaded.installProductUpdate();
+    const refused = new Error('ShipIt refused');
+    emit('error', refused);
+    world.native!.emit('error', refused);
+    expect(await installing).toBe(refused.message);
+    expect(lastSent()).toMatchObject({
+      phase: 'error',
+      error: refused.message,
+    });
+    expect(world.install).toHaveBeenCalledOnce();
+    expect(world.mainDiagnostics).toHaveBeenCalledWith(
+      'updater.install-failed',
+      expect.objectContaining({ reason: refused.message })
+    );
+  });
+
   it('answers not-ready when nothing is downloaded', async () => {
     const { restart, restartForUpdate } = await updater();
     expect(restart('1.1.0')).toBe('not-ready');
@@ -530,6 +643,27 @@ describe('Restart to Update', () => {
     });
     expect(events()).toContain('updater.stage-superseded');
     expect(events()).not.toContain('updater.staged');
+  });
+
+  it('withdraws an unstaged zip removed by cancellation without an error event', async () => {
+    const loaded = await updater();
+    loaded.startProductUpdater(true, null);
+    await vi.advanceTimersByTimeAsync(loaded.policy.firstCheckMs);
+    const file = path.join(scratch, 'release.zip');
+    fs.writeFileSync(file, 'zip');
+    emit('update-downloaded', { version: '1.0.1', downloadedFile: file });
+    let reject!: (reason: Error) => void;
+    world.download = new Promise<string[]>((_resolve, fail) => {
+      reject = fail;
+    });
+    world.feed = 'newer';
+    await loaded.checkFromMenu();
+    fs.rmSync(file);
+    reject(new Error('cancelled'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(lastSent()).toMatchObject({ phase: 'error', ready: null });
+    expect(loaded.restart('1.0.1')).toBe('not-ready');
+    expect(loaded.restartForUpdate).not.toHaveBeenCalled();
   });
 
   it('withdraws a ready update whose file a failed newer download removed', async () => {

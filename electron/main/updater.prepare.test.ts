@@ -54,6 +54,7 @@ beforeAll(() => {
   Object.defineProperty(process, 'platform', { value: 'darwin' });
   registerProductUpdater({
     feedUrl: 'https://updates.example.test',
+    mainDiagnostics: vi.fn(),
     countLiveSessions: () => 0,
     restartForUpdate: async () => true,
     isShuttingDown: () => false,

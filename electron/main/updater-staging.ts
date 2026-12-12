@@ -31,12 +31,16 @@
  *
  * A check belongs to the version it was started for (BUG-365). When a newer
  * download arrives while Squirrel is still answering for the last one, that
- * answer is `superseded`: it marks nothing staged, and callers still
- * waiting are asked again for the download they are waiting on. The check
+ * answer is `superseded`: it marks nothing staged. Callers for the old
+ * version are released when it changes. Only a fresh caller can request
+ * staging for the replacement, once the old check answers. The check
  * in flight itself has no deadline here, deliberately: nothing can end it
  * but Squirrel, every caller's wait is bounded by the lifecycle owner, and
  * the wait is named on screen and recorded when it runs out.
  */
+
+export const UPDATE_REPLACED =
+  'The download changed. Check the version and restart again.';
 
 /** The surface of Electron's native `autoUpdater` this module uses. */
 export interface NativeUpdater {
@@ -193,6 +197,11 @@ export function createNativeStaging(
       return inFlight !== null;
     },
     downloaded(version) {
+      if (inFlight && target !== version) {
+        for (const caller of [...inFlight.callers]) {
+          caller(UPDATE_REPLACED);
+        }
+      }
       target = version;
       stagedVersion = null;
     },

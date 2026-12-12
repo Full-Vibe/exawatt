@@ -13,7 +13,7 @@ import type { DiagnosticRecorder } from './diagnostics-log';
  * The policy, and why:
  *
  * - **Every four hours.** Releases are occasional (a few a week at most) and
- *   the feed is GitHub's release feed, a static file read per check. Six
+ *   the signed distribution supplies a static release feed. Six
  *   reads a day per running app cost nothing, and a running app sees a
  *   release within four hours of it being published.
  * - **By the wall clock, re-read on wake.** A timer does not advance while

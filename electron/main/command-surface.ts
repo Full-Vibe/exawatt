@@ -65,14 +65,19 @@ const messageOf = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
 
 /** What startup has finished, and which step stopped the last attempt. */
-export class StartupSteps {
+class StartupSteps {
+  private attempt = 0;
   private readonly done = new Map<string, unknown>();
   /** The first step that threw in the current attempt. */
   failed: string | null = null;
 
   /** A new attempt: what finished stays finished. */
-  begin(): void {
+  begin(): () => boolean {
+    const id = ++this.attempt;
     this.failed = null;
+    // A sibling of a failed step can finish after the failure screen is
+    // visible, or while its replacement attempt is already in progress.
+    return () => this.attempt === id && this.failed === null;
   }
 
   /** Runs a step that has not finished; answers from the record when it has. */
@@ -89,13 +94,19 @@ export class StartupSteps {
   }
 
   async onceAsync<T>(name: string, run: () => Promise<T>): Promise<T> {
-    if (this.done.has(name)) return this.done.get(name) as T;
+    // Cache the operation at admission. A retry joins a sibling still
+    // writing the run record, and only the failed operation is evicted.
+    const id = this.attempt;
+    let pending = this.done.get(name) as Promise<T> | undefined;
+    if (!pending) {
+      pending = Promise.resolve().then(run);
+      this.done.set(name, pending);
+    }
     try {
-      const value = await run();
-      this.done.set(name, value);
-      return value;
+      return await pending;
     } catch (error) {
-      this.failed ??= name;
+      if (this.done.get(name) === pending) this.done.delete(name);
+      if (this.attempt === id) this.failed ??= name;
       throw error;
     }
   }
@@ -241,6 +252,13 @@ type CommandRuntimeModules = Awaited<
 
 interface CommandSurfaceDependencies {
   runtime: CommandRuntime;
+  launch: {
+    registerAppearance: () => void;
+    ensureWindow: () => void;
+    installPermissions: () => void;
+    installServices: () => void;
+  };
+  showWorkspaceFailure: (reason: string) => void;
   isDev: boolean;
   isTest: boolean;
   env: NodeJS.ProcessEnv;
@@ -293,8 +311,14 @@ export async function bootstrapCommandSurface(
 ): Promise<void> {
   const { runtime, startupScreen } = deps;
   const steps = runtime.startup;
-  steps.begin();
+  const active = steps.begin();
   runtime.record = deps.mainDiagnostics;
+  // The launch document can report a failed setup only once the preload's
+  // synchronous appearance channel exists. Retry enters at the same place.
+  steps.once('appearance', deps.launch.registerAppearance);
+  deps.launch.ensureWindow();
+  steps.once('permissions', deps.launch.installPermissions);
+  deps.launch.installServices();
   const { app } = deps.electron;
   const userDataPath = () => app.getPath('userData');
   const buildInfo = deps.build.buildInfo;
@@ -310,6 +334,7 @@ export async function bootstrapCommandSurface(
   const rendererReady = steps
     .onceAsync('renderer', () => deps.rendererReady())
     .then(url => {
+      if (!active()) return url;
       // The trusted origin is established by the step that establishes the
       // origin. It used to be set at the tail of bootstrap, which meant the
       // engine-state channel — the one surface whose whole job is to report a
@@ -328,6 +353,7 @@ export async function bootstrapCommandSurface(
       (deps.loadRuntime ?? loadCommandRuntimeModules)()
     )
     .then(modules => {
+      if (!active()) return modules;
       startupScreen.update({
         progress: 0.36,
         label: 'Command engine loaded',
@@ -592,6 +618,7 @@ export async function bootstrapCommandSurface(
     steps.once('updater-registered', () =>
       modules.updater.registerProductUpdater({
         feedUrl: productUpdateFeedUrl,
+        mainDiagnostics: deps.mainDiagnostics,
         countLiveSessions: () => runtime.liveSessionCount(),
         restartForUpdate: () => shutdownCoordinator.request('update'),
         isShuttingDown: deps.isShuttingDown,
@@ -607,9 +634,6 @@ export async function bootstrapCommandSurface(
     label: 'Entering workspace',
     detail: 'Command services are ready',
   });
-
-  deps.setEnginePhase('ready');
-  runtime.startupComplete = true;
 
   // Everything the engine being ready allows starts here. These used to
   // wait behind the first workspace load, which had no deadline: a load
@@ -636,6 +660,9 @@ export async function bootstrapCommandSurface(
     steps.once('renderer-prune', () => deps.pruneRendererLeftovers());
   }
 
+  deps.setEnginePhase('ready');
+  runtime.startupComplete = true;
+
   // The engine is ready whatever this one navigation does. A reload landing
   // during it aborts the load, and letting that reject here reported
   // "Command engine paused" over a working engine.
@@ -650,7 +677,7 @@ export async function bootstrapCommandSurface(
 async function enterWorkspace(
   deps: Pick<
     CommandSurfaceDependencies,
-    'enterWorkspace' | 'startupScreen' | 'mainDiagnostics'
+    'enterWorkspace' | 'showWorkspaceFailure' | 'mainDiagnostics'
   >
 ): Promise<boolean> {
   let failure = '';
@@ -667,12 +694,9 @@ async function enterWorkspace(
     }
   }
   deps.mainDiagnostics('startup.workspace-not-opened', { message: failure });
-  deps.startupScreen.update({
-    progress: ENTERING_WORKSPACE_PROGRESS,
-    label: 'Workspace did not open',
-    detail: 'Reload the window to open it',
-    failed: true,
-  });
+  // Chromium may already be showing its own error document. Painting
+  // progress into the launch document alone would leave that window blank.
+  deps.showWorkspaceFailure('Try opening the workspace again.');
   return false;
 }
 

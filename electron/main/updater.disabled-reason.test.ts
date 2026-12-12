@@ -79,6 +79,7 @@ describe('registerProductUpdater', () => {
   it('binds electron-updater and IPC to the declared distribution feed', () => {
     registerProductUpdater({
       feedUrl: 'https://updates.example.test/macos',
+      mainDiagnostics: vi.fn(),
       countLiveSessions: () => 0,
       restartForUpdate: async () => true,
       isShuttingDown: () => false,

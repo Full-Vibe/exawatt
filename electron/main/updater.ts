@@ -36,6 +36,7 @@ import {
 } from './update-check-scheduler';
 import {
   createNativeStaging,
+  UPDATE_REPLACED,
   watchNativeInstall,
   type NativeStaging,
   type NativeUpdater,
@@ -93,7 +94,10 @@ export interface ProductUpdaterBoundary {
     ): unknown;
     on(event: 'error', listener: (error: Error) => void): unknown;
     /** Null when the updater is inactive; otherwise the feed's answer. */
-    checkForUpdates(): Promise<{ isUpdateAvailable: boolean } | null>;
+    checkForUpdates(): Promise<{
+      isUpdateAvailable: boolean;
+      downloadPromise?: Promise<string[]> | null;
+    } | null>;
     quitAndInstall(isSilent?: boolean, isForceRunAfter?: boolean): void;
   };
   native: NativeUpdater;
@@ -164,6 +168,9 @@ let askingFeed = false;
 /** True while the installer runs: a native `error` then is its refusal,
  *  which the lifecycle owner reports. */
 let installing = false;
+// The release on the button that started the active shutdown. The feed
+// can finish a different download during confirmation, staging or teardown.
+let restartVersion: string | null = null;
 
 /** Automatic checks failing this long without an answer are shown. */
 const QUIET_FAILURE_LIMIT_MS = 24 * 60 * 60_000;
@@ -304,6 +311,20 @@ function describeError(error: unknown): Record<string, unknown> {
   };
 }
 
+/** A failed or cancelled replacement can remove an older unstaged zip.
+ *  A staged version is already in Squirrel's custody. */
+function withdrawMissingDownload(): boolean {
+  const ready = facts.ready;
+  if (!ready || ready.staged || !ready.file || existsSync(ready.file))
+    return false;
+  record('updater.ready-withdrawn', {
+    availableVersion: ready.version,
+    reason: 'download-removed',
+  });
+  facts.ready = null;
+  return true;
+}
+
 export interface ProductUpdaterRegistration {
   feedUrl: string;
   countLiveSessions: () => number;
@@ -311,6 +332,7 @@ export interface ProductUpdaterRegistration {
   restartForUpdate: () => Promise<boolean>;
   /** True once a shutdown is past its confirmation: no check starts then. */
   isShuttingDown: () => boolean;
+  mainDiagnostics: DiagnosticRecorder;
   double?: ProductUpdaterBoundary | null;
 }
 
@@ -319,12 +341,17 @@ export function registerProductUpdater(
 ): void {
   liveSessionCount = registration.countLiveSessions;
   if (registered) return;
-  registered = true;
   substituted = registration.double ?? null;
   const autoUpdater = registration.double?.updater ?? electronUpdater;
 
   const logPath = path.join(app.getPath('userData'), 'logs', 'updater.jsonl');
-  record = createDiagnosticsLog(logPath);
+  const updaterLog = createDiagnosticsLog(logPath);
+  record = (event, fields) => {
+    updaterLog(event, fields);
+    // Keep verbose vendor chatter in updater.jsonl. Lifecycle outcomes
+    // belong in main's diagnostic timeline as well.
+    if (event !== 'updater.log') registration.mainDiagnostics(event, fields);
+  };
   facts.logPath = logPath;
 
   // The resolved distribution is the runtime authority as well as the
@@ -407,16 +434,7 @@ export function registerProductUpdater(
     if (askingFeed || installing || nativeStaging().busy) return;
     const failedVersion = facts.incoming?.version ?? facts.latestVersion;
     facts.incoming = null;
-    // A failed download empties electron-updater's download folder, and an
-    // update Squirrel has not taken yet lives only there.
-    const ready = facts.ready;
-    if (ready && !ready.staged && ready.file && !existsSync(ready.file)) {
-      record('updater.ready-withdrawn', {
-        availableVersion: ready.version,
-        reason: 'download-removed',
-      });
-      facts.ready = null;
-    }
+    withdrawMissingDownload();
     fail('download', failedVersion, error.message);
   });
 
@@ -424,7 +442,8 @@ export function registerProductUpdater(
     check: askFeed,
     abort: () => updaters().abortRequests(),
     finished: checkFinished,
-    isShuttingDown: registration.isShuttingDown,
+    isShuttingDown: () =>
+      restartVersion !== null || registration.isShuttingDown(),
     isDownloading: downloadStillMoving,
     record,
   });
@@ -437,31 +456,51 @@ export function registerProductUpdater(
   handleTrusted(
     'app:restart-update',
     (_event, requested: unknown): ProductUpdateRestartOutcome => {
+      if (withdrawMissingDownload()) {
+        fail(
+          'download',
+          facts.latestVersion,
+          'The download is missing. Check for updates again.'
+        );
+      }
       const ready = facts.ready;
       if (!ready) return 'not-ready';
-      if (requested !== ready.version) {
+      if (
+        requested !== ready.version ||
+        (restartVersion !== null && requested !== restartVersion)
+      ) {
         record('updater.restart-superseded', {
           requested: typeof requested === 'string' ? requested : null,
           availableVersion: ready.version,
         });
         return 'superseded';
       }
+      if (restartVersion !== null) return 'started';
+      restartVersion = ready.version;
       record('updater.restart-requested', { availableVersion: ready.version });
       // The shutdown reports its own progress and its own refusal; this
       // answer says only that it began. A restart that throws instead is
       // said on the notice, with the version still ready to try again: the
       // click used to end in nothing.
-      void registration.restartForUpdate().catch(error => {
-        record('updater.restart-failed', describeError(error));
-        fail(
-          'staging',
-          ready.version,
-          `The restart did not start. ${error instanceof Error ? error.message : String(error)}`
-        );
-      });
+      const restart = async () => {
+        try {
+          await registration.restartForUpdate();
+        } catch (error) {
+          record('updater.restart-failed', describeError(error));
+          fail(
+            'staging',
+            ready.version,
+            `The restart did not start. ${error instanceof Error ? error.message : String(error)}`
+          );
+        } finally {
+          restartVersion = null;
+        }
+      };
+      void restart();
       return 'started';
     }
   );
+  registered = true;
 }
 
 /** A download with no progress for this long is treated as stopped. */
@@ -506,6 +545,24 @@ async function askFeed(trigger: UpdateCheckTrigger): Promise<boolean> {
   }
   try {
     const result = await updaters().updater.checkForUpdates();
+    // The check resolves before the download. electron-updater dispatches
+    // an error and then rejects this separate promise (cancellation only
+    // rejects). Observe both without holding the feed scheduler open.
+    const incoming = facts.incoming;
+    void result?.downloadPromise?.catch(error => {
+      record('updater.download-failed', describeError(error));
+      const withdrawn = withdrawMissingDownload();
+      if (incoming && facts.incoming?.version === incoming.version) {
+        facts.incoming = null;
+        fail(
+          'download',
+          incoming.version,
+          error instanceof Error ? error.message : String(error)
+        );
+      } else if (withdrawn) {
+        broadcast();
+      }
+    });
     return result?.isUpdateAvailable === true;
   } finally {
     askingFeed = false;
@@ -550,15 +607,18 @@ export async function prepareProductUpdate(
   signal?: AbortSignal
 ): Promise<string | null> {
   const ready = facts.ready;
+  if (restartVersion !== null && restartVersion !== ready?.version)
+    return UPDATE_REPLACED;
   if (!ready) throw new Error('No downloaded update is ready');
   if (process.platform !== 'darwin' || ready.staged) return null;
   record('updater.staging', { availableVersion: ready.version });
-  return await nativeStaging().stage(signal);
+  const reason = await nativeStaging().stage(signal);
+  return facts.ready?.version === ready.version ? reason : UPDATE_REPLACED;
 }
 
 /** The update did not go ahead: the notice says why, every agent still runs. */
 export function reportUpdateRefused(reason: string): void {
-  const refused = facts.ready?.version ?? facts.latestVersion;
+  const refused = restartVersion ?? facts.ready?.version ?? facts.latestVersion;
   record('updater.refused', { availableVersion: refused, reason });
   fail('staging', refused, reason);
 }
@@ -572,7 +632,18 @@ export async function installProductUpdate(
   signal?: AbortSignal
 ): Promise<string> {
   const ready = facts.ready;
-  if (!ready) throw new Error('No downloaded update is ready');
+  if (
+    !ready ||
+    ready.version !== restartVersion ||
+    (process.platform === 'darwin' && !ready.staged)
+  ) {
+    record('updater.install-refused', {
+      requested: restartVersion,
+      availableVersion: ready?.version,
+    });
+    fail('install', restartVersion, UPDATE_REPLACED);
+    return UPDATE_REPLACED;
+  }
   record('updater.installing', { availableVersion: ready.version });
   installing = true;
   try {
@@ -585,6 +656,9 @@ export async function installProductUpdate(
       availableVersion: ready.version,
       reason,
     });
+    // The renderer must be able to replace Closing with the refusal
+    // before the shutdown owner starts relaunching the current version.
+    fail('install', ready.version, reason);
     return reason;
   } finally {
     installing = false;
@@ -595,7 +669,7 @@ export async function installProductUpdate(
 export function installFailure(reason: string): InstallFailure {
   return {
     fromVersion: currentVersion,
-    toVersion: facts.ready?.version ?? facts.latestVersion,
+    toVersion: restartVersion ?? facts.ready?.version ?? facts.latestVersion,
     reason: reason.slice(0, 300),
   };
 }

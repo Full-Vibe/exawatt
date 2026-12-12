@@ -221,6 +221,40 @@ describe('UpdateReadyNotice', () => {
     expect(restart).toHaveBeenCalledWith('1.1.0');
   });
 
+  it('shows a rejected restart on the receipt and offers another attempt for that version', async () => {
+    const restart = installApi();
+    restart.mockRejectedValueOnce(new Error('bridge unavailable'));
+    render(<UpdateReadyNotice />);
+    await act(async () => undefined);
+    const ready: ProductUpdateStatus = {
+      phase: 'downloaded',
+      currentVersion: '1.0.0',
+      availableVersion: '1.2.0',
+      ready: { version: '1.1.0', staged: false },
+      lastCheck: null,
+      percent: 100,
+      liveSessions: 1,
+      error: null,
+      enabled: true,
+      disabledReason: null,
+      logPath: null,
+    };
+    act(() => emitStatus?.(ready));
+    const button = () =>
+      document.querySelector('[data-update-action="restart"]')!;
+    const receipt = () => document.querySelector('[data-operation-receipt]')!;
+    await act(async () => {
+      fireEvent.click(button());
+    });
+    expect(restart).toHaveBeenCalledWith(ready.ready!.version);
+    expect(receipt()).toHaveAttribute('data-operation-receipt', 'error');
+    await act(async () => {
+      fireEvent.click(button());
+    });
+    expect(restart).toHaveBeenCalledTimes(2);
+    expect(receipt()).toHaveAttribute('data-operation-receipt', 'success');
+  });
+
   it('states that the current build remains installed after failure', async () => {
     installApi();
     render(<UpdateReadyNotice />);
@@ -903,7 +937,11 @@ describe("What's new", () => {
   it('waits behind an update the operator can act on', async () => {
     await launch(
       { kind: 'recorded', version: '0.9.0' },
-      feedSays('1.1.0', { phase: 'downloaded', percent: 100 })
+      feedSays('1.1.0', {
+        phase: 'downloaded',
+        percent: 100,
+        ready: { version: '1.1.0', staged: false },
+      })
     );
     expect(
       screen.getByRole('button', { name: /Restart to Update/ })

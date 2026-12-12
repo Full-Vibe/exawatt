@@ -523,6 +523,24 @@ function appearanceChannels(): ReturnType<typeof registerAppearanceIpc> {
 function startCommandSurface(): Promise<void> {
   return bootstrapCommandSurface({
     runtime,
+    launch: {
+      registerAppearance: appearanceChannels,
+      ensureWindow: () => {
+        if (!mainWindow.live()) openMainWindow(false);
+      },
+      installPermissions: () => {
+        const permissions = runtime.startup.once('permission-service', () =>
+          installPermissions({
+            bundleId: app.isPackaged ? identity.stateNamespace : null,
+            testAuthorization: testNotificationAuthorization(isTest, env),
+            record: mainDiagnostics,
+          })
+        );
+        registerPermissionsIPC(permissions);
+      },
+      installServices: installLaunchServices,
+    },
+    showWorkspaceFailure: showFailureScreen,
     isDev,
     isTest,
     env,
@@ -578,10 +596,7 @@ function startCommandSurface(): Promise<void> {
         ],
       }),
     shutdownSequence,
-    rebuildMenu: () => {
-      menu.rebuild();
-      commandMenuBuilt = true;
-    },
+    rebuildMenu: () => menu.rebuild(),
     mainDiagnostics,
     setEnginePhase: setCommandEnginePhase,
     enterWorkspace: () => mainWindow.navigate(workspace.url()),
@@ -609,9 +624,12 @@ function startUp(trigger: 'launch' | 'launch-screen' | 'menu'): void {
       label: 'Starting again',
       detail: 'Picking up where startup stopped',
     });
-    installStartupMenu(false);
   }
-  startingUp = startCommandSurface()
+  startingUp = Promise.resolve()
+    .then(() => {
+      installStartupMenu(false);
+      return startCommandSurface();
+    })
     .then(() => {
       if (attempt > 1) mainDiagnostics('startup.completed', { attempt });
     })
@@ -624,8 +642,11 @@ function startUp(trigger: 'launch' | 'launch-screen' | 'menu'): void {
         attempt,
         step: runtime.startup.failed,
       });
-      // The command menu may already be up (a failure after it was built).
-      if (!commandMenuBuilt) installStartupMenu(true);
+      try {
+        installStartupMenu(true);
+      } catch (menuError) {
+        mainDiagnostics('startup.menu-failed', { message: String(menuError) });
+      }
     })
     .finally(() => {
       startingUp = null;
@@ -638,7 +659,6 @@ function retryFromFailureScreen(trigger: 'launch-screen' | 'menu'): void {
   else rendererHealth.retry();
 }
 
-let commandMenuBuilt = false;
 function installStartupMenu(canRetryStartup: boolean): void {
   Menu.setApplicationMenu(
     Menu.buildFromTemplate(
@@ -676,6 +696,8 @@ function launchAppearance() {
 
 /** Opens the main window over the launch appearance this launch resolves. */
 function openMainWindow(workspaceReady: boolean): void {
+  // Also covers a Dock click, link or second launch before setup completed.
+  appearanceChannels();
   const appearance = launchAppearance();
   mainWindow.open(
     workspaceReady
@@ -685,22 +707,24 @@ function openMainWindow(workspaceReady: boolean): void {
   );
 }
 
-/** Everything a launch does once Electron is ready. */
-function launch(): void {
-  // First: a launch that fails below still has Quit, Reload and the menu's
-  // way back in.
-  installStartupMenu(false);
-  installMainInstrumentation(userDataPath(), mainDiagnostics, powerMonitor);
-  // Permissions come first: the unreadable-state notice and every other
-  // notification path ask the registry before they post (ENG-045).
-  registerPermissionsIPC(
-    installPermissions({
-      bundleId: app.isPackaged ? identity.stateNamespace : null,
-      testAuthorization: testNotificationAuthorization(isTest, env),
-      record: mainDiagnostics,
-    })
+/** These run on every attempt until they complete. Permissions precede
+ *  every notification path, including the unreadable-state notice. */
+function installLaunchServices(): void {
+  const steps = runtime.startup;
+  steps.once('instrumentation', () =>
+    installMainInstrumentation(userDataPath(), mainDiagnostics, powerMonitor)
   );
-  installUnreadableStateNotice(identity.productName);
+  steps.once('unreadable-notice', () =>
+    installUnreadableStateNotice(identity.productName)
+  );
+  steps.once('host-power', installHostPower);
+  steps.once('analytics-identity', installAnalyticsIdentity);
+  steps.once('engine-ipc', () =>
+    registerCommandEngineIPC(() => BrowserWindow.getAllWindows())
+  );
+}
+
+function installHostPower(): void {
   const hostPower = observeHostPower(
     {
       isOnBatteryPower: () => powerMonitor.isOnBatteryPower(),
@@ -728,6 +752,9 @@ function launch(): void {
   });
   handleTrusted('app:host-power', () => hostPower.getSnapshot());
   app.once('will-quit', hostPower.dispose);
+}
+
+function installAnalyticsIdentity(): void {
   // ENG-047 F6: a dogfood build's device is the team's, and `app_active`
   // marks each local day the app is in use.
   configureAnalyticsIdentity({
@@ -743,24 +770,14 @@ function launch(): void {
       })
     )
   );
-  // Registered BEFORE bootstrap so it survives bootstrap failing: this is the
-  // channel that reports exactly that (BUG-016).
-  registerCommandEngineIPC(() => BrowserWindow.getAllWindows());
-  // Before any window: its preload's synchronous first-paint read must find
-  // an answer, or its renderer hangs (BUG-308).
-  appearanceChannels();
-  // Warm server startup is already in flight. On a version cache miss, give
-  // the native launch frame priority over archive extraction.
-  if (rendererWasWarmAtLaunch) startUp('launch');
-  openMainWindow(false);
-  startUp('launch');
 }
 
+// A warm renderer is already starting. A cold one waits for the launch
+// document's window before archive extraction (bootstrapCommandSurface).
 app
   .whenReady()
-  .then(launch)
+  .then(() => startUp('launch'))
   .catch(error => {
-    // A throw above used to be an unhandled rejection: no window, no record.
     mainDiagnostics('startup.failed', {
       attempt: 0,
       step: 'launch',
@@ -768,22 +785,7 @@ app
       message: error instanceof Error ? error.message : String(error),
       stack: error instanceof Error ? (error.stack ?? null) : null,
     });
-    try {
-      setCommandEnginePhase('paused');
-      if (!mainWindow.live()) openMainWindow(false);
-      startupScreen.update({
-        progress: startupScreen.stage().progress,
-        label: 'Command engine paused',
-        detail: `${identity.productName} could not finish launching`,
-        failed: true,
-      });
-      installStartupMenu(!startingUp && !runtime.startupComplete);
-    } catch (showError) {
-      mainDiagnostics('startup.failure-not-shown', {
-        message:
-          showError instanceof Error ? showError.message : String(showError),
-      });
-    }
+    // Electron itself is not ready. No BrowserWindow can safely open.
   });
 
 // Registered outside the launch so a launch that failed part way still
