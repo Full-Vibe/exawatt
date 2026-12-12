@@ -30,31 +30,64 @@ const check = (name, ok, detail = '') => {
 };
 
 /** Re-evaluates `read` in main until `done` holds, or the deadline passes. */
-async function until(app, read, done, deadlineMs = 20_000) {
+async function until(app, read, done, deadlineMs = 20_000, target) {
   const deadline = Date.now() + deadlineMs;
-  let value = await app.evaluate(read);
+  let value = await app.evaluate(read, { ...target, deadline });
   while (!done(value) && Date.now() < deadline) {
     await new Promise(resolve => setTimeout(resolve, 100));
-    value = await app.evaluate(read);
+    value = await app.evaluate(read, { ...target, deadline });
   }
   return value;
 }
 
-/** The main window's renderer and whether it shows a ready workspace. */
-async function workspaceState({ BrowserWindow }) {
+/** A signal can return before Chromium marks the old process crashed.
+ * The window can even report a zero PID while not loading or crashed.
+ * Calling into that gap can leave the probe waiting forever, even
+ * after a replacement is ready. Observe only the replacement and bound
+ * the read itself by the same deadline as its enclosing check. */
+async function recoveredWindow(
+  { BrowserWindow },
+  { previous, paint, deadline }
+) {
   const wc = BrowserWindow.getAllWindows()[0]?.webContents;
-  if (!wc || wc.isCrashed() || wc.isLoading()) return { ready: false };
-  const ready = await wc
-    .executeJavaScript(
-      "document.querySelector('[data-workspace-stage][data-workspace-ready]') !== null"
+  const pending = { ready: false, alive: false, painted: false };
+  if (!wc || wc.isDestroyed() || wc.isCrashed() || wc.isLoading())
+    return pending;
+  const renderer = wc.getOSProcessId();
+  if (renderer <= 1 || renderer === previous) return pending;
+  let timer;
+  try {
+    const result = await Promise.race([
+      paint
+        ? wc.capturePage().then(image => !image.isEmpty())
+        : wc.executeJavaScript(
+            "document.querySelector('[data-workspace-stage][data-workspace-ready]') !== null"
+          ),
+      new Promise(resolve => {
+        timer = setTimeout(
+          () => resolve(false),
+          Math.max(0, deadline - Date.now())
+        );
+      }),
+    ]);
+    if (
+      wc.isDestroyed() ||
+      wc.isCrashed() ||
+      wc.isLoading() ||
+      wc.getOSProcessId() !== renderer
     )
-    .catch(error => String(error));
-  return {
-    ready: ready === true,
-    detail: ready,
-    url: wc.getURL().slice(0, 80),
-    renderer: wc.getOSProcessId(),
-  };
+      return pending;
+    return {
+      renderer,
+      alive: true,
+      ready: !paint && result === true,
+      painted: paint && result === true,
+    };
+  } catch (error) {
+    return { ...pending, detail: String(error) };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 await withElectronApp(
@@ -77,6 +110,8 @@ await withElectronApp(
     // startup failed with "could not start its local command services".
     const starting = await app.evaluate(async ({ BrowserWindow }) => {
       const pid = BrowserWindow.getAllWindows()[0].webContents.getOSProcessId();
+      if (!Number.isSafeInteger(pid) || pid <= 1)
+        throw new Error('No live helper PID');
       process.kill(pid, 'SIGKILL');
       return pid;
     });
@@ -84,9 +119,10 @@ await withElectronApp(
     // after its renderer dies, whatever the product does next.
     const started = await until(
       app,
-      workspaceState,
+      recoveredWindow,
       state => state.ready,
-      45_000
+      45_000,
+      { previous: starting }
     );
     check(
       'a renderer killed during start comes back and reaches the workspace',
@@ -94,6 +130,8 @@ await withElectronApp(
       JSON.stringify(started)
     );
 
+    if (!started.ready)
+      throw new Error('No replacement workspace after startup crash');
     const before = await app.evaluate(async ({ app: a, BrowserWindow }) => {
       const wc = BrowserWindow.getAllWindows()[0].webContents;
       return {
@@ -114,6 +152,8 @@ await withElectronApp(
     );
 
     for (const pid of [before.renderer, ...before.helpers]) {
+      if (!Number.isSafeInteger(pid) || pid <= 1)
+        throw new Error('No live helper PID');
       process.kill(pid, 'SIGKILL');
     }
 
@@ -121,15 +161,10 @@ await withElectronApp(
     // eval never reloads.
     const after = await until(
       app,
-      async ({ BrowserWindow }) => {
-        const wc = BrowserWindow.getAllWindows()[0]?.webContents;
-        if (!wc) return { alive: false };
-        const alive = !wc.isCrashed() && !wc.isLoading();
-        const image = alive ? await wc.capturePage().catch(() => null) : null;
-        const painted = image !== null && !image.isEmpty();
-        return { alive, painted, renderer: wc.getOSProcessId() };
-      },
-      state => state.alive && state.painted
+      recoveredWindow,
+      state => state.alive && state.painted,
+      20_000,
+      { previous: before.renderer, paint: true }
     );
     check(
       'the window reloaded itself onto a new renderer',
@@ -144,11 +179,13 @@ await withElectronApp(
     // (EXAWATT_TEST_CHECKPOINT_FAILURE=cancel).
     const settled = await until(
       app,
-      workspaceState,
+      recoveredWindow,
       state => state.ready,
-      45_000
+      45_000,
+      { previous: before.renderer }
     );
     check('the workspace is ready again before the quit', settled.ready);
+    if (!settled.ready) throw new Error('No replacement workspace before quit');
     const quitting = await app.evaluate(async ({ BrowserWindow }) => {
       const wc = BrowserWindow.getAllWindows()[0].webContents;
       const send = wc.send.bind(wc);
@@ -161,6 +198,8 @@ await withElectronApp(
       };
       return wc.getOSProcessId();
     });
+    if (!Number.isSafeInteger(quitting) || quitting <= 1)
+      throw new Error('No live quit renderer');
     process.kill(quitting, 'SIGSTOP');
     await app.evaluate(async ({ app: a }) => a.quit());
     // If the quit went through instead, the app is gone: say so, rather than
@@ -179,16 +218,10 @@ await withElectronApp(
     process.kill(quitting, 'SIGKILL');
     const resumed = await until(
       app,
-      async ({ BrowserWindow }) => {
-        const wc = BrowserWindow.getAllWindows()[0]?.webContents;
-        if (!wc) return { alive: false };
-        const alive = !wc.isCrashed() && !wc.isLoading();
-        const image = alive ? await wc.capturePage().catch(() => null) : null;
-        const painted = image !== null && !image.isEmpty();
-        return { alive, painted, renderer: wc.getOSProcessId() };
-      },
-      state => state.alive && state.painted && state.renderer !== quitting,
-      30_000
+      recoveredWindow,
+      state => state.alive && state.painted,
+      30_000,
+      { previous: quitting, paint: true }
     ).catch(quitWentThrough);
     check(
       'a renderer killed during a cancelled quit comes back when the quit is cancelled',
