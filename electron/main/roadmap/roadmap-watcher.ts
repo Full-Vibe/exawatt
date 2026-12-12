@@ -9,13 +9,14 @@ import { broadcastToWindows } from '../window-broadcast';
  * discovered roadmap file — editors save via atomic rename and git rewrites
  * files on checkout/commit, both of which kill a file-level watch — and
  * broadcasts a debounced `roadmap:file-changed` so the renderer reparses.
- * When no roadmap exists yet, the project root is watched so adopting the
- * convention lights the lens up without a restart.
+ * With no roadmap, watch existing ancestors of each candidate so a delayed
+ * recreation is seen even if several directories must come back first.
  *
  * An event about the watched directory ITSELF (deleted, replaced, a child
  * added or removed) is not dropped: the roadmap may have gone with it or
  * moved to another candidate, so discovery runs again and the watch moves
- * even if the replacement has the same path (BUG-364). Before, a watch whose directory was
+ * even if the replacement has the same path (BUG-364). Before, a watch
+ * whose directory was
  * deleted stayed on the dead path and never saw the roadmap come back
  * anywhere else.
  */
@@ -23,18 +24,32 @@ const DEBOUNCE_MS = 250;
 const MAX_WATCHERS = 32;
 
 interface WatchEntry {
-  /** Null while the roadmap is still being discovered. */
-  watcher: fs.FSWatcher | null;
+  handles: fs.FSWatcher[];
   timer: NodeJS.Timeout | null;
 }
 
 const watchers = new Map<string, WatchEntry>();
 
-const ROOT_BASENAMES = new Set(
-  ROADMAP_DISCOVERY_ORDER.map(candidate =>
-    path.basename(candidate).toLowerCase()
-  )
-);
+/** Watch only relevant names, at most once per candidate directory. */
+function candidateDirectories(
+  key: string,
+  file: string | null
+): Map<string, Set<string>> {
+  const directories = new Map<string, Set<string>>();
+  const candidates = file
+    ? [path.relative(key, file)]
+    : ROADMAP_DISCOVERY_ORDER;
+  for (const candidate of candidates) {
+    let parent = key;
+    for (const name of candidate.split('/')) {
+      const relevant = directories.get(parent) ?? new Set<string>();
+      relevant.add(name.toLowerCase());
+      directories.set(parent, relevant);
+      parent = path.join(parent, name);
+    }
+  }
+  return directories;
+}
 
 function broadcast(projectDir: string): void {
   broadcastToWindows(BrowserWindow.getAllWindows(), 'roadmap:file-changed', {
@@ -59,7 +74,7 @@ export async function watchRoadmap(projectDir: string): Promise<void> {
   // The key is claimed BEFORE discovery awaits. Claimed after, two watches of
   // one Project (or watch, unwatch, watch) each opened an `fs.watch` and the
   // map kept only the last, so the others leaked open for the app's life.
-  const entry: WatchEntry = { watcher: null, timer: null };
+  const entry: WatchEntry = { handles: [], timer: null };
   watchers.set(key, entry);
   const current = () => watchers.get(key) === entry;
   let file: string | null;
@@ -71,41 +86,33 @@ export async function watchRoadmap(projectDir: string): Promise<void> {
   }
   // Unwatched (and perhaps watched again) while discovering: not ours now.
   if (!current()) return;
-  const dir = file ? path.dirname(file) : key;
-  const relevant = file
-    ? new Set([path.basename(file).toLowerCase()])
-    : ROOT_BASENAMES;
-  const own = path.basename(dir).toLowerCase();
-  let watcher: fs.FSWatcher;
-  try {
-    watcher = fs.watch(dir, { persistent: false });
-  } catch {
-    watchers.delete(key);
-    return; // directory vanished; focus-refresh remains the fallback
-  }
-  entry.watcher = watcher;
-  let directoryTouched = false;
-  watcher.on('change', (_event, filename) => {
+  const changed = () => {
     if (!current()) return;
-    const name = filename?.toString().toLowerCase();
-    if (name && !relevant.has(name) && name !== own) return;
-    // The pathname may be unchanged but the watched inode gone. Keep this
-    // signal even if a file event arrives in the same debounce window.
-    if (!name || name === own) directoryTouched = true;
     if (entry.timer) clearTimeout(entry.timer);
     entry.timer = setTimeout(() => {
-      entry.timer = null;
       if (!current()) return;
+      entry.timer = null;
       broadcast(key);
-      if (directoryTouched || !file || !fs.existsSync(file)) {
-        unwatchRoadmap(key);
-        void watchRoadmap(key);
-      }
+      // Reopening also follows a replacement inode at the very same path.
+      unwatchRoadmap(key);
+      void watchRoadmap(key);
     }, DEBOUNCE_MS);
-  });
-  watcher.on('error', () => {
-    if (current()) unwatchRoadmap(key);
-  });
+  };
+  for (const [dir, relevant] of candidateDirectories(key, file)) {
+    try {
+      const watcher = fs.watch(dir, { persistent: false });
+      entry.handles.push(watcher);
+      const own = path.basename(dir).toLowerCase();
+      watcher.on('change', (_event, filename) => {
+        const name = filename?.toString().toLowerCase();
+        if (!name || name === own || relevant.has(name)) changed();
+      });
+      watcher.on('error', changed);
+    } catch {
+      // A missing directory is covered by its nearest existing ancestor.
+    }
+  }
+  if (!entry.handles.length) watchers.delete(key);
 }
 
 export function unwatchRoadmap(projectDir: string): void {
@@ -113,7 +120,7 @@ export function unwatchRoadmap(projectDir: string): void {
   const entry = watchers.get(key);
   if (!entry) return;
   if (entry.timer) clearTimeout(entry.timer);
-  entry.watcher?.close();
+  for (const handle of entry.handles) handle.close();
   watchers.delete(key);
 }
 

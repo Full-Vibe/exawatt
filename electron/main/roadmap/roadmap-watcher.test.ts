@@ -13,10 +13,13 @@ interface OpenedWatch {
 }
 const watches = vi.hoisted(() => ({
   opened: [] as OpenedWatch[],
+  existing: new Set<string>(),
 }));
 vi.mock('fs', async importOriginal => {
   const actual = await importOriginal<typeof fs>();
   const watch = (dir: string) => {
+    if (watches.existing.size > 0 && !watches.existing.has(dir))
+      throw new Error('missing');
     const handle: OpenedWatch = { dir, closed: false, change: null };
     watches.opened.push(handle);
     return {
@@ -47,7 +50,11 @@ const discovery = vi.hoisted(() => ({
   pending: [] as Array<(answer: Discovery) => void>,
 }));
 vi.mock('./roadmap-reader', () => ({
-  ROADMAP_DISCOVERY_ORDER: ['ROADMAP.md'],
+  ROADMAP_DISCOVERY_ORDER: [
+    'ROADMAP.md',
+    'docs/engineering/roadmap.md',
+    'docs/ROADMAP.md',
+  ],
   discoverRoadmapPath: () =>
     new Promise<Discovery>(resolve => discovery.pending.push(resolve)),
 }));
@@ -57,6 +64,7 @@ const { disposeRoadmapWatchers, unwatchRoadmap, watchRoadmap } =
 
 function recordWatchers() {
   watches.opened.length = 0;
+  watches.existing = new Set(['/project']);
   return watches.opened;
 }
 
@@ -116,10 +124,14 @@ describe('roadmap watching', () => {
 
     async function watching() {
       const opened = recordWatchers();
+      watches.existing.add('/project/docs');
+      watches.existing.add('/project/docs/engineering');
       const started = watchRoadmap('/project');
       releaseDiscovery({ status: 'found', path: roadmap });
       await started;
       expect(opened.map(handle => handle.dir)).toEqual([
+        '/project',
+        '/project/docs',
         '/project/docs/engineering',
       ]);
       return opened;
@@ -130,7 +142,8 @@ describe('roadmap watching', () => {
       const opened = await watching();
 
       // The directory was deleted: the event names it, not the file.
-      opened[0]!.change!('rename', 'engineering');
+      watches.existing = new Set(['/project']);
+      opened[2]!.change!('rename', 'engineering');
       await vi.advanceTimersByTimeAsync(250);
       releaseDiscovery({ status: 'none' });
       await vi.advanceTimersByTimeAsync(0);
@@ -149,18 +162,42 @@ describe('roadmap watching', () => {
       vi.useFakeTimers();
       const opened = await watching();
 
-      opened[0]!.change!('change', 'engineering');
+      opened[2]!.change!('change', 'engineering');
       await vi.advanceTimersByTimeAsync(250);
       releaseDiscovery({ status: 'found', path: roadmap });
       await vi.advanceTimersByTimeAsync(0);
 
       expect(broadcasts.sent).toHaveLength(1);
-      expect(opened).toHaveLength(2);
+      expect(opened.filter(w => !w.closed)).toHaveLength(3);
       expect(opened[0]!.closed).toBe(true);
-      expect(opened[1]!.closed).toBe(false);
-      opened[1]!.change!('change', 'roadmap.md');
+      expect(opened[5]!.closed).toBe(false);
+      opened[5]!.change!('change', 'roadmap.md');
       await vi.advanceTimersByTimeAsync(250);
       expect(broadcasts.sent).toHaveLength(2);
+    });
+
+    it('follows a nested roadmap recreated after discovery saw the directory missing', async () => {
+      vi.useFakeTimers();
+      const opened = await watching();
+      const engineering = '/project/docs/engineering';
+      const active = (dir: string) =>
+        opened.find(w => w.dir === dir && !w.closed)!;
+      watches.existing.delete(engineering);
+      active(engineering).change!('rename', 'engineering');
+      await vi.advanceTimersByTimeAsync(250);
+      releaseDiscovery();
+      await vi.advanceTimersByTimeAsync(0);
+      watches.existing.add(engineering);
+      active('/project/docs').change!('rename', 'engineering');
+      await vi.advanceTimersByTimeAsync(250);
+      releaseDiscovery();
+      await vi.advanceTimersByTimeAsync(0);
+      active(engineering).change!('rename', 'roadmap.md');
+      await vi.advanceTimersByTimeAsync(250);
+      releaseDiscovery({ status: 'found', path: roadmap });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(active(engineering)).toBeDefined();
+      expect(broadcasts.sent).toHaveLength(3);
     });
 
     it('still ignores a file that is neither the roadmap nor the directory', async () => {
@@ -176,6 +213,8 @@ describe('roadmap watching', () => {
 
     it('hangs the watch on a candidate it could not look at', async () => {
       const opened = recordWatchers();
+      watches.existing.add('/project/docs');
+      watches.existing.add('/project/docs/engineering');
       const started = watchRoadmap('/project');
       releaseDiscovery({
         status: 'unreadable',
@@ -186,6 +225,8 @@ describe('roadmap watching', () => {
       await started;
 
       expect(opened.map(handle => handle.dir)).toEqual([
+        '/project',
+        '/project/docs',
         '/project/docs/engineering',
       ]);
     });
