@@ -123,6 +123,8 @@ async function readCompleteLines(
 ): Promise<ChunkedFileRead> {
   let offset = fromByte;
   let bytesRead = 0;
+  // With a long line, retry the same start only while the end advances.
+  let previousEnd = fromByte;
   let chunkBytes = options.maxChunkBytes ?? DEFAULT_SCAN_CHUNK_BYTES;
   for (;;) {
     if (options.signal?.aborted) {
@@ -135,7 +137,7 @@ async function readCompleteLines(
       };
     }
     const chunk = await fs.readFrom(file.path, offset, chunkBytes);
-    if (!chunk || (chunk.toByte === offset && offset < file.size)) {
+    if (!chunk || (chunk.toByte <= previousEnd && offset < file.size)) {
       // A file may disappear or shrink after stat, even between chunks.
       // Parsed samples are idempotent, so retry from the prior watermark.
       return {
@@ -164,11 +166,13 @@ async function readCompleteLines(
       }
       // A single line longer than the chunk. Grow and retry so a pathological
       // record degrades throughput, never terminates the loop.
+      previousEnd = chunk.toByte;
       chunkBytes *= 2;
       continue;
     }
     onLines(split.lines);
     offset += split.consumedBytes;
+    previousEnd = offset;
     if (atEnd) {
       return {
         consumedBytes: offset,

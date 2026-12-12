@@ -607,6 +607,39 @@ describe('a usage folder that cannot be read (BUG-364)', () => {
     }
   );
 
+  it('refuses publication when a file shrinks to a partial line after stat', async () => {
+    const fileSystem = new NodeConsumptionFileSystem();
+    const original = fileSystem.listFiles.bind(fileSystem);
+    const transcript = path.join(project(), 'sess-claude-1.jsonl');
+    vi.spyOn(fileSystem, 'listFiles').mockImplementation(async dir =>
+      dir === claudeRoot
+        ? {
+            files: [{ path: transcript, size: 100, mtimeMs: 1 }],
+            coverage: { status: 'complete' },
+          }
+        : original(dir)
+    );
+    const read = fileSystem.readFrom.bind(fileSystem);
+    let attempts = 0;
+    vi.spyOn(fileSystem, 'readFrom').mockImplementation(
+      async (file, from, max) => {
+        if (file !== transcript) return read(file, from, max);
+        if (++attempts > 2) throw new Error('retry did not advance');
+        return { fromByte: from, toByte: from + 3, text: 'abc' };
+      }
+    );
+    const service = makeService({ fileSystem });
+    await expect(service.settledSampleView(0)).rejects.toThrow(
+      /could not be read completely/
+    );
+    expect(attempts).toBeLessThanOrEqual(2);
+    expect((await service.snapshot()).incompleteSources).toContainEqual({
+      source: 'claude-code',
+      unreadable: 1,
+      truncated: false,
+    });
+  });
+
   it('drains delayed siblings after rejection and requires a new successful pass', async () => {
     const fileSystem = new NodeConsumptionFileSystem();
     const service = makeService({ fileSystem });
