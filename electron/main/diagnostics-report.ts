@@ -61,8 +61,25 @@ export interface DiagnosticsReportInput {
   pseudonymKey: Buffer | null;
   now?: () => Date;
   /** Injected for tests; defaults to the real filesystem. */
-  readLog?: (filePath: string) => string | null;
+  readLog?: (filePath: string) => DiagnosticsLogRead;
+  /**
+   * SEAM (Robustness front, packets 4 and 5): whether writes to a log are
+   * failing right now. Wire `diagnosticsLogHealth` from `diagnostics-log.ts`
+   * here once both branches share a base (`app-ipc.ts`, where this input is
+   * built). It answers null for a healthy log. Until it is wired, a report
+   * says nothing about write health, which is what it said before.
+   */
+  logWriteHealth?: (filePath: string) => Record<string, unknown> | null;
 }
+
+/**
+ * One read of a log's tail. A log that is there and cannot be read is its
+ * own answer: reported as missing evidence, never as "nothing was logged".
+ */
+export type DiagnosticsLogRead =
+  | { status: 'absent' }
+  | { status: 'ok'; text: string }
+  | { status: 'unreadable'; code: string };
 
 const LOG_NAMES = [
   'updater.jsonl',
@@ -77,7 +94,7 @@ const LOG_NAMES = [
   'connected-sources.jsonl',
 ];
 
-function defaultReadLog(filePath: string): string | null {
+function defaultReadLog(filePath: string): DiagnosticsLogRead {
   try {
     const { size } = fs.statSync(filePath);
     const start = Math.max(0, size - MAX_LOG_BYTES);
@@ -85,32 +102,76 @@ function defaultReadLog(filePath: string): string | null {
     try {
       const buffer = Buffer.alloc(size - start);
       fs.readSync(handle, buffer, 0, buffer.length, start);
-      return buffer.toString('utf8');
+      return { status: 'ok', text: buffer.toString('utf8') };
     } finally {
       fs.closeSync(handle);
     }
-  } catch {
-    return null;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === 'ENOENT') return { status: 'absent' };
+    return { status: 'unreadable', code: code ?? 'unknown' };
   }
 }
 
 /**
- * A tail read from a byte offset can begin mid-line, so the first partial
- * record is dropped rather than reported as malformed. A line that will not
- * parse is kept as redacted text: unparseable evidence still beats none.
+ * The complete records of one tail read. A tail read from a byte offset can
+ * begin mid-line, so the first partial record is dropped rather than
+ * reported as malformed.
  */
-function tailLog(
-  name: string,
-  raw: string | null,
-  pseudonymKey: Buffer | null
-): DiagnosticsLogTail {
-  if (raw === null) return { name, present: false, lines: [] };
+function completeRows(raw: string): { rows: string[]; cut: boolean } {
   const rows = raw.split('\n').filter(line => line.trim().length > 0);
   // Compare BYTES, not characters: the reader slices a byte range, so a log
   // with any multibyte content would otherwise look short and keep its
   // mangled first line.
   const startedMidFile = Buffer.byteLength(raw, 'utf8') >= MAX_LOG_BYTES;
-  const complete = startedMidFile ? rows.slice(1) : rows;
+  return startedMidFile
+    ? { rows: rows.slice(1), cut: true }
+    : { rows, cut: false };
+}
+
+/**
+ * The newest records of one log, across its rotation (BUG-359). The writer
+ * rotates `<name>` to `<name>.1` when it fills, so just after a rotation the
+ * current file holds a line or two and the failure being reported sits in
+ * the previous generation: when the current file cannot fill the tail, the
+ * previous one is read behind it.
+ *
+ * A line that will not parse is kept as redacted text: unparseable evidence
+ * still beats none.
+ */
+function tailLog(
+  name: string,
+  file: string,
+  readLog: (filePath: string) => DiagnosticsLogRead,
+  pseudonymKey: Buffer | null
+): DiagnosticsLogTail {
+  const current = readLog(file);
+  const newest =
+    current.status === 'ok'
+      ? completeRows(current.text)
+      : { rows: [], cut: false };
+  const previous: DiagnosticsLogRead =
+    newest.rows.length < TAIL_LINES && !newest.cut
+      ? readLog(`${file}.1`)
+      : { status: 'absent' };
+  const older =
+    previous.status === 'ok'
+      ? completeRows(previous.text)
+      : { rows: [], cut: false };
+  const unreadable =
+    current.status === 'unreadable'
+      ? current.code
+      : previous.status === 'unreadable'
+        ? previous.code
+        : undefined;
+  if (
+    current.status === 'absent' &&
+    previous.status === 'absent' &&
+    unreadable === undefined
+  ) {
+    return { name, present: false, lines: [] };
+  }
+  const complete = [...older.rows, ...newest.rows];
   const selected = complete.slice(-TAIL_LINES);
   // Redacting on read as well as on write is not belt-and-braces: a user
   // upgrading into F5.1 still has pre-existing `auth.jsonl` and
@@ -130,8 +191,9 @@ function tailLog(
   return {
     name,
     present: true,
+    ...(unreadable === undefined ? {} : { unreadable }),
     lines,
-    ...(selected.length < complete.length || complete.length < rows.length
+    ...(selected.length < complete.length || newest.cut || older.cut
       ? { truncated: true }
       : {}),
   };
@@ -175,13 +237,22 @@ export function buildDiagnosticsReport(
       signedIn: input.signedIn,
       liveSessions: input.liveSessions,
     },
-    logs: LOG_NAMES.map(name =>
-      tailLog(
-        name,
-        readLog(path.join(input.logDirectory, name)),
-        input.pseudonymKey
-      )
-    ),
+    logs: LOG_NAMES.map(name => {
+      const file = path.join(input.logDirectory, name);
+      const tail = tailLog(name, file, readLog, input.pseudonymKey);
+      // A log whose writes are failing is missing its newest lines: the tail
+      // says so beside whatever did reach disk.
+      const failing = input.logWriteHealth?.(file) ?? null;
+      return failing === null
+        ? tail
+        : {
+            ...tail,
+            writeHealth: redactDiagnosticValue(failing) as Record<
+              string,
+              unknown
+            >,
+          };
+    }),
   };
 
   return enforceByteCeiling(report);

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -7,6 +7,7 @@ import { readOrCreatePseudonymKey } from './diagnostics-pseudonyms';
 import {
   MAX_REPORT_BYTES,
   buildDiagnosticsReport,
+  type DiagnosticsLogRead,
   type DiagnosticsReportInput,
 } from './diagnostics-report';
 
@@ -27,13 +28,19 @@ function input(
     locale: 'en-US',
     pseudonymKey: Buffer.alloc(32, 7),
     now: () => new Date('2026-08-14T12:00:00.000Z'),
-    readLog: () => null,
+    readLog: () => ({ status: 'absent' }),
     ...overrides,
   };
 }
 
-function logReader(files: Record<string, string>) {
-  return (filePath: string) => files[path.basename(filePath)] ?? null;
+/** Logs by file name. A string is a readable log; anything else is the read
+ *  the real reader would have answered with. */
+function logReader(files: Record<string, string | DiagnosticsLogRead>) {
+  return (filePath: string): DiagnosticsLogRead => {
+    const file = files[path.basename(filePath)];
+    if (file === undefined) return { status: 'absent' };
+    return typeof file === 'string' ? { status: 'ok', text: file } : file;
+  };
 }
 
 describe('buildDiagnosticsReport', () => {
@@ -82,6 +89,116 @@ describe('buildDiagnosticsReport', () => {
     expect(auth?.lines).toHaveLength(40);
     expect(auth?.lines[39]).toEqual({ event: 'e59' });
     expect(auth?.truncated).toBe(true);
+  });
+
+  it('reads behind a rotation when the current log cannot fill the tail', () => {
+    // Just after a rotation: the failure being reported is in `.1`.
+    const previous = Array.from(
+      { length: 50 },
+      (_, index) => `{"event":"old${index}"}`
+    ).join('\n');
+    const report = buildDiagnosticsReport(
+      input({
+        readLog: logReader({
+          'main.jsonl': '{"event":"new0"}\n{"event":"new1"}\n',
+          'main.jsonl.1': previous,
+        }),
+      })
+    );
+    const main = report.logs.find(log => log.name === 'main.jsonl');
+    expect(main?.lines).toHaveLength(40);
+    expect(main?.lines.slice(-2)).toEqual([
+      { event: 'new0' },
+      { event: 'new1' },
+    ]);
+    // Oldest first, and the newest of the previous generation sits directly
+    // behind the current file's first line.
+    expect(main?.lines[37]).toEqual({ event: 'old49' });
+    expect(main?.lines[0]).toEqual({ event: 'old12' });
+    expect(main?.truncated).toBe(true);
+  });
+
+  it('reports a rotated log whose current file is gone', () => {
+    const report = buildDiagnosticsReport(
+      input({ readLog: logReader({ 'main.jsonl.1': '{"event":"old"}\n' }) })
+    );
+    const main = report.logs.find(log => log.name === 'main.jsonl');
+    expect(main).toEqual({
+      name: 'main.jsonl',
+      present: true,
+      lines: [{ event: 'old' }],
+    });
+  });
+
+  it('does not read the previous generation when the current one fills the tail', () => {
+    const current = Array.from(
+      { length: 40 },
+      (_, index) => `{"event":"e${index}"}`
+    ).join('\n');
+    const read = vi.fn(
+      logReader({ 'auth.jsonl': current, 'auth.jsonl.1': '{"event":"old"}' })
+    );
+    const report = buildDiagnosticsReport(input({ readLog: read }));
+    const auth = report.logs.find(log => log.name === 'auth.jsonl');
+    expect(auth?.lines[0]).toEqual({ event: 'e0' });
+    expect(auth?.truncated).toBeUndefined();
+    expect(
+      read.mock.calls.some(([file]) => file.endsWith('auth.jsonl.1'))
+    ).toBe(false);
+  });
+
+  it('reports a log that exists and cannot be read as unreadable, never as absent', () => {
+    const report = buildDiagnosticsReport(
+      input({
+        readLog: logReader({
+          'updater.jsonl': { status: 'unreadable', code: 'EACCES' },
+        }),
+      })
+    );
+    const updater = report.logs.find(log => log.name === 'updater.jsonl');
+    expect(updater).toEqual({
+      name: 'updater.jsonl',
+      present: true,
+      unreadable: 'EACCES',
+      lines: [],
+    });
+    const absent = report.logs.find(log => log.name === 'auth.jsonl');
+    expect(absent?.present).toBe(false);
+    expect(absent?.unreadable).toBeUndefined();
+  });
+
+  it('keeps the readable generation and still says the other could not be read', () => {
+    const report = buildDiagnosticsReport(
+      input({
+        readLog: logReader({
+          'main.jsonl': '{"event":"new"}\n',
+          'main.jsonl.1': { status: 'unreadable', code: 'EIO' },
+        }),
+      })
+    );
+    const main = report.logs.find(log => log.name === 'main.jsonl');
+    expect(main?.lines).toEqual([{ event: 'new' }]);
+    expect(main?.unreadable).toBe('EIO');
+  });
+
+  it('says when writes to a log are failing, beside what did reach disk', () => {
+    const report = buildDiagnosticsReport(
+      input({
+        readLog: logReader({ 'main.jsonl': '{"event":"last"}\n' }),
+        logWriteHealth: file =>
+          file.endsWith('main.jsonl')
+            ? { failingSince: '2026-12-09T10:00:00.000Z', error: 'ENOSPC' }
+            : null,
+      })
+    );
+    const main = report.logs.find(log => log.name === 'main.jsonl');
+    expect(main?.lines).toEqual([{ event: 'last' }]);
+    expect(main?.writeHealth).toEqual({
+      failingSince: '2026-12-09T10:00:00.000Z',
+      error: 'ENOSPC',
+    });
+    const auth = report.logs.find(log => log.name === 'auth.jsonl');
+    expect(auth && 'writeHealth' in auth).toBe(false);
   });
 
   it('anonymizes the home directory out of the install path', () => {

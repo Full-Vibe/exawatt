@@ -39,6 +39,7 @@ import type {
   ElectronAuthLinkConfig,
   ElectronAuthStartConfig,
   ExawattBuildInfo,
+  SavedDiagnosticsReport,
 } from '@exawatt/core/desktop-bridge';
 import type { DistributionIdentity } from '@exawatt/core/distribution';
 import { broadcastToWindows } from './window-broadcast';
@@ -152,9 +153,10 @@ export function createDiagnosticsReports(deps: {
   input: () => Omit<DiagnosticsReportInput, 'signedIn'>;
   downloadsPath: () => string;
   showItemInFolder: (filePath: string) => void;
+  record: DiagnosticRecorder;
 }): {
   collect(signedIn: boolean): DiagnosticsReport;
-  save(signedIn: boolean): Promise<{ ok: boolean; filePath: string | null }>;
+  save(signedIn: boolean): Promise<SavedDiagnosticsReport>;
 } {
   function collectDiagnosticsReport(signedIn: boolean): DiagnosticsReport {
     return buildDiagnosticsReport({ ...deps.input(), signedIn });
@@ -168,7 +170,7 @@ export function createDiagnosticsReports(deps: {
    */
   async function saveDiagnosticsReport(
     signedIn: boolean
-  ): Promise<{ ok: boolean; filePath: string | null }> {
+  ): Promise<SavedDiagnosticsReport> {
     try {
       const report = collectDiagnosticsReport(signedIn);
       const stamp = report.generatedAt.replace(/[:.]/g, '-');
@@ -183,8 +185,18 @@ export function createDiagnosticsReports(deps: {
       );
       deps.showItemInFolder(filePath);
       return { ok: true, filePath };
-    } catch {
-      return { ok: false, filePath: null };
+    } catch (error) {
+      // The reason travels with the answer and into the log: a report that
+      // could not be saved is itself the thing someone will need to debug.
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      const reason =
+        typeof code === 'string'
+          ? code
+          : error instanceof Error
+            ? error.name
+            : 'unknown';
+      deps.record('diagnostics-report.save-failed', { reason });
+      return { ok: false, filePath: null, reason };
     }
   }
 
@@ -605,6 +617,7 @@ export function registerMainChannels(deps: {
           downloadsPath: () => electron.app.getPath('downloads'),
           showItemInFolder: filePath =>
             electron.shell.showItemInFolder(filePath),
+          record: deps.record,
         }),
         record: deps.record,
         windowFor,
