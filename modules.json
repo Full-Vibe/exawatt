@@ -111,6 +111,7 @@
       "entrypoints": [
         "electron/main/harness-events/antigravity-hooks.ts",
         "electron/main/harness-events/channel.ts",
+        "electron/main/harness-events/child-census-verifier.ts",
         "electron/main/harness-events/claude-hooks.ts",
         "electron/main/harness-events/codex-app-server.ts",
         "electron/main/harness-events/delegation-monitor.ts",

@@ -100,7 +100,7 @@ export function layoutSessionIds(layout: unknown): Set<string> {
   return ids;
 }
 
-export interface ClosedSessionReapChecks {
+interface ClosedSessionReapChecks {
   /**
    * The durable Session ids that are still tabs in the saved layout, read
    * fresh for each reap. A rejection means it cannot tell, and the reap
