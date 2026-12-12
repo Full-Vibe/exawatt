@@ -1,5 +1,7 @@
 'use client';
 
+import { observeSettings } from '@/lib/settings/settings-read';
+
 import {
   useCallback,
   useEffect,
@@ -140,6 +142,9 @@ export function PublishPanel() {
   // that already succeeded.
   const [identities, setIdentities] = useState<UserIdentity[] | null>(null);
   const [inElectron, setInElectron] = useState(false);
+  const [preference, setPreference] = useState<
+    'loading' | 'ready' | 'unreadable'
+  >('loading');
   const [autoPublish, setAutoPublish] = useState(false);
   const [published, setPublished] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -229,31 +234,18 @@ export function PublishPanel() {
   // of truth; Settings → Privacy writes through the same bridge.
   useEffect(() => {
     const bridge = window.electron?.settings;
-    if (!bridge) return;
-    let active = true;
-    void bridge.get().then(
-      read => {
-        if (active && read.status === 'ready') {
-          const settings = read.settings;
-          setAutoPublish(isOperatorAutoPublishEnabled(settings));
-          setPublished(settings.operatorProfile?.profileEnabled === true);
-          hydrateOperatorStatsSyncState(settings.operatorProfile);
-        }
-      },
-      () => undefined
-    );
-    const off = bridge.onChanged?.(read => {
-      if (active && read.status === 'ready') {
-        const settings = read.settings;
-        setAutoPublish(isOperatorAutoPublishEnabled(settings));
-        setPublished(settings.operatorProfile?.profileEnabled === true);
-        hydrateOperatorStatsSyncState(settings.operatorProfile);
-      }
+    if (!bridge) {
+      setPreference('unreadable');
+      return;
+    }
+    return observeSettings(bridge, read => {
+      setPreference(read.status);
+      if (read.status !== 'ready') return;
+      const settings = read.settings;
+      setAutoPublish(isOperatorAutoPublishEnabled(settings));
+      setPublished(settings.operatorProfile?.profileEnabled === true);
+      hydrateOperatorStatsSyncState(settings.operatorProfile);
     });
-    return () => {
-      active = false;
-      off?.();
-    };
   }, []);
 
   // A sync that succeeded (from any trigger) means the profile exists.
@@ -357,7 +349,9 @@ export function PublishPanel() {
       // scheduled trigger, so this can never double-post.
       if (next) void runOperatorStatsSync();
     } catch {
-      // A refused write leaves the switch showing the state that is real.
+      setError(
+        'Couldn’t save your publishing choice. Check your settings and try again.'
+      );
     }
   }
 
@@ -504,6 +498,35 @@ export function PublishPanel() {
               {error}
             </p>
           )}
+        </div>
+      </aside>
+    );
+  }
+
+  if (preference !== 'ready') {
+    return (
+      <aside className={styles.publishPanel} data-publishing={preference}>
+        <div>
+          <h2>Operator publishing</h2>
+          {message && (
+            <p
+              className={styles.success}
+              role="status"
+              data-panel-status="success"
+            >
+              {message}
+            </p>
+          )}
+          {error && (
+            <p className={styles.error} role="alert">
+              {error}
+            </p>
+          )}
+          <p role={message ? undefined : 'status'}>
+            {preference === 'loading'
+              ? 'Checking your publishing settings…'
+              : 'Couldn’t read your publishing settings. Check your settings file and reopen this page.'}
+          </p>
         </div>
       </aside>
     );

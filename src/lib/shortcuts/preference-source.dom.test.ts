@@ -43,7 +43,10 @@ vi.mock('@/app/actions/preferences', () => ({
 // must not carry a second hand-written account block that can drift from the
 // contract the hosted build actually uses.
 const OFFICIAL = readFileSync(
-  path.resolve(__dirname, '../../../scripts/distribution.official.example.json'),
+  path.resolve(
+    __dirname,
+    '../../../scripts/distribution.official.example.json'
+  ),
   'utf8'
 );
 
@@ -95,8 +98,11 @@ describe('a distribution with no account service', () => {
   });
 
   it('remembers a deliberate reset instead of re-adopting old bindings', async () => {
-    const { saveShortcutOverrides, resetShortcutOverrides, loadShortcutOverrides } =
-      store;
+    const {
+      saveShortcutOverrides,
+      resetShortcutOverrides,
+      loadShortcutOverrides,
+    } = store;
 
     await saveShortcutOverrides(REBIND);
     await resetShortcutOverrides();
@@ -156,6 +162,20 @@ describe('a distribution that does ship an account service', () => {
 });
 
 describe('the packaged desktop', () => {
+  it('never adopts an account copy over an unreadable desktop choice', async () => {
+    useContract(OFFICIAL);
+    const save = vi.fn();
+    installBridgeDouble({
+      settings: {
+        get: async () => ({ status: 'unreadable' as const }),
+        setKeyboardShortcuts: save,
+      },
+    });
+    await expect(store.loadShortcutOverrides()).resolves.toEqual([]);
+    expect(getKeyboardShortcuts).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+  });
+
   it('persists through the Electron settings store, not the per-launch origin', async () => {
     // The packaged renderer's origin carries its port. An install keeps one
     // (BUG-022), but a launch that finds it taken serves another origin with

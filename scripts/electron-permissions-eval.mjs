@@ -167,7 +167,8 @@ await run('switch', 'not-determined', async (_app, page) => {
   await waitForPageCondition(
     page,
     async () =>
-      (await window.electron.settings.get()).notifications?.attention === true,
+      (await window.electron.settings.get()).settings?.notifications
+        ?.attention === true,
     null
   );
   await toggle.waitFor();

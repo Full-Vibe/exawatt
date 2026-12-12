@@ -540,6 +540,29 @@ describe('the web flow returns to the surface that started it', () => {
  * surface: one switch, honest state, no preview ritual.
  * ------------------------------------------------------------------ */
 
+describe('publishing preference availability', () => {
+  it('does not offer a consent switch for an unreadable preference', async () => {
+    const { settingsBridge } = electronPanel();
+    settingsBridge.get.mockResolvedValue({ status: 'unreadable' });
+    await mount();
+    expect(
+      document.querySelector('[data-publishing="unreadable"]')
+    ).toBeVisible();
+    expect(screen.queryByRole('switch')).toBeNull();
+  });
+
+  it('reports a refused write without starting a sync', async () => {
+    const { settingsBridge } = electronPanel();
+    settingsBridge.setOperatorAutoPublish.mockRejectedValue(
+      new Error('refused')
+    );
+    await mount();
+    await act(async () => screen.getByRole('switch').click());
+    expect(screen.getByRole('alert')).toBeVisible();
+    expect(screen.getByRole('switch')).toHaveAttribute('aria-checked', 'false');
+  });
+});
+
 describe('the preview ritual is gone', () => {
   it('offers no preview or one-shot publish action in any state', async () => {
     electronPanel({ autoPublish: true, published: true });

@@ -174,9 +174,8 @@ export function SettingsUnreadableNote() {
       data-settings-unreadable
       className="font-ui text-sm text-[var(--settings-dim)]"
     >
-      Exawatt can&apos;t read your settings file. Your saved choices are still
-      in it. Restore it from the recovery notice, or check that the file can be
-      read and reopen Settings.
+      Exawatt can&apos;t read your settings file. Use the recovery notice if
+      shown, or check file permissions and reopen Settings.
     </p>
   );
 }

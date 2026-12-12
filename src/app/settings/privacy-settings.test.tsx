@@ -231,6 +231,15 @@ describe('Settings → Privacy', () => {
     }
   );
 
+  it('keeps publishing and hosted choices unavailable when unreadable', async () => {
+    const bridge = installSettingsBridge();
+    vi.mocked(bridge.get).mockResolvedValue({ status: 'unreadable' });
+    await renderPrivacy();
+    expect(document.querySelector('[data-settings-unreadable]')).toBeVisible();
+    expect(document.querySelector('[data-public-sharing-settings]')).toBeNull();
+    expect(document.querySelector('[data-hosted-feature-settings]')).toBeNull();
+  });
+
   it('shows every control at its disclosed default before any settings load', async () => {
     installSettingsBridge({}, { pendingRead: true });
     await renderPrivacy();

@@ -1,5 +1,7 @@
 'use client';
 
+import { observeSettings } from '@/lib/settings/settings-read';
+
 import { Fragment, useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { readAnalyticsOptOut, setAnalyticsOptOut } from '@/lib/analytics';
@@ -31,7 +33,6 @@ import { DiagnosticsSettings } from './diagnostics-settings';
 import type {
   DesktopSettingsApi,
   ExawattSettings,
-  SettingsRead,
 } from '@exawatt/core/desktop-bridge';
 
 /**
@@ -112,18 +113,10 @@ function useHostedFeatureSettings() {
     const bridge = window.electron?.settings;
     if (!bridge) return;
     setApi(bridge);
-    let active = true;
-    const accept = (read: SettingsRead) => {
-      if (!active) return;
+    return observeSettings(bridge, read => {
       setUnreadable(read.status !== 'ready');
       if (read.status === 'ready') setSettings(read.settings);
-    };
-    void bridge.get().then(accept, () => accept({ status: 'unreadable' }));
-    const off = bridge.onChanged?.(accept);
-    return () => {
-      active = false;
-      off?.();
-    };
+    });
   }, []);
 
   const setFeature = useCallback(
@@ -186,93 +179,98 @@ export function PrivacySettings() {
 
   return (
     <>
-      {unreadable ? <SettingsUnreadableNote /> : null}
-      <SettingsGroup
-        title="Hosted features"
-        description="Work Exawatt does for you off this device. Each one is on by default and switches on its own."
-        dataAttribute="data-hosted-feature-settings"
-      >
-        {HOSTED_FEATURE_IDS.filter(id => available || !DESKTOP_ONLY[id]).map(
-          id =>
-            id === 'goalVisuals' ? (
-              <OutboundControlRow
-                key={id}
-                control={OUTBOUND_CONTROLS[id]}
-                checked={goalVisuals.enabled}
-                disabled={!goalVisuals.ready}
-                onChange={next => void goalVisuals.setEnabled(next)}
-              />
-            ) : (
-              <OutboundControlRow
-                key={id}
-                control={OUTBOUND_CONTROLS[id]}
-                checked={isHostedFeatureEnabled(preferences, id)}
-                disabled={unreadable}
-                onChange={next => void setFeature(id, next)}
-              />
-            )
-        )}
-      </SettingsGroup>
+      {unreadable ? (
+        <SettingsUnreadableNote />
+      ) : (
+        <>
+          <SettingsGroup
+            title="Hosted features"
+            description="Work Exawatt does for you off this device. Each one is on by default and switches on its own."
+            dataAttribute="data-hosted-feature-settings"
+          >
+            {HOSTED_FEATURE_IDS.filter(
+              id => available || !DESKTOP_ONLY[id]
+            ).map(id =>
+              id === 'goalVisuals' ? (
+                <OutboundControlRow
+                  key={id}
+                  control={OUTBOUND_CONTROLS[id]}
+                  checked={goalVisuals.enabled}
+                  disabled={!goalVisuals.ready || (available && !settings)}
+                  onChange={next => void goalVisuals.setEnabled(next)}
+                />
+              ) : (
+                <OutboundControlRow
+                  key={id}
+                  control={OUTBOUND_CONTROLS[id]}
+                  checked={isHostedFeatureEnabled(preferences, id)}
+                  disabled={available && !settings}
+                  onChange={next => void setFeature(id, next)}
+                />
+              )
+            )}
+          </SettingsGroup>
 
-      {/* A third category, structurally separate on purpose: outbound under
+          {/* A third category, structurally separate on purpose: outbound under
             the operator's OWN sign-ins. Nothing here is hosted by Exawatt, so
             it borrows neither the hosted group nor the analytics one — the
             same separation reasoning decision `0031` applied to analytics.
             Desktop-only, like the other terminal-fed features. */}
-      {available ? (
-        <SettingsGroup
-          title="Your own accounts"
-          description="Features that run through tools you signed in to yourself. These requests are your own traffic and never touch Exawatt."
-          dataAttribute="data-own-account-settings"
-        >
-          <OutboundControlRow
-            control={OUTBOUND_CONTROLS.reentryRecap}
-            checked={isReentryRecapEnabled(preferences)}
-            disabled={unreadable}
-            onChange={next => void setFeature('reentryRecap', next)}
-          />
-          <OutboundControlRow
-            control={OUTBOUND_CONTROLS.claudePlanWindows}
-            checked={isClaudePlanWindowsEnabled(preferences)}
-            disabled={unreadable}
-            onChange={next => void setFeature('claudePlanWindows', next)}
-          />
-          <OutboundControlRow
-            control={OUTBOUND_CONTROLS.codexPlanWindows}
-            checked={isCodexPlanWindowsEnabled(preferences)}
-            disabled={unreadable}
-            onChange={next => void setFeature('codexPlanWindows', next)}
-          />
-          <OutboundControlRow
-            control={OUTBOUND_CONTROLS.googlePlanWindows}
-            checked={isGooglePlanWindowsEnabled(preferences)}
-            disabled={unreadable}
-            onChange={next => void setFeature('googlePlanWindows', next)}
-          />
-        </SettingsGroup>
-      ) : null}
+          {available ? (
+            <SettingsGroup
+              title="Your own accounts"
+              description="Features that run through tools you signed in to yourself. These requests are your own traffic and never touch Exawatt."
+              dataAttribute="data-own-account-settings"
+            >
+              <OutboundControlRow
+                control={OUTBOUND_CONTROLS.reentryRecap}
+                checked={isReentryRecapEnabled(preferences)}
+                disabled={available && !settings}
+                onChange={next => void setFeature('reentryRecap', next)}
+              />
+              <OutboundControlRow
+                control={OUTBOUND_CONTROLS.claudePlanWindows}
+                checked={isClaudePlanWindowsEnabled(preferences)}
+                disabled={available && !settings}
+                onChange={next => void setFeature('claudePlanWindows', next)}
+              />
+              <OutboundControlRow
+                control={OUTBOUND_CONTROLS.codexPlanWindows}
+                checked={isCodexPlanWindowsEnabled(preferences)}
+                disabled={available && !settings}
+                onChange={next => void setFeature('codexPlanWindows', next)}
+              />
+              <OutboundControlRow
+                control={OUTBOUND_CONTROLS.googlePlanWindows}
+                checked={isGooglePlanWindowsEnabled(preferences)}
+                disabled={available && !settings}
+                onChange={next => void setFeature('googlePlanWindows', next)}
+              />
+            </SettingsGroup>
+          ) : null}
 
-      {/* The FOURTH category (ENG-035): public sharing. The one control on
+          {/* The FOURTH category (ENG-035): public sharing. The one control on
             this surface that makes data PUBLIC, and the one that defaults
             off — turning it on is decision `0029`'s consent act. Structurally
             separate from hosted features (private, for you), own-account
             traffic, and analytics. Desktop-only: the local source that feeds
             it exists only in the app. */}
-      {available ? (
-        <SettingsGroup
-          title="Public sharing"
-          description="Data published for anyone to read. Off until you turn it on."
-          dataAttribute="data-public-sharing-settings"
-        >
-          <OutboundControlRow
-            control={OUTBOUND_CONTROLS.operatorProfile}
-            checked={isOperatorAutoPublishEnabled(preferences)}
-            disabled={unreadable}
-            onChange={next => void setFeature('operatorProfile', next)}
-          />
-        </SettingsGroup>
-      ) : null}
-
+          {available ? (
+            <SettingsGroup
+              title="Public sharing"
+              description="Data published for anyone to read. Off until you turn it on."
+              dataAttribute="data-public-sharing-settings"
+            >
+              <OutboundControlRow
+                control={OUTBOUND_CONTROLS.operatorProfile}
+                checked={isOperatorAutoPublishEnabled(preferences)}
+                disabled={available && !settings}
+                onChange={next => void setFeature('operatorProfile', next)}
+              />
+            </SettingsGroup>
+          ) : null}
+        </>
+      )}
       <SettingsGroup
         title="Analytics"
         description="Kept separate from your account and from hosted features. Turning it back on takes effect the next time Exawatt starts."

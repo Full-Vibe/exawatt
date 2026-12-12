@@ -253,6 +253,7 @@ describe('shortcut settings policy', () => {
     await renderSettings();
 
     fireEvent.click(screen.getByRole('link', { name: 'Notifications' }));
+    await act(async () => undefined);
     expect(
       screen.getByRole('switch', { name: 'Native macOS notifications' })
     ).toBeVisible();

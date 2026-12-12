@@ -194,7 +194,10 @@ try {
         await settings.setGoalVisualsEnabled(false);
         await settings.setHostedConversationSummaries(false);
         await settings.setReentryRecap(false);
-        return settings.get();
+        const read = await settings.get();
+        if (read.status !== 'ready')
+          throw new Error('Fixture policy unreadable');
+        return read.settings;
       }, hostedLabelsConfigured);
       check(
         'eval inference is confined to its loopback fixture through the real privacy policy',

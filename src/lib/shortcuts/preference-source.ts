@@ -118,7 +118,7 @@ async function readLocal(): Promise<LocalOverrides> {
       overrides: toOverrides(parseKeyboardShortcutOverrides(JSON.parse(raw))),
     };
   } catch {
-    return { status: 'never-stored' };
+    return { status: 'unreadable' };
   }
 }
 
@@ -138,10 +138,7 @@ async function writeLocal(overrides: ShortcutOverride[]): Promise<void> {
   }
   if (typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(
-      storageKey(),
-      JSON.stringify(payload)
-    );
+    window.localStorage.setItem(storageKey(), JSON.stringify(payload));
   } catch (error) {
     console.warn('[exawatt] could not persist keyboard overrides:', error);
   }
@@ -197,6 +194,9 @@ export async function resetShortcutOverrides(): Promise<void> {
   try {
     await resetKeyboardShortcuts();
   } catch (error) {
-    console.warn('[exawatt] could not reset account keyboard overrides:', error);
+    console.warn(
+      '[exawatt] could not reset account keyboard overrides:',
+      error
+    );
   }
 }

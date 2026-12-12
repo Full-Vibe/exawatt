@@ -1,5 +1,7 @@
 'use client';
 
+import { observeSettings } from '@/lib/settings/settings-read';
+
 import { useEffect, useState } from 'react';
 import {
   DesktopOnlyNote,
@@ -50,9 +52,7 @@ export function NotificationsSettings() {
     const api = window.electron?.settings;
     setAvailable(Boolean(api));
     if (!api) return;
-    void api.get().then(setRead, () => setRead({ status: 'unreadable' }));
-    const off = api.onChanged?.(next => setRead(next));
-    return () => off?.();
+    return observeSettings(api, setRead);
   }, []);
 
   if (available === null) return null;
@@ -65,8 +65,9 @@ export function NotificationsSettings() {
 
   // Unreadable is its own state: the switches below would otherwise draw
   // defaults over choices that are still on disk.
-  if (read?.status === 'unreadable') return <SettingsUnreadableNote />;
-  const settings = read?.settings ?? null;
+  if (!read) return null;
+  if (read.status === 'unreadable') return <SettingsUnreadableNote />;
+  const settings = read.settings;
 
   const attention = settings?.notifications?.attention ?? false;
   const dockBadge = settings?.notifications?.dockBadge ?? false;

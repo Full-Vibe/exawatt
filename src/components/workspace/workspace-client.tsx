@@ -1,5 +1,7 @@
 'use client';
 
+import { observeSettings } from '@/lib/settings/settings-read';
+
 /**
  * Agent Terminal Workspace (ENG-002) — orchestration surface.
  *
@@ -386,22 +388,17 @@ export function WorkspaceClient() {
         }
       });
     apply(loadTerminalFont());
-    void window.electron?.settings
-      ?.get()
-      .then(read => {
+    const bridge = window.electron?.settings;
+    const offSettings =
+      bridge &&
+      observeSettings(bridge, read => {
+        // Unreadable settings change nothing here: the font and the bell
+        // keep what they last read.
         if (read.status !== 'ready') return;
-        setNotificationsEnabled(
-          read.settings.notifications?.attention ?? false
-        );
+        const settings = read.settings;
+        apply(Promise.resolve(acceptTerminalSettings(settings)));
+        setNotificationsEnabled(settings.notifications?.attention ?? false);
       });
-    const offSettings = window.electron?.settings?.onChanged?.(read => {
-      // Unreadable settings change nothing here: the font and the bell
-      // keep what they last read.
-      if (read.status !== 'ready') return;
-      const settings = read.settings;
-      apply(Promise.resolve(acceptTerminalSettings(settings)));
-      setNotificationsEnabled(settings.notifications?.attention ?? false);
-    });
     return () => {
       cancelled = true;
       offSettings?.();

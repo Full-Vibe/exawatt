@@ -89,6 +89,14 @@ afterEach(() => {
 });
 
 describe('the native notifications switch', () => {
+  it('does not draw notification defaults after a failed settings read', async () => {
+    const { settings } = install('granted');
+    settings.get.mockResolvedValue({ status: 'unreadable' });
+    await mount();
+    expect(document.querySelector('[data-settings-unreadable]')).toBeVisible();
+    expect(screen.queryByRole('switch')).toBeNull();
+  });
+
   it('turns on at once when macOS already allows notifications', async () => {
     const { settings } = install('granted');
     await mount();

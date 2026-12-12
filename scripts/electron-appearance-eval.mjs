@@ -286,10 +286,19 @@ async function inspectRenderer(app, page, label, expected) {
     );
   }
 
-  if (expected.settingsAppearance === null) {
+  if (expected.unreadable) {
+    assert(
+      renderer.settings?.status === 'unreadable',
+      'Damaged settings must be reported'
+    );
+  } else if (expected.settingsAppearance === null) {
+    assert(
+      renderer.settings?.status === 'ready',
+      'Missing settings must be readable'
+    );
     assert(
       !Object.prototype.hasOwnProperty.call(
-        renderer.settings ?? {},
+        renderer.settings.settings,
         'appearance'
       ),
       `${label} turned a missing preference into durable settings`,
@@ -297,7 +306,7 @@ async function inspectRenderer(app, page, label, expected) {
     );
   } else {
     assertDeep(
-      renderer.settings?.appearance,
+      renderer.settings?.settings?.appearance,
       expected.settingsAppearance,
       `${label} settings preference mismatch`
     );
@@ -755,18 +764,9 @@ try {
   );
 
   const corruptSettingsFile = join(corruptData, 'settings.json');
-  const corruptSeed = `${JSON.stringify(
-    {
-      terminal: { fontSize: 15 },
-      notifications: { attention: true },
-      appearance: {
-        ...classicRecovery,
-        injectedCss: 'body{}',
-      },
-    },
-    null,
-    2
-  )}\n`;
+  // A valid object with an unfamiliar setting is forward-compatible.
+  // Exercise actual file damage to verify the recovery interlock.
+  const corruptSeed = '{"appearance":';
   writeFileSync(corruptSettingsFile, corruptSeed);
 
   await launch(
@@ -781,7 +781,7 @@ try {
       const snapshot = await inspectRenderer(app, page, 'corrupt-recovery', {
         themeId: 'exawatt-classic-dark',
         nativeSource: 'dark',
-        settingsAppearance: classicRecovery,
+        unreadable: true,
         mirrorAppearance: classicRecovery,
         bootstrapThemeId: 'exawatt-classic-dark',
       });

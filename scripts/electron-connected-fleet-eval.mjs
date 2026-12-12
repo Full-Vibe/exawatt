@@ -197,7 +197,7 @@ async function preparePage(page, { restore = false } = {}) {
       const settings = window.electron.settings;
       if (!restore)
         await settings.updatePresentation({ field: 'fleetView', value: view });
-      if ((await settings.get()).presentation?.fleetView !== view)
+      if ((await settings.get()).settings?.presentation?.fleetView !== view)
         throw new Error(
           'Packaged Fleet presentation did not persist across launch'
         );
