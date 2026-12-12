@@ -1021,7 +1021,16 @@ export function AgentComposer({
   // ⌘T must land in the goal field every time (D21): focus after mount —
   // the draft pane mounts fresh on every summon
   useEffect(() => {
-    const frame = requestAnimationFrame(() => taskElement()?.focus());
+    // A user can already have moved to another control before the frame
+    // runs (for instance, to check the stored model list). Keep their focus.
+    const initial = document.activeElement;
+    const frame = requestAnimationFrame(() => {
+      if (
+        document.activeElement === initial ||
+        document.activeElement === document.body
+      )
+        taskElement()?.focus();
+    });
     return () => cancelAnimationFrame(frame);
   }, [taskElement]);
 

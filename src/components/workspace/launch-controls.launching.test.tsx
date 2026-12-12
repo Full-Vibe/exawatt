@@ -184,15 +184,17 @@ describe('Agent composer · launching', () => {
   });
 
   it('restores a distinct permission mode for each Project and harness', async () => {
-    window.electron!.settings!.get = vi.fn().mockResolvedValue({
-      agentSources: {
-        projectLastUsed: { '/project': 'claude' },
-        sourceRecency: { claude: 2, codex: 1 },
-        projectPermissionModes: {
-          '/project': { claude: 'prompt', codex: 'auto' },
+    window.electron!.settings!.get = vi.fn().mockResolvedValue(
+      readySettings({
+        agentSources: {
+          projectLastUsed: { '/project': 'claude' },
+          sourceRecency: { claude: 2, codex: 1 },
+          projectPermissionModes: {
+            '/project': { claude: 'prompt', codex: 'auto' },
+          },
         },
-      },
-    });
+      })
+    );
     const onLaunch = vi.fn(async () => true);
     renderComposer(
       <AgentComposer

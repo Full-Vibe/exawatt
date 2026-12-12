@@ -1,3 +1,4 @@
+import { readySettings } from '@/test-support/settings-read';
 import { render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -63,7 +64,7 @@ describe('Recent Conversations distribution boundary', () => {
     });
     installBridgeDouble({
       platform: 'darwin',
-      settings: { get: vi.fn().mockResolvedValue({}) },
+      settings: { get: vi.fn().mockResolvedValue(readySettings()) },
       pty: {
         listRecentConversations: vi
           .fn()

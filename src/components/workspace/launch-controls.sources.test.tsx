@@ -1,3 +1,4 @@
+import { readySettings } from '@/test-support/settings-read';
 import { act, fireEvent, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -570,14 +571,17 @@ describe('Agent composer · sources and policy', () => {
   });
 
   it('restores the selected harness policy when the palette focuses the composer', async () => {
-    window.electron!.settings!.get = vi.fn().mockResolvedValue({
-      agentSources: {
-        projectLastUsed: { '/project': 'claude' },
-        projectPermissionModes: {
-          '/project': { claude: 'prompt', codex: 'auto' },
+    window.electron!.settings!.get = vi.fn().mockResolvedValue(
+      readySettings({
+        agentSources: {
+          projectLastUsed: { '/project': 'claude' },
+          sourceRecency: {},
+          projectPermissionModes: {
+            '/project': { claude: 'prompt', codex: 'auto' },
+          },
         },
-      },
-    });
+      })
+    );
     renderComposer(
       <AgentComposer
         projectDir="/project"
