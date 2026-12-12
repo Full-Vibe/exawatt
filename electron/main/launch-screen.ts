@@ -290,8 +290,10 @@ const html = (appearance: LaunchAppearance, productName: string) => {
         let retries = 0;
         retry.addEventListener('click', () => {
           retries += 1;
+          // Chromium blocks location.hash on a top-level data: URL. Update
+          // this history entry to notify main without loading a new document.
+          window.history.replaceState(null, '', ${JSON.stringify(STARTUP_RETRY_FRAGMENT)} + retries);
           retry.hidden = true;
-          window.location.hash = ${JSON.stringify(STARTUP_RETRY_FRAGMENT.slice(1))} + retries;
         });
         window.exawattSetStartupStage = stage => {
           const value = Math.max(0, Math.min(1, Number(stage.progress) || 0));

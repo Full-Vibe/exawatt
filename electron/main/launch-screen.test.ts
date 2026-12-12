@@ -60,29 +60,39 @@ describe('launch screen', () => {
       body: { dataset: {} as Record<string, string> },
       getElementById: (id: string) => (elements[id] ??= element()),
     };
-    const window = { location: { hash: '' } } as {
-      location: { hash: string };
-      exawattSetStartupStage?: (stage: Record<string, unknown>) => void;
+    // Chromium blocks top-level data: navigations, even a location.hash
+    // assignment. Only a same-document history change reaches main.
+    let current = url;
+    const window = {
+      location: { hash: '' },
+      history: {
+        replaceState(_state: unknown, _title: string, target: string) {
+          current = new URL(target, current).href;
+        },
+      },
+      exawattSetStartupStage: undefined as
+        | ((stage: Record<string, unknown>) => void)
+        | undefined,
     };
     new Function('document', 'window', script)(document, window);
     const retry = elements['startup-retry'];
 
     window.exawattSetStartupStage!({ progress: 0.5, label: 'a', detail: 'b' });
     expect(retry.hidden).toBe(true);
-    window.exawattSetStartupStage!({
-      progress: 0.5,
-      label: 'a',
-      detail: 'b',
-      failed: true,
-    });
-    expect(retry.hidden).toBe(false);
-
     const asked = new Set<string>();
     for (let click = 0; click < 2; click += 1) {
+      window.exawattSetStartupStage!({
+        progress: 0.5,
+        label: 'a',
+        detail: 'b',
+        failed: true,
+      });
+      expect(retry.hidden).toBe(false);
       for (const listener of listeners) listener();
-      const next = `${url}#${window.location.hash}`;
-      expect(isStartupRetryRequest(next)).toBe(true);
-      asked.add(next);
+      expect(retry.hidden).toBe(true);
+      expect(current.split('#')[0]).toBe(url);
+      expect(isStartupRetryRequest(current)).toBe(true);
+      asked.add(current);
     }
     expect(asked.size).toBe(2);
     expect(isStartupRetryRequest(url)).toBe(false);
