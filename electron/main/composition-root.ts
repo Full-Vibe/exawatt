@@ -278,7 +278,10 @@ const mainWindow = createMainWindowController({
     if (process.platform === 'darwin') app.setActivationPolicy('regular');
   },
   activateApp: () => app.focus({ steal: true }),
-  onNavigationReset: () => menu.resetAvailability(),
+  onNavigationReset: () => {
+    menu.resetAvailability();
+    rendererHealth.navigationReset();
+  },
   onCheckpointOwnerLost: id => checkpoints.release(id),
   onLaunchScreenLoaded: () => startupScreen.repaint(),
   onWorkspaceLoaded: url => deepLinks.deliverPending(url),
@@ -404,6 +407,7 @@ const shutdownSequence = createShutdownSequence({
   shutdownCancelled: () => {
     rendererServerSupervisor.shutdownCancelled();
     rendererRecovery.shutdownCancelled(BrowserWindow.getAllWindows());
+    rendererHealth.shutdownCancelled();
   },
   checkpoints,
   checkpointWorkspaceHarnessIdentities,

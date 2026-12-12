@@ -27,7 +27,8 @@ import type { RendererServerHealth } from './renderer-server';
  * Automatic attempts share one budget. When it is spent, or a replacement
  * fails, the window shows the launch screen's failure state with the
  * reason and its Try Again, which comes back here as `retry`. Nothing runs
- * once a shutdown is past its confirmation. Every step is recorded.
+ * during shutdown. If the app stays open, resume any recovery the same
+ * document still needs. Every step is recorded.
  */
 
 /** What the failure screen says. */
@@ -61,6 +62,10 @@ interface RendererHealthWatch {
   woke(): void;
   /** The operator asked to try again from the failure screen or the menu. */
   retry(): void;
+  /** A new main-frame navigation, renderer death or window close. */
+  navigationReset(): void;
+  /** Shutdown returned to idle without exiting. */
+  shutdownCancelled(): void;
 }
 
 const messageOf = (error: unknown) =>
@@ -74,7 +79,23 @@ export function createRendererHealthWatch(
   // arriving behind one still needs a response. Keep just the most urgent
   // request and discharge it when we open the workspace.
   let examining = false;
-  let queued: [Cause, Record<string, unknown>, string] | null = null;
+  let navigation = 0;
+  let queued: { cause: Cause; run: () => void } | null = null;
+  function queue(cause: Cause, run: () => void) {
+    if (
+      !queued ||
+      cause === 'retry' ||
+      (cause === 'load-failed' && queued.cause !== 'retry')
+    ) {
+      queued = { cause, run };
+    }
+  }
+  function resume() {
+    if (examining || !queued || deps.isQuitting()) return;
+    const next = queued;
+    queued = null;
+    next.run();
+  }
   function openWorkspace() {
     queued = null;
     deps.openWorkspace();
@@ -85,20 +106,28 @@ export function createRendererHealthWatch(
     fields: Record<string, unknown>,
     reason: string
   ): Promise<void> {
-    if (deps.isQuitting()) return;
+    const probe = () => void examine(cause, fields, reason);
     if (examining) {
-      if (
-        cause === 'retry' ||
-        (cause === 'load-failed' && queued?.[0] !== 'retry')
-      ) {
-        queued = [cause, fields, reason];
-      }
+      if (cause === 'retry' || cause === 'load-failed') queue(cause, probe);
       return;
+    }
+    if (deps.isQuitting()) {
+      queue(cause, probe);
+      return;
+    }
+    const startedOn = navigation;
+    // A probe's answer may be stale when shutdown returns to idle. Ask
+    // again then. A replacement already completed only owes its result.
+    function interrupted(again: () => void = probe) {
+      if (navigation !== startedOn) return true;
+      if (!deps.isQuitting()) return false;
+      queue(cause, again);
+      return true;
     }
     examining = true;
     try {
       const server = await deps.health();
-      if (deps.isQuitting()) return;
+      if (interrupted()) return;
       const report = (action: string) => {
         // A wake that finds the server serving is not news.
         if (cause === 'wake' && action === 'none') return;
@@ -127,13 +156,12 @@ export function createRendererHealthWatch(
           deps.record('renderer-server.replace-failed', {
             message: messageOf(error),
           });
-          if (!deps.isQuitting()) {
-            deps.showFailure({ reason: messageOf(error) });
-          }
+          const show = () => deps.showFailure({ reason: messageOf(error) });
+          if (!interrupted(show)) show();
           return;
         }
         deps.record('renderer-server.replaced', { after: cause });
-        if (!deps.isQuitting()) openWorkspace();
+        if (!interrupted(openWorkspace)) openWorkspace();
         return;
       }
       // Serving, or nothing of ours to ask (development).
@@ -156,17 +184,12 @@ export function createRendererHealthWatch(
         cause,
         message: messageOf(error),
       });
-      if (
-        !deps.isQuitting() &&
-        (cause === 'retry' || cause === 'load-failed')
-      ) {
+      if (!interrupted() && (cause === 'retry' || cause === 'load-failed')) {
         deps.showFailure({ reason: 'The local server could not be checked.' });
       }
     } finally {
       examining = false;
-      const next = queued;
-      queued = null;
-      if (next) void examine(...next);
+      resume();
     }
   }
 
@@ -180,5 +203,10 @@ export function createRendererHealthWatch(
     loadStalled: details => void examine('load-stalled', details, ''),
     woke: () => void examine('wake', {}, ''),
     retry: () => void examine('retry', {}, ''),
+    navigationReset() {
+      navigation += 1;
+      queued = null;
+    },
+    shutdownCancelled: resume,
   };
 }

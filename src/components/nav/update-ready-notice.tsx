@@ -105,7 +105,8 @@ export function UpdateReadyNotice() {
     const installedFact = orderedFact(installedReads, setInstalled);
     const dismissalFact = orderedFact(dismissalReads, setDismissals);
     const shutdownFact = orderedFact<ShutdownStatus>(shutdownReads, next => {
-      finalizing.current = next.phase === 'finalizing';
+      finalizing.current =
+        next.intent === 'update' && next.phase === 'finalizing';
       setShutdown(next);
     });
     const statusFact = orderedFact(statusReads, setStatus);
@@ -205,7 +206,8 @@ export function UpdateReadyNotice() {
           ?.shutdownStatus?.()
           .then(next => {
             if (!ticket.current) return;
-            finalizing.current = next.phase === 'finalizing';
+            finalizing.current =
+              next.intent === 'update' && next.phase === 'finalizing';
             setShutdown(next);
           })
           .catch(() => undefined);
@@ -309,11 +311,11 @@ export function UpdateReadyNotice() {
                 ? 'If the dialog is missing, cancel and try again.'
                 : readyVersion && unsentVersion === readyVersion
                   ? 'The restart did not start. Try again.'
-                : !shutdownActive &&
-                    !news &&
-                    (showLocal || status?.phase === 'downloaded')
-                  ? 'Tabs, purpose, read status and unanswered requests are saved, and so is where you are. Agents reopen paused; you choose when to resume.'
-                  : undefined
+                  : !shutdownActive &&
+                      !news &&
+                      (showLocal || status?.phase === 'downloaded')
+                    ? 'Tabs, purpose, read status and unanswered requests are saved, and so is where you are. Agents reopen paused; you choose when to resume.'
+                    : undefined
         }
         actions={
           shutdownActive && shutdown.cancellable ? (

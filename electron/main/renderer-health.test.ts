@@ -15,6 +15,7 @@ function world(initial: RendererServerHealth = 'serving') {
     health: initial as RendererServerHealth | Promise<RendererServerHealth>,
     quitting: false,
     replaceFails: null as string | null,
+    replacing: null as Promise<void> | null,
     now: 0,
   };
   const watch = createRendererHealthWatch({
@@ -23,6 +24,7 @@ function world(initial: RendererServerHealth = 'serving') {
     health: async () => state.health,
     replace: async () => {
       log.push('replace');
+      if (state.replacing) await state.replacing;
       if (state.replaceFails) throw new Error(state.replaceFails);
       state.health = 'serving';
     },
@@ -200,5 +202,71 @@ describe('renderer health watch', () => {
     await settle();
     expect(log).toEqual([]);
     expect(records).toEqual([]);
+  });
+
+  it.each(['retry', 'failure'])(
+    'resumes a %s once when shutdown returns to idle',
+    async action => {
+      const { watch, state, log, events, settle } = world();
+      state.quitting = true;
+      if (action === 'retry') watch.retry();
+      watch.loadFailed(REFUSED);
+      watch.woke();
+      await settle();
+      expect(log).toEqual([]);
+      state.quitting = false;
+      watch.shutdownCancelled();
+      watch.shutdownCancelled();
+      await settle();
+      expect(log).toEqual(['open']);
+      expect(events()).toEqual([
+        action === 'retry' ? 'renderer.retry' : 'renderer.load-failed',
+      ]);
+    }
+  );
+
+  it('asks again if shutdown interrupted a probe', async () => {
+    const { watch, state, log, settle } = world('serving');
+    watch.loadFailed(REFUSED);
+    state.quitting = true;
+    await settle();
+    expect(log).toEqual([]);
+    state.health = 'not-answering';
+    state.quitting = false;
+    watch.shutdownCancelled();
+    await settle();
+    expect(log).toEqual(['replace', 'open']);
+  });
+
+  it('finishes a replacement after cancellation without replacing twice', async () => {
+    const { watch, state, log, settle } = world('not-answering');
+    let finish!: () => void;
+    state.replacing = new Promise<void>(resolve => {
+      finish = resolve;
+    });
+    watch.woke();
+    await settle();
+    expect(log).toEqual(['replace']);
+    state.quitting = true;
+    finish();
+    await settle();
+    expect(log).toEqual(['replace']);
+    state.quitting = false;
+    watch.shutdownCancelled();
+    await settle();
+    expect(log).toEqual(['replace', 'open']);
+  });
+
+  it('discards queued and in-flight recovery for a superseded document', async () => {
+    const { watch, state, log, settle } = world('not-answering');
+    watch.loadFailed(REFUSED);
+    state.quitting = true;
+    watch.retry();
+    watch.navigationReset();
+    await settle();
+    state.quitting = false;
+    watch.shutdownCancelled();
+    await settle();
+    expect(log).toEqual([]);
   });
 });

@@ -388,6 +388,34 @@ describe('UpdateReadyNotice', () => {
     ).toBeInTheDocument();
   });
 
+  it.each(['quit', 'restart'] as const)(
+    'keeps %s progress visible when an unrelated update fails',
+    async intent => {
+      installApi();
+      render(<UpdateReadyNotice />);
+      await act(async () => undefined);
+      act(() => emitShutdown?.(shutdownAt({ intent, phase: 'finalizing' })));
+      act(() =>
+        emitStatus?.({
+          phase: 'error',
+          currentVersion: '1.0.0',
+          availableVersion: null,
+          percent: null,
+          liveSessions: 0,
+          error: 'network unavailable',
+          enabled: true,
+          ready: null,
+          lastCheck: null,
+          disabledReason: null,
+          logPath: null,
+        })
+      );
+      expect(
+        document.querySelector('[data-update-notice="shutdown"]')
+      ).toBeInTheDocument();
+    }
+  );
+
   it('keeps a quit on its own progress when an older failure is showing', async () => {
     installApi();
     render(<UpdateReadyNotice />);
