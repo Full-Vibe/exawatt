@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import type { DiagnosticRecorder } from './diagnostics-log';
 import {
   redactDiagnosticFields,
   redactDiagnosticText,
@@ -18,16 +19,14 @@ interface PersistentAuthDiagnosticsOptions {
   logPath: string;
   context: AuthDiagnosticFields;
   maxBytes?: number;
+  record?: DiagnosticRecorder;
 }
 
 export function createPersistentAuthDiagnostics(
   options: PersistentAuthDiagnosticsOptions
 ): AuthDiagnosticRecorder {
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
-  fs.mkdirSync(path.dirname(options.logPath), {
-    recursive: true,
-    mode: 0o700,
-  });
+  const directory = path.dirname(options.logPath);
 
   return (event, fields = {}) => {
     const entry = {
@@ -39,19 +38,18 @@ export function createPersistentAuthDiagnostics(
     const line = `${JSON.stringify(entry)}\n`;
 
     try {
+      fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
       rotateIfNeeded(options.logPath, Buffer.byteLength(line), maxBytes);
       fs.appendFileSync(options.logPath, line, {
         encoding: 'utf8',
         mode: 0o600,
       });
     } catch (error) {
-      console.error('[auth-diagnostic] Could not persist auth event', {
-        event: entry.event,
-        error: describeAuthError(error),
+      options.record?.('auth.diagnostic-write-failed', {
+        authEvent: entry.event,
+        code: (error as NodeJS.ErrnoException)?.code ?? 'unknown',
       });
     }
-
-    console.info('[auth-diagnostic]', entry);
   };
 }
 

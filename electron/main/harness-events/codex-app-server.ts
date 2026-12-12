@@ -1289,10 +1289,10 @@ export class CodexDelegationObserver {
       recordedAt: Date.now(),
     };
     this.held = { verdict, generation: this.rootsGeneration };
-    console.warn(
-      `[codex-delegation] holding a permanent verdict, no retry until the binary or the Session set changes: ${error.message}` +
-        (verdict.version ? ` (${verdict.version})` : '')
-    );
+    this.record('codex-delegation.permanent-verdict', {
+      error: error.name,
+      version: verdict.version,
+    });
     this.resolveBinary()
       .then(binaryPath => {
         if (this.held?.verdict !== verdict || binaryPath === null) return;

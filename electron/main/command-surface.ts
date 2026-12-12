@@ -16,7 +16,10 @@ import { UsageAlertService } from './consumption/usage-alert-service';
 import { postUsageAlert } from './consumption/usage-alert-notifier';
 import { ConsumptionScannerService } from './consumption/scanner-service';
 import { registerConsumptionIPC } from './consumption-ipc';
-import type { DiagnosticRecorder } from './diagnostics-log';
+import {
+  boundDiagnosticRecorderPerEvent,
+  type DiagnosticRecorder,
+} from './diagnostics-log';
 import { watchInstalledBuild } from './installed-build';
 import { registerIpcModules } from './ipc-table';
 import type { StartupStage } from './launch-screen';
@@ -178,7 +181,11 @@ export class CommandRuntime {
    * dead until relaunch.
    */
   disposeServices(): void {
-    void this.consumptionScanner?.dispose();
+    this.consumptionScanner?.dispose().catch(error => {
+      this.record('shutdown.scanner-not-closed', {
+        error: error instanceof Error ? error.name : 'unknown',
+      });
+    });
     this.claudePlanAccount?.dispose();
     this.codexPlanAccount?.dispose();
     this.googlePlanAccount?.dispose();
@@ -390,11 +397,18 @@ export async function bootstrapCommandSurface(
   runtime.safeAuthError = modules.auth.safeElectronAuthError;
   runtime.isLinkOutcome = modules.auth.isElectronAuthLinkOutcome;
 
+  // A failing account, settings file or auth log can fail on every poll.
+  const recordRepeated = boundDiagnosticRecorderPerEvent(deps.mainDiagnostics, {
+    perMinute: 4,
+    perHour: 12,
+    perDay: 48,
+  });
   const logDirectory = path.join(userDataPath(), 'logs');
   const recordAuthDiagnostic = steps.once('auth-diagnostics', () => {
     const authLogPath = path.join(logDirectory, 'auth.jsonl');
     const recorder = modules.authDiagnostics.createPersistentAuthDiagnostics({
       logPath: authLogPath,
+      record: recordRepeated,
       context: {
         buildSha: buildInfo.sha,
         buildBranch: buildInfo.branch,
@@ -517,7 +531,7 @@ export async function bootstrapCommandSurface(
           // anchor is written by the renderer's first sync minutes from now
           // (BUG-141). `sampleRetentionPolicy` is the one owner both hydrate
           // and compaction consult.
-          sampleHorizonMs: sampleRetentionPolicy(),
+          sampleHorizonMs: sampleRetentionPolicy({ record: recordRepeated }),
           record: deps.mainDiagnostics,
         });
         registerOperatorStatsIPC(
@@ -539,6 +553,7 @@ export async function bootstrapCommandSurface(
           enabled: isClaudePlanWindowsEnabled(loadSettings()),
           allowed: !deps.isTest,
           host: runtime.hostPower,
+          record: recordRepeated,
         });
         runtime.claudePlanAccount = claudePlanAccount;
         // ENG-038 slice 2: the Codex account, asked of the operator's own
@@ -550,6 +565,7 @@ export async function bootstrapCommandSurface(
           enabled: isCodexPlanWindowsEnabled(loadSettings()),
           allowed: !deps.isTest,
           host: runtime.hostPower,
+          record: recordRepeated,
         });
         runtime.codexPlanAccount = codexPlanAccount;
         // ENG-038 slice 4: the Google account, asked of the operator's own
@@ -561,6 +577,7 @@ export async function bootstrapCommandSurface(
           enabled: isGooglePlanWindowsEnabled(loadSettings()),
           allowed: !deps.isTest,
           host: runtime.hostPower,
+          record: recordRepeated,
         });
         runtime.googlePlanAccount = googlePlanAccount;
         const composite = new ProviderPlanCompositeSource(
@@ -573,6 +590,7 @@ export async function bootstrapCommandSurface(
         const preferences = () => usageAlertPreferences(loadSettings());
         const usageAlerts = new UsageAlertService({
           source: composite,
+          record: recordRepeated,
           stateDir: path.join(userDataPath(), 'consumption-plan'),
           preferences: () => ({
             ...preferences(),

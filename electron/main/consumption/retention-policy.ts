@@ -26,34 +26,30 @@
 import {
   CONSUMPTION_SAMPLE_MAX_HORIZON_MS,
   resolveSampleHorizonMs,
-  type ConsumptionRetentionAnchor,
 } from '@exawatt/core';
-import { loadSettings } from '../settings-store';
+import type { DiagnosticRecorder } from '../diagnostics-log';
+import { readSettings } from '../settings-store';
 
 interface SampleRetentionPolicyOptions {
-  /** The publication preference, read fresh on every call. */
-  readProfile?: () => ConsumptionRetentionAnchor | undefined;
   now?: () => number;
+  record?: DiagnosticRecorder;
 }
 
 /** Builds the live horizon read the scanner is constructed with. */
 export function sampleRetentionPolicy(
   options: SampleRetentionPolicyOptions = {}
 ): () => number {
-  const readProfile =
-    options.readProfile ?? (() => loadSettings().operatorProfile);
   const now = options.now ?? Date.now;
   return () => {
-    let profile: ConsumptionRetentionAnchor | undefined;
-    try {
-      profile = readProfile();
-    } catch (error) {
-      console.error(
-        '[consumption] publication preference unreadable; retaining everything',
-        error
-      );
+    // Recovery settings turn off outbound work. They say nothing about
+    // the operator's previous consent, so cannot authorize pruning.
+    const read = readSettings();
+    if (read.status === 'unreadable') {
+      options.record?.('consumption.retention-preference-unreadable', {
+        retainedMs: CONSUMPTION_SAMPLE_MAX_HORIZON_MS,
+      });
       return CONSUMPTION_SAMPLE_MAX_HORIZON_MS;
     }
-    return resolveSampleHorizonMs(profile, now());
+    return resolveSampleHorizonMs(read.settings.operatorProfile, now());
   };
 }

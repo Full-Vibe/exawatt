@@ -148,10 +148,14 @@ export function registerBusIPC(
   // The command each Session finds on its PATH and the MCP server a
   // harness runs. Installed once; a launch that races the install waits for
   // it rather than launching without it.
-  const executableDirectory = installBusExecutable(path.join(root, 'bin'));
+  const executableDirectory = installBusExecutable(
+    path.join(root, 'bin'),
+    record
+  );
   const mcpScript = installBusMcpServer(
     path.join(root, 'bin'),
-    path.join(__dirname, 'mcp-server.js')
+    path.join(__dirname, 'mcp-server.js'),
+    record
   );
   ptySessions.setLaunchEnvironmentProvider(async launch => {
     if (launch.harness === 'shell') return null;

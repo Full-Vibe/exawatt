@@ -26,6 +26,7 @@
  * from the corpus whether the harness exists; `installed()` states it from
  * the presence of Antigravity's state directory, the only thing read there.
  */
+import type { DiagnosticRecorder } from '../diagnostics-log';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -253,6 +254,7 @@ interface GooglePlanAccountOptions {
   antigravityHome?: string;
   /** No read while the Mac sleeps or is locked (BUG-335). */
   host?: PlanReadHost | null;
+  record?: DiagnosticRecorder;
   now?: () => number;
   minFetchIntervalMs?: number;
   jitterMs?: number;
@@ -278,6 +280,7 @@ export class GooglePlanAccountService extends PlanAccountService {
         timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
       }),
       host: options.host,
+      record: options.record,
       now,
       minFetchIntervalMs: options.minFetchIntervalMs,
       jitterMs: options.jitterMs,

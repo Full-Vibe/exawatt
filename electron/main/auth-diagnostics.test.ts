@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -17,6 +17,31 @@ afterEach(() => {
 });
 
 describe('Electron auth diagnostics', () => {
+  it('reports an unwritable log without copying its fields or path', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'exawatt-auth-log-'));
+    tempDirs.push(directory);
+    const record = vi.fn();
+    const blocked = join(directory, 'logs');
+    writeFileSync(blocked, 'owned by someone else');
+    const auth = createPersistentAuthDiagnostics({
+      logPath: join(blocked, 'auth.jsonl'),
+      context: {},
+      record,
+    });
+    auth('auth.callback.received', { detail: 'private text' });
+    expect(record).toHaveBeenCalledWith('auth.diagnostic-write-failed', {
+      authEvent: 'auth.callback.received',
+      code: expect.stringMatching(/^E(EXIST|NOTDIR)$/),
+    });
+    expect(readFileSync(blocked, 'utf8')).toBe('owned by someone else');
+    rmSync(blocked);
+    auth('auth.runtime.ready');
+    expect(record).toHaveBeenCalledOnce();
+    expect(readFileSync(join(blocked, 'auth.jsonl'), 'utf8')).toContain(
+      'auth.runtime.ready'
+    );
+  });
+
   it('records request shape and nested transport failures without secrets', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'exawatt-auth-log-'));
     tempDirs.push(directory);

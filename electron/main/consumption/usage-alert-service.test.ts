@@ -67,6 +67,32 @@ describe('UsageAlertService', () => {
       now: () => NOW,
     });
 
+  it('records a failed snapshot once and checks again after recovery', async () => {
+    const scanner = source([window()]);
+    const snapshot = scanner.snapshot;
+    scanner.snapshot = async () => {
+      throw new Error('private text');
+    };
+    const records: unknown[] = [];
+    const posted: UsageAlert[] = [];
+    const alerts = new UsageAlertService({
+      source: scanner,
+      stateDir,
+      preferences: () => ({ enabled: true, leadMinutes: 60 }),
+      post: alert => posted.push(alert),
+      now: () => NOW,
+      record: (event, fields) => records.push({ event, fields }),
+    });
+    await Promise.all([alerts.check(), alerts.check()]);
+    expect(records).toEqual([
+      { event: 'consumption.alert-check-failed', fields: { error: 'Error' } },
+    ]);
+    expect(posted).toHaveLength(0);
+    scanner.snapshot = snapshot;
+    await alerts.check();
+    expect(posted).toHaveLength(1);
+  });
+
   it('posts an alert once, and remembers it across a restart', async () => {
     const posted: UsageAlert[] = [];
     const first = service([window()], posted);

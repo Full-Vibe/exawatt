@@ -20,6 +20,7 @@
  * fresher of the two readings wins per bucket and the pace history is one
  * series.
  */
+import type { DiagnosticRecorder } from '../diagnostics-log';
 import { randomUUID } from 'node:crypto';
 import type {
   PlanAccountFailureCause,
@@ -239,6 +240,7 @@ interface CodexPlanAccountOptions {
   consumeReset?: (creditId: string | null) => Promise<unknown>;
   /** No read while the Mac sleeps or is locked (BUG-335). */
   host?: PlanReadHost | null;
+  record?: DiagnosticRecorder;
   now?: () => number;
   minFetchIntervalMs?: number;
   jitterMs?: number;
@@ -260,6 +262,7 @@ export class CodexPlanAccountService extends PlanAccountService {
           await (options.consumeReset ?? consumeWithAppServer)(creditId)
         ),
       host: options.host,
+      record: options.record,
       now,
       minFetchIntervalMs: options.minFetchIntervalMs,
       jitterMs: options.jitterMs,

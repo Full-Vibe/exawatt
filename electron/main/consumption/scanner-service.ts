@@ -435,11 +435,11 @@ export class ConsumptionScannerService implements ConsumptionScannerLike {
       this.latestWindows.set(planWindowKey(window), window);
     }
     if (loaded.expiredSamples > 0) {
-      console.log(
-        `[consumption] retention dropped ${loaded.expiredSamples} sample(s) ` +
-          `older than ${Math.round(this.samples.retentionMs / 86_400_000)}d ` +
-          `while hydrating ${loaded.logBytes} log bytes`
-      );
+      this.record('consumption.samples-expired', {
+        count: loaded.expiredSamples,
+        retentionMs: this.samples.retentionMs,
+        logBytes: loaded.logBytes,
+      });
     }
     if (this.samples.size > 0) this.revision += 1;
   }

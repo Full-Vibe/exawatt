@@ -101,7 +101,7 @@ export function wireReportedTurnTruth({
       );
       checked.delete(child);
     });
-    attention.on('quiet-children', async (id, stillQuiet) => {
+    const checkChildren = async (id: string, stillQuiet: () => boolean) => {
       if (
         harnessOf(id) !== 'claude' ||
         delegation.reportedOwnTurn(id) !== 'available'
@@ -146,6 +146,14 @@ export function wireReportedTurnTruth({
           });
         }
       }
+    };
+    attention.on('quiet-children', (id, stillQuiet) => {
+      checkChildren(id, stillQuiet).catch(error => {
+        record?.('delegation.child-check-failed', {
+          sessionId: id,
+          error: error instanceof Error ? error.name : 'unknown',
+        });
+      });
     });
   }
 

@@ -20,6 +20,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { HostPowerSnapshot } from '@exawatt/core/desktop-bridge';
+import type { DiagnosticRecorder } from '../diagnostics-log';
 import type { ConfigFileUnreadableCause } from '@exawatt/core/server';
 import {
   WindowObservationAccumulator,
@@ -124,6 +125,7 @@ interface PlanAccountServiceOptions {
    * use; the app passes its one host-power observer.
    */
   host?: PlanReadHost | null;
+  record?: DiagnosticRecorder;
   now?: () => number;
   minFetchIntervalMs?: number;
   jitterMs?: number;
@@ -210,6 +212,7 @@ const PLAN_STATE_FILE = jsonStateGrammar<PersistedPlanState>(value => {
 export class PlanAccountService implements PlanAccountSource {
   readonly source: PlanAccountSourceId;
   private readonly allowed: boolean;
+  private readonly record?: DiagnosticRecorder;
   private readonly stateDir: string;
   private readonly stateFileName: string;
   private readonly read: PlanAccountReader;
@@ -248,6 +251,7 @@ export class PlanAccountService implements PlanAccountSource {
 
   constructor(options: PlanAccountServiceOptions) {
     this.source = options.source;
+    this.record = options.record;
     this.stateDir = options.stateDir;
     this.stateFileName = options.stateFileName;
     this.watch = new UnreadableStateWatch(this.stateFile, options.stateLabel);
@@ -330,9 +334,20 @@ export class PlanAccountService implements PlanAccountSource {
     if (this.now() < this.nextAllowedAtMs) return Promise.resolve();
     this.nextAllowedAtMs =
       this.now() + this.minFetchIntervalMs + Math.random() * this.jitterMs;
-    this.inFlight = this.refresh().finally(() => {
-      this.inFlight = null;
-    });
+    // Snapshot pulls and preference changes both start this read without
+    // waiting for it. Handle a rejected read once, on the shared flight.
+    this.inFlight = this.refresh()
+      .catch(error => {
+        if (this.disposed || !this.enabled) return;
+        this.record?.('consumption.plan-refresh-failed', {
+          source: this.source,
+          error: error instanceof Error ? error.name : 'unknown',
+        });
+        this.markUnavailable(null);
+      })
+      .finally(() => {
+        this.inFlight = null;
+      });
     return this.inFlight;
   }
 
@@ -372,7 +387,7 @@ export class PlanAccountService implements PlanAccountSource {
     if (this.preferenceEnabled === enabled) return;
     this.preferenceEnabled = enabled;
     this.bump();
-    if (this.enabled) this.maybeRefresh();
+    if (this.enabled) void this.maybeRefresh();
   }
 
   onUpdated(listener: () => void): () => void {
@@ -405,12 +420,21 @@ export class PlanAccountService implements PlanAccountSource {
 
   private bump(): void {
     this.revisionCount += 1;
-    for (const listener of [...this.listeners]) listener();
+    for (const listener of [...this.listeners]) {
+      try {
+        listener();
+      } catch (error) {
+        this.record?.('consumption.plan-listener-failed', {
+          source: this.source,
+          error: error instanceof Error ? error.name : 'unknown',
+        });
+      }
+    }
   }
 
   private async refresh(): Promise<void> {
     if (this.unreadable && this.loadPersisted()) this.bump();
-    const read = await this.read().catch(() => null);
+    const read = await this.read();
     if (this.disposed || !this.enabled) return;
     if (
       !read ||

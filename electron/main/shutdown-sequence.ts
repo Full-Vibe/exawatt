@@ -28,7 +28,7 @@ import type {
  * pre-bootstrap quit that has no coordinator yet.
  *
  * Every native dialog the sequence can open goes through one seam that names
- * it on the console first (`[shutdown] native dialog: <kind>`), so an
+ * it in main diagnostics first (`shutdown.native-dialog`), so an
  * automated quit can tell a quit that prompted from a quit that was merely
  * slow (BUG-050).
  *
@@ -262,8 +262,6 @@ export interface ShutdownSequenceDependencies {
     cancel(): boolean;
     readonly status: ShutdownStatus;
   } | null;
-  log?: (message: string) => void;
-  logError?: (message: string, error: unknown) => void;
 }
 
 export interface ShutdownSequence {
@@ -297,16 +295,13 @@ export function createShutdownSequence(
           .map(value => value.trim())
           .filter(Boolean)
       : [];
-  const log = deps.log ?? (message => console.info(message));
-  const logError =
-    deps.logError ?? ((message, error) => console.error(message, error));
 
   /** The one way the sequence opens a native dialog (BUG-050). */
   async function nativeDialog(
     kind: string,
     options: MessageBoxOptions
   ): Promise<MessageBoxOutcome> {
-    log(`[shutdown] native dialog: ${kind}`);
+    deps.record?.('shutdown.native-dialog', { dialog: kind });
     let outcome: MessageBoxOutcome;
     try {
       outcome = await deps.showMessageBox(options);
@@ -422,7 +417,9 @@ export function createShutdownSequence(
       if (deps.env.EXAWATT_TEST === '1') {
         const response =
           testQuitResponses.shift() ?? deps.env.EXAWATT_TEST_QUIT_RESPONSE;
-        return { status: response === 'cancel' ? 'declined' : 'confirmed' };
+        const status = response === 'cancel' ? 'declined' : 'confirmed';
+        deps.record?.('shutdown.scripted-confirmation', { status });
+        return { status };
       }
       const copy = runtime.shutdownCopy(intent, counts, productName);
       const outcome = await nativeDialog('confirm-quit', {
@@ -472,7 +469,6 @@ export function createShutdownSequence(
           aborted: signal.aborted,
           error: error instanceof Error ? error.name : 'unknown',
         });
-        logError('[shutdown] harness identity refresh failed', error);
         return 'failed';
       }
     }
@@ -635,10 +631,8 @@ export function createBeforeQuitHandler(deps: {
   } | null;
   stopRendererServer: () => Promise<void>;
   quit: () => void;
-  logError?: (message: string, error: unknown) => void;
+  record: (event: string, fields: Record<string, unknown>) => void;
 }): (event: { preventDefault(): void }) => void {
-  const logError =
-    deps.logError ?? ((message, error) => console.error(message, error));
   let bootstrapExitInProgress = false;
   return event => {
     const shutdownCoordinator = deps.coordinator();
@@ -649,7 +643,11 @@ export function createBeforeQuitHandler(deps: {
       deps.disposeServices();
       void deps
         .stopRendererServer()
-        .catch(error => logError('[shutdown] renderer stop failed', error))
+        .catch(error => {
+          deps.record('shutdown.renderer-stop-failed', {
+            error: error instanceof Error ? error.name : 'unknown',
+          });
+        })
         .finally(() => deps.quit());
       return;
     }

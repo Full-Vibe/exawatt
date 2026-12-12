@@ -1,6 +1,6 @@
 import { app } from 'electron';
 import { claimAppInstance } from './app-instance';
-import { launchBuildIdentity } from './launch-identity';
+import { launchBuildIdentity, reportLaunchRefusal } from './launch-identity';
 
 /**
  * Electron main's entry. It settles which build this is and the profile it
@@ -11,7 +11,7 @@ import { launchBuildIdentity } from './launch-identity';
  */
 const { identity } = launchBuildIdentity();
 const isInstance = claimAppInstance(app, {
-  report: line => console.error(line),
+  report: reportLaunchRefusal,
   productName: identity.productName,
   userData: app.getPath('userData'),
 });

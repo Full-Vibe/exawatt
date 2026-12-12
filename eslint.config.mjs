@@ -31,6 +31,27 @@ const BRIDGE_DOUBLE_SELECTORS = [
 const eslintConfig = [
   ...nextVitals,
   prettier,
+  // BUG-366. Next already supplies the TypeScript parser and plugin.
+  // Type only the production boundaries that need promise analysis.
+  {
+    files: ['electron/main/**/*.ts', '**/app/**/route.{ts,tsx}'],
+    ignores: ['**/*.test.ts', '**/*.test-support.ts'],
+    languageOptions: {
+      parserOptions: {
+        project: true,
+        tsconfigRootDir: import.meta.dirname,
+      },
+    },
+    rules: {
+      '@typescript-eslint/no-floating-promises': 'error',
+      '@typescript-eslint/no-misused-promises': 'error',
+    },
+  },
+  {
+    files: ['electron/main/**/*.ts'],
+    ignores: ['**/*.test.ts', '**/*.test-support.ts'],
+    rules: { 'no-console': 'error' },
+  },
   {
     rules: {
       // `react-hooks/refs` is on (BUG-338): a ref read or written during

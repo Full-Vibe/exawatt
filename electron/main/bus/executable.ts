@@ -15,11 +15,8 @@
  */
 import fs from 'fs';
 import path from 'path';
-import {
-  describeUnreadableConfig,
-  readConfigFile,
-  type ConfigFileGrammar,
-} from '@exawatt/core/server';
+import type { DiagnosticRecorder } from '../diagnostics-log';
+import { readConfigFile, type ConfigFileGrammar } from '@exawatt/core/server';
 
 export const BUS_EXECUTABLE_NAME = 'exawatt';
 
@@ -78,7 +75,8 @@ esac
  * then simply has no `exawatt` command.
  */
 export async function installBusExecutable(
-  directory: string
+  directory: string,
+  record?: DiagnosticRecorder
 ): Promise<string | null> {
   const target = path.join(directory, BUS_EXECUTABLE_NAME);
   try {
@@ -86,7 +84,9 @@ export async function installBusExecutable(
     await writeUnlessCurrent(target, BUS_EXECUTABLE_SCRIPT, 0o700);
     return directory;
   } catch (error) {
-    console.warn('[bus] the exawatt command could not be installed', error);
+    record?.('bus.command-install-failed', {
+      code: (error as NodeJS.ErrnoException)?.code ?? 'unknown',
+    });
     return null;
   }
 }
@@ -129,19 +129,17 @@ const BUS_MCP_SCRIPT_NAME = 'exawatt-mcp.cjs';
  */
 export async function installBusMcpServer(
   directory: string,
-  compiledServer: string
+  compiledServer: string,
+  record?: DiagnosticRecorder
 ): Promise<string | null> {
   const target = path.join(directory, BUS_MCP_SCRIPT_NAME);
   // The app's own compiled server: missing or unreadable is a broken
   // build, named as such, never an empty script.
   const source = await readConfigFile(compiledServer, TEXT);
   if (source.status !== 'ok') {
-    console.warn(
-      '[bus] the Exawatt MCP server could not be installed:',
-      source.status === 'missing'
-        ? `${compiledServer} is missing`
-        : `${compiledServer} ${describeUnreadableConfig(source.cause)}`
-    );
+    record?.('bus.mcp-source-unavailable', {
+      cause: source.status === 'missing' ? 'missing' : source.cause,
+    });
     return null;
   }
   try {
@@ -149,7 +147,9 @@ export async function installBusMcpServer(
     await writeUnlessCurrent(target, source.value, 0o600);
     return target;
   } catch (error) {
-    console.warn('[bus] the Exawatt MCP server could not be installed', error);
+    record?.('bus.mcp-install-failed', {
+      code: (error as NodeJS.ErrnoException)?.code ?? 'unknown',
+    });
     return null;
   }
 }

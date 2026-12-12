@@ -472,8 +472,8 @@ The three fixes that fell out:
   appearing, through `session.clearData({ origins })`; a dev server's or any
   site's storage is never touched (BUG-303).
 - **BUG-050.** The eval inferred "a native modal is up" from "did not close in
-  2.5 s". Every shutdown dialog now names itself on main's console first, the
-  eval fails on that line, and the product half (no dialog on a non-workspace
+  2.5 s". Every shutdown dialog now records `shutdown.native-dialog` in
+  `logs/main.jsonl` first, the eval fails on that event, and the product half (no dialog on a non-workspace
   quit with only stopped Sessions) is a unit test.
 
 Falsified along the way: the lifecycle gate was not red on a quiet machine

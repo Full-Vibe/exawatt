@@ -375,10 +375,12 @@ describe('bootstrapCommandSurface', () => {
     for (const options of world.planAccountOptions) {
       expect(options.enabled).toBe(true);
       // `host`: no read while the Mac sleeps or is locked (BUG-335).
+      expect(options.record).toBeTypeOf('function');
       expect(Object.keys(options).sort()).toEqual([
         'allowed',
         'enabled',
         'host',
+        'record',
         'stateDir',
       ]);
     }

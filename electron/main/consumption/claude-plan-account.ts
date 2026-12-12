@@ -26,6 +26,7 @@
  * five minutes riding snapshot pulls, the last good value kept at its true
  * `observedAt`.
  */
+import type { DiagnosticRecorder } from '../diagnostics-log';
 import type { PlanAccountFailureCause, PlanWindow } from '@exawatt/core';
 import {
   COMMAND_NOT_FOUND,
@@ -473,6 +474,7 @@ export interface ClaudePlanAccountOptions {
   run?: ClaudeUsageRunner;
   /** No read while the Mac sleeps or is locked (BUG-335). */
   host?: PlanReadHost | null;
+  record?: DiagnosticRecorder;
   now?: () => number;
   minFetchIntervalMs?: number;
   jitterMs?: number;
@@ -496,6 +498,7 @@ export class ClaudePlanAccountService extends PlanAccountService {
       }),
       migrateWindow: migratePersistedLimitName,
       host: options.host,
+      record: options.record,
       now,
       minFetchIntervalMs: options.minFetchIntervalMs,
       jitterMs: options.jitterMs,

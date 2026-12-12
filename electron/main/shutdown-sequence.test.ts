@@ -113,7 +113,12 @@ function world(
         }
       );
     },
-    record: (event, fields) => void records.push({ event, fields }),
+    record: (event, fields) => {
+      records.push({ event, fields });
+      if (event === 'shutdown.native-dialog')
+        log.push(`${event}:${fields.dialog}`);
+      if (event === 'shutdown.identity-checkpoint-failed') log.push(event);
+    },
     window: () => window,
     allWindows: () => [window],
     shutdownCancelled: () => void log.push('shutdown-cancelled'),
@@ -174,8 +179,6 @@ function world(
       }
     },
     coordinator: () => coordinator,
-    log: message => log.push(message),
-    logError: message => log.push(`error:${message}`),
   };
   const sequence = createShutdownSequence(deps);
   const dependencies = sequence.coordinatorDependencies({
@@ -266,9 +269,9 @@ describe('the shutdown sequence', () => {
     expect(await coordinator.request('quit')).toBe(true);
 
     expect(dialogs).toEqual([]);
-    expect(
-      log.some(entry => entry.startsWith('[shutdown] native dialog'))
-    ).toBe(false);
+    expect(log.some(entry => entry.startsWith('shutdown.native-dialog'))).toBe(
+      false
+    );
     expect(log[log.length - 1]).toBe('finalize:quit');
   });
 
@@ -485,7 +488,7 @@ describe('the shutdown sequence', () => {
       ['Cancel', 'Quit and Stop'],
     ]);
     expect(log.slice(0, 2)).toEqual([
-      '[shutdown] native dialog: confirm-quit',
+      'shutdown.native-dialog:confirm-quit',
       `dialog:${dialogs[0].title}`,
     ]);
     expect(log).toContain('resume');
@@ -519,8 +522,8 @@ describe('the shutdown sequence', () => {
 
     expect(await coordinator.request('quit')).toBe(false);
 
-    expect(log).toContain('error:[shutdown] harness identity refresh failed');
-    expect(log).toContain('[shutdown] native dialog: checkpoint-failed');
+    expect(log).toContain('shutdown.identity-checkpoint-failed');
+    expect(log).toContain('shutdown.native-dialog:checkpoint-failed');
     expect(log).not.toContain('stop-all');
   });
 
@@ -557,7 +560,7 @@ describe('the shutdown sequence', () => {
 
     expect(await failing.request('quit')).toBe(false);
 
-    expect(log).toContain('[shutdown] native dialog: stop-failed');
+    expect(log).toContain('shutdown.native-dialog:stop-failed');
     expect(dialogs[0].detail).toMatch(/^pid 42 ignored SIGKILL/);
     expect(log).not.toContain('finalize:quit');
   });
@@ -732,7 +735,7 @@ describe('the shutdown sequence', () => {
     const accepted = world({ env: {}, dialogResponse: 1 });
     await accepted.sequence.promptWindowManagementRestart();
     expect(accepted.log[0]).toBe(
-      '[shutdown] native dialog: window-management-restart'
+      'shutdown.native-dialog:window-management-restart'
     );
     expect(accepted.log.slice(-2)).toEqual([
       'finalize:relaunch',
@@ -876,7 +879,7 @@ describe('createBeforeQuitHandler', () => {
         return stopResult;
       },
       quit: () => log.push('quit'),
-      logError: message => log.push(`error:${message}`),
+      record: event => log.push(event),
     });
     const quitEvent = () => {
       let prevented = false;
@@ -908,7 +911,7 @@ describe('createBeforeQuitHandler', () => {
     failStop();
     quitEvent();
     await vi.waitFor(() => expect(log).toContain('quit'));
-    expect(log).toContain('error:[shutdown] renderer stop failed');
+    expect(log).toContain('shutdown.renderer-stop-failed');
   });
 
   it('routes every quit through the coordinator, and lets its final exit through', () => {

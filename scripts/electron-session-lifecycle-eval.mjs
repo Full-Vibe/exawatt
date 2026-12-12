@@ -7,6 +7,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  watch,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -201,6 +202,26 @@ async function requestQuit(app) {
   await app.evaluate(({ app: electronApp }) => electronApp.quit());
 }
 
+const logs = join(userData, 'logs');
+
+// Only complete records. A watcher can wake during an append.
+function shutdownPrompts(since) {
+  return ['main.jsonl', 'main.jsonl.1'].flatMap(name => {
+    const file = join(logs, name);
+    if (!existsSync(file)) return [];
+    return readFileSync(file, 'utf8')
+      .split('\n')
+      .slice(0, -1)
+      .map(line => JSON.parse(line))
+      .filter(
+        entry =>
+          Date.parse(entry.timestamp) >= since &&
+          (entry.event === 'shutdown.native-dialog' ||
+            entry.event === 'shutdown.scripted-confirmation')
+      );
+  });
+}
+
 function waitForClose(app) {
   return new Promise(resolve => app.once('close', resolve));
 }
@@ -253,8 +274,19 @@ try {
       );
       await page.waitForTimeout(500);
 
+      const cancelRequestedAt = Date.now();
       await requestQuit(app);
-      await page.waitForTimeout(500);
+      if (
+        !shutdownPrompts(cancelRequestedAt).some(
+          entry =>
+            entry.event === 'shutdown.scripted-confirmation' &&
+            entry.status === 'declined'
+        )
+      ) {
+        throw new Error(
+          'The quit cancellation was missing from main diagnostics'
+        );
+      }
       console.log('[eng-018] cancel verified');
       if (
         (await sessions(page)).length !== 5 ||
@@ -524,30 +556,31 @@ try {
       });
       await page.locator('[data-command-altitude-level="spatial"]').click();
       await page.waitForURL(/\/fleet\/spatial/);
-      // BUG-050: tell a quit that PROMPTS from a quit that is merely slow. This
-      // step used to read "did not close within 2.5s" as "a native modal is up",
-      // and a loaded machine made an honest quit slower than that. Every native
-      // dialog the shutdown sequence can open now names itself on main's console
-      // first (`shutdown-sequence.ts`), so a prompt fails this step at once and
-      // by name, and the close only has to happen within the eval's usual bound.
-      const nativeDialog = new Promise((_, reject) =>
-        app.on('console', message => {
-          const text = message.text();
-          if (text.includes('[shutdown] native dialog')) {
-            reject(
-              new Error(`Non-workspace quit opened a native modal: ${text}`)
-            );
-          }
-        })
-      );
-      const finalClose = waitForClose(app);
+      // BUG-050: fail on a named prompt, never infer one from a slow quit.
+      // Inspect again at close so a fast close cannot outrun the watcher.
       const quitRequestedAt = Date.now();
-      await requestQuit(app);
-      await Promise.race([
-        finalClose,
-        nativeDialog,
-        new Promise((_, reject) =>
-          setTimeout(
+      const checkDialogs = () => {
+        const [prompt] = shutdownPrompts(quitRequestedAt);
+        if (prompt) {
+          throw new Error(
+            `Non-workspace quit prompted: ${prompt.dialog ?? prompt.event}`
+          );
+        }
+      };
+      const finalClose = waitForClose(app);
+      let timer;
+      const watcher = watch(logs);
+      try {
+        const failed = new Promise((_, reject) => {
+          watcher.on('error', reject);
+          watcher.on('change', () => {
+            try {
+              checkDialogs();
+            } catch (error) {
+              reject(error);
+            }
+          });
+          timer = setTimeout(
             () =>
               reject(
                 new Error(
@@ -555,9 +588,14 @@ try {
                 )
               ),
             25_000
-          )
-        ),
-      ]);
+          );
+        });
+        await Promise.race([requestQuit(app).then(() => finalClose), failed]);
+        checkDialogs();
+      } finally {
+        clearTimeout(timer);
+        watcher.close();
+      }
       console.log(
         `[eng-018] non-workspace quit closed in ${Date.now() - quitRequestedAt}ms without a native modal`
       );

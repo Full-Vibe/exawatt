@@ -40,6 +40,7 @@ import {
   SIGNED_IN_WITH_MINUTES_RESULT,
   SIGNED_OUT_REAL,
 } from './claude-usage.fixtures';
+import { PlanAccountService } from './plan-account-service';
 import { ProviderPlanCompositeSource } from './provider-plan-composite';
 import type { ConsumptionScannerLike } from '../consumption-ipc';
 
@@ -660,6 +661,57 @@ describe('ClaudePlanAccountService', () => {
 
   afterEach(() => {
     fs.rmSync(stateDir, { recursive: true, force: true });
+  });
+
+  it('records a rejected account read once, then refreshes again', async () => {
+    const record = vi.fn();
+    const read = vi.fn()
+      .mockRejectedValueOnce(new Error('private text'))
+      .mockResolvedValue(judgeClaudeUsageRun(good(), nowMs));
+    const account = new PlanAccountService({
+      source: 'claude-code',
+      stateDir,
+      stateFileName: 'history.json',
+      stateLabel: 'Claude plan history',
+      enabled: true,
+      read,
+      now: () => nowMs,
+      record,
+      minFetchIntervalMs: 0,
+      jitterMs: 0,
+    });
+    await Promise.all([account.maybeRefresh(), account.maybeRefresh()]);
+    expect(account.view().account.status).toBe('unavailable');
+    expect(record).toHaveBeenCalledExactlyOnceWith(
+      'consumption.plan-refresh-failed',
+      { source: 'claude-code', error: 'Error' }
+    );
+    await account.maybeRefresh();
+    expect(account.view().account.status).toBe('ok');
+  });
+
+  it('isolates a failed listener while refreshing in the background', async () => {
+    const record = vi.fn();
+    const account = new ClaudePlanAccountService({
+      stateDir,
+      enabled: false,
+      run: runnerOf(good()),
+      now: () => nowMs,
+      record,
+    });
+    account.onUpdated(() => {
+      throw new Error('private text');
+    });
+    const observed = vi.fn();
+    account.onUpdated(observed);
+    account.setEnabled(true);
+    await account.maybeRefresh();
+    expect(account.view().account.status).toBe('ok');
+    expect(observed).toHaveBeenCalledTimes(2);
+    expect(record).toHaveBeenCalledWith('consumption.plan-listener-failed', {
+      source: 'claude-code',
+      error: 'Error',
+    });
   });
 
   it('serves the account’s windows after a refresh', async () => {

@@ -813,6 +813,7 @@ app.on(
   'before-quit',
   createBeforeQuitHandler({
     disposeServices: () => runtime.disposeServices(),
+    record: mainDiagnostics,
     coordinator: () => runtime.shutdownCoordinator,
     stopRendererServer: () => rendererServer.stop(),
     quit: () => app.quit(),

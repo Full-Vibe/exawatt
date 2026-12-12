@@ -62,7 +62,6 @@ function router(overrides: Partial<DeepLinkDependencies> = {}) {
     isWorkspaceTarget: target =>
       new URL(target).origin === new URL(WORKSPACE).origin,
     record: (event, fields) => events.push({ event, fields }),
-    logError: () => {},
     ...overrides,
   };
   return {

@@ -21,6 +21,7 @@ import {
   type UsageAlert,
   type UsageAlertSettings,
 } from '@exawatt/core';
+import type { DiagnosticRecorder } from '../diagnostics-log';
 import type { ConsumptionScannerLike } from '../consumption-ipc';
 import { jsonStateGrammar, readPersistedStateSync } from '../persisted-state-file';
 
@@ -45,6 +46,7 @@ interface UsageAlertServiceOptions {
   post: (alert: UsageAlert) => void;
   now?: () => number;
   intervalMs?: number;
+  record?: DiagnosticRecorder;
 }
 
 export class UsageAlertService {
@@ -54,6 +56,7 @@ export class UsageAlertService {
   private readonly post: (alert: UsageAlert) => void;
   private readonly now: () => number;
   private readonly intervalMs: number;
+  private readonly record?: DiagnosticRecorder;
   private sent: Set<string>;
   private inFlight: Promise<void> | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -63,6 +66,7 @@ export class UsageAlertService {
 
   constructor(options: UsageAlertServiceOptions) {
     this.source = options.source;
+    this.record = options.record;
     this.stateFile = path.join(options.stateDir, STATE_FILE);
     this.preferences = options.preferences;
     this.post = options.post;
@@ -90,9 +94,15 @@ export class UsageAlertService {
   /** One decision pass. Never concurrent; the returned promise is for tests. */
   check(): Promise<void> {
     if (this.inFlight) return this.inFlight;
-    this.inFlight = this.run().finally(() => {
-      this.inFlight = null;
-    });
+    this.inFlight = this.run()
+      .catch(error => {
+        this.record?.('consumption.alert-check-failed', {
+          error: error instanceof Error ? error.name : 'unknown',
+        });
+      })
+      .finally(() => {
+        this.inFlight = null;
+      });
     return this.inFlight;
   }
 

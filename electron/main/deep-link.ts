@@ -44,7 +44,6 @@ export interface DeepLinkDependencies {
    *  held link is delivered when that window's workspace loads. */
   openWindow?: () => void;
   record: AuthDiagnosticRecorder;
-  logError?: (message: string, detail: unknown) => void;
 }
 
 interface DeepLinkRouter {
@@ -57,8 +56,6 @@ export function createDeepLinkRouter(
   deps: DeepLinkDependencies
 ): DeepLinkRouter {
   const { protocolScheme } = deps;
-  const logError =
-    deps.logError ?? ((message, detail) => console.error(message, detail));
   let pendingDeepLinkUrl: string | null = null;
 
   function handleDeepLink(url: string): void {
@@ -184,7 +181,6 @@ export function createDeepLinkRouter(
     } catch (error) {
       const safeError = deps.safeAuthError(error);
       recordAuthDiagnostic('auth.completion_failure', { error: safeError });
-      logError('[auth] Electron OAuth code exchange failed', safeError);
       if (!win.isDestroyed())
         pushToRenderer(win.webContents, 'auth:error', safeError);
     }

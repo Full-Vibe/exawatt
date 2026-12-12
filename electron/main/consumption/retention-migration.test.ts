@@ -31,6 +31,7 @@ vi.mock('electron', () => ({
 import { planLocalOperatorStats } from '../operator-stats-ipc';
 import {
   loadSettings,
+  recoverSettings,
   recordOperatorProfilePublicationState,
 } from '../settings-store';
 import { sampleRetentionPolicy } from './retention-policy';
@@ -326,18 +327,18 @@ describe('BUG-141 — first launch over a v0.1.10 auto-publishing profile', () =
     expect(retained.length).toBeLessThan(samplesFor(CORPUS_DAYS_BACK));
   });
 
-  it('control: an unreadable preference retains rather than prunes', async () => {
-    const policy = sampleRetentionPolicy({
-      readProfile: () => {
-        throw new Error('settings.json: EACCES');
-      },
-      now: () => now,
-    });
-    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
-    try {
-      expect(policy()).toBe(CONSUMPTION_SAMPLE_MAX_HORIZON_MS);
-    } finally {
-      errors.mockRestore();
-    }
+  it('keeps history until the live settings file can be read again', () => {
+    const record = vi.fn();
+    const policy = sampleRetentionPolicy({ now: () => now, record });
+    fs.writeFileSync(path.join(electronState.userData, 'settings.json'), '{');
+    expect(policy()).toBe(CONSUMPTION_SAMPLE_MAX_HORIZON_MS);
+    expect(record).toHaveBeenCalledWith(
+      'consumption.retention-preference-unreadable',
+      { retainedMs: CONSUMPTION_SAMPLE_MAX_HORIZON_MS }
+    );
+    writeSettings({ operatorProfile: { autoPublish: false } });
+    expect(policy()).toBe(CONSUMPTION_SAMPLE_MAX_HORIZON_MS);
+    recoverSettings('restore');
+    expect(policy()).toBe(CONSUMPTION_SAMPLE_HORIZON_MS);
   });
 });

@@ -147,9 +147,6 @@ function environmentOf(entry: LoginEnvironmentEntry): NodeJS.ProcessEnv {
   return overProcessEnvironment(entry.answer?.variables ?? null);
 }
 
-const consoleRecorder: LoginEnvironmentRecorder = (event, fields) =>
-  console.warn(`[${event}]`, fields);
-
 /**
  * The one owner of "what does the operator's login shell set", per shell and
  * directory.
@@ -179,7 +176,7 @@ export class LoginEnvironmentResolver {
   ) {
     this.deadlineMs =
       options.deadlineMs ?? (() => LOGIN_ENVIRONMENT_TIMEOUT_MS);
-    this.record = options.record ?? consoleRecorder;
+    this.record = options.record ?? (() => {});
   }
 
   configureDiagnostics(record: LoginEnvironmentRecorder): void {

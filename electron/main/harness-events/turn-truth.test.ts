@@ -238,6 +238,24 @@ describe('a quiet parent with reported children (BUG-358)', () => {
   // Wait for the verifier's promises to drain, without advancing the sweep.
   const settled = () => new Promise<void>(resolve => setImmediate(resolve));
 
+  it('keeps a child after a failed verification and checks again', async () => {
+    const verify = vi
+      .fn<ChildFinishVerifier>()
+      .mockRejectedValueOnce(new Error('private text'))
+      .mockResolvedValue({ status: 'finished' });
+    const r = team(verify);
+    r.silence(13_000);
+    await settled();
+    expect(r.delegation.get('S')?.children).toHaveLength(1);
+    expect(r.log).toContainEqual({
+      event: 'delegation.child-check-failed',
+      fields: { sessionId: 'S', error: 'Error' },
+    });
+    r.silence(60_000);
+    await settled();
+    expect(r.attention.get('S')?.kind).toBe('turn-end');
+  });
+
   it('delivers only when every child has its own completion evidence', async () => {
     let secondDone = false;
     const verify = vi.fn<ChildFinishVerifier>(async (_id, child) =>
