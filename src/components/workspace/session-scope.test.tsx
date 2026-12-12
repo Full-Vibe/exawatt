@@ -838,6 +838,61 @@ describe('recovering workspace operations (BUG-361)', () => {
     }
   );
 
+  it('refuses close while a guided Shell retry owns the start', async () => {
+    const { view, pty, emit } = await mountedWorkspace([
+      liveSession(DURABLE, PTY),
+    ]);
+    const ask = () =>
+      view.result.current.launch({
+        harness: 'shell',
+        shellCommand: 'sign-in',
+        dir: REPO,
+      });
+    pty.create.mockImplementationOnce(unansweredBridgeCall('pty:create', 50));
+    pty.list.mockResolvedValue([]);
+    pty.closeSession.mockRejectedValueOnce(new Error('start in progress'));
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        const first = ask();
+        await vi.advanceTimersByTimeAsync(50);
+        expect(await first).toBe(false);
+      });
+      const tabId = view.result.current.projects[0].tabs[1].id;
+      const id = pty.create.mock.calls[0][0].durableSessionId;
+      const started = liveSession(id, 'shell-pty', { harness: 'shell' });
+      let release!: () => void;
+      pty.create.mockImplementationOnce(
+        () =>
+          new Promise(resolve => {
+            release = () => resolve({ ok: true, session: started });
+          })
+      );
+      let retry!: Promise<boolean>;
+      await act(async () => {
+        retry = ask();
+        expect(view.result.current.closeBlocked(tabId)).toBeTruthy();
+        expect(
+          await view.result.current.closeTab(tabId, { force: true })
+        ).toMatchObject({ kind: 'noop', reason: expect.any(String) });
+      });
+      expect(pty.closeSession).not.toHaveBeenCalled();
+      expect(pty.write).not.toHaveBeenCalled();
+      await act(async () => {
+        emit('start', started);
+        release();
+        expect(await retry).toBe(true);
+      });
+      expect(pty.write).toHaveBeenCalledExactlyOnceWith(
+        started.id,
+        'sign-in\r'
+      );
+      expect(view.result.current.closeBlocked(tabId)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('restores a recoverable tab when a draft closes during an unanswered start and stop is refused', async () => {
     const { view, pty } = await mountedWorkspace([liveSession(DURABLE, PTY)]);
     let tabId = '';
