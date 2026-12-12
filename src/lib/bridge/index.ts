@@ -9,6 +9,7 @@ export {
   callBridge,
   readBridge,
   reportFailure,
+  noteReadHealth,
   type BridgeOutcome,
 } from './call-bridge';
 export {

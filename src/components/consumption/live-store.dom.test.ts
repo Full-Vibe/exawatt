@@ -94,13 +94,17 @@ interface FakeBridge {
   pushUpdate: (event: ConsumptionUpdatedEvent) => void;
 }
 
-function installFakeBridge(snapshot: LiveConsumptionSnapshot): FakeBridge {
+function installFakeBridge(
+  snapshot: LiveConsumptionSnapshot,
+  reportBridgeFailure = vi.fn(async () => {})
+): FakeBridge {
   const fake: FakeBridge = { snapshotCalls: 0, pushUpdate: () => {} };
   const handlers = new Set<(event: ConsumptionUpdatedEvent) => void>();
   fake.pushUpdate = event => {
     for (const h of handlers) h(event);
   };
   installBridgeDouble({
+    app: { reportBridgeFailure },
     consumption: {
       snapshot: async () => {
         fake.snapshotCalls += 1;
@@ -183,6 +187,33 @@ describe('live store', () => {
     expect(state.burnByProviderId.get('prov-1')?.rawTokens).toBeGreaterThan(0);
     expect(state.scan?.firstScanComplete).toBe(true);
     expect(fake.snapshotCalls).toBe(1);
+    off();
+  });
+
+  it('reports a failed projection once until a complete view is built', async () => {
+    vi.useFakeTimers();
+    const report = vi.fn(async () => {});
+    const fake = installFakeBridge(readySnapshot(), report);
+    const off = subscribeLiveConsumption(() => {});
+    const malformed = { ...readySnapshot(), sessionIdentities: null };
+    const snapshot = vi.spyOn(window.electron!.consumption, 'snapshot');
+    const broken = malformed as unknown as LiveConsumptionSnapshot;
+    snapshot
+      .mockResolvedValueOnce(broken)
+      .mockResolvedValueOnce(broken)
+      .mockResolvedValueOnce(readySnapshot())
+      .mockResolvedValueOnce(broken);
+    await vi.advanceTimersByTimeAsync(0);
+    const notify = () =>
+      fake.pushUpdate({ revision: 2, scanState: readySnapshot().scanState });
+    notify();
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(report).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(getLiveConsumption().stale).toBe(false);
+    notify();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(report).toHaveBeenCalledTimes(2);
     off();
   });
 

@@ -52,7 +52,7 @@ import { extractLocalWorkspaceProjects } from '@/lib/fleet/local-workspace-sessi
 import {
   readBridge,
   readRetry,
-  reportFailure,
+  noteReadHealth,
   type BridgeOutcome,
 } from '@/lib/bridge';
 import type { DemoConsumption } from './demo-source';
@@ -504,6 +504,7 @@ async function refetch(): Promise<void> {
       }));
       const next = { snapshot, identities, projects };
       const applied = buildState(next, 'ready');
+      noteReadHealth('usage.buildView', true);
       retry.reset();
       lastRevision = Math.max(lastRevision, snapshot.scanState.revision);
       cached = next;
@@ -511,7 +512,7 @@ async function refetch(): Promise<void> {
     } while (pullAgain);
   } catch {
     // Building the view threw. Nothing new was applied.
-    reportFailure('usage.buildView');
+    noteReadHealth('usage.buildView', false);
     pullFailed();
   } finally {
     pulling = false;

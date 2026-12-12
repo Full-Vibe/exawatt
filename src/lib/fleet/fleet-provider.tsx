@@ -38,7 +38,7 @@ import {
   getLiveConsumption,
   subscribeLiveConsumption,
 } from '@/components/consumption/live-store';
-import { reportFailure, readBridge, readRetry } from '@/lib/bridge';
+import { noteReadHealth, readBridge, readRetry } from '@/lib/bridge';
 import { createLatestRequest } from '@/hooks/use-latest-request';
 import { useOptionalWorkspaceTenancy } from '@/lib/tenancy/tenancy-provider';
 import { DEMO_WORKSPACE_ID } from '@/lib/tenancy/workspace-scope';
@@ -306,14 +306,11 @@ export function FleetProvider({
               const layout = workspaceRead?.value ?? null;
               const names = agents?.value ?? [];
               const next = extractLocalWorkspaceProjects(layout);
-              setProjects(current =>
-                sameProjectCatalog(current, next) ? current : next
-              );
               // Live measured burn joins by each Session's captured provider
               // identity (ENG-008 E5) — the burn lens reads the same
               // AgentMetrics fields the Demo transport fills. Absent stays
               // absent, exactly like an unreporting Demo Agent.
-              return attachLiveSessionBurn(
+              const roster = attachLiveSessionBurn(
                 mergeLocalWorkspaceSessions(
                   live,
                   layout,
@@ -325,8 +322,13 @@ export function FleetProvider({
                 layout,
                 getLiveConsumption().burnByProviderId
               );
+              noteReadHealth('fleet.buildRoster', true);
+              setProjects(current =>
+                sameProjectCatalog(current, next) ? current : next
+              );
+              return roster;
             },
-            onListFailure: () => reportFailure('fleet.buildRoster'),
+            onListFailure: () => noteReadHealth('fleet.buildRoster', false),
             onData: pty.onData,
             onExit: pty.onExit,
           });

@@ -111,13 +111,18 @@ export async function readBridge<T>(
     healthy = accepted(value);
     return value;
   });
-  if (outcome.status === 'answered' && healthy) {
-    failedReads.delete(label);
-  } else if (outcome.status !== 'unanswered' && !failedReads.has(label)) {
+  if (outcome.status !== 'unanswered') noteReadHealth(label, healthy);
+  return outcome;
+}
+
+/** A projection of several reads has its own failure run, independent of
+ * which inputs answered. End the run only once the full projection succeeds. */
+export function noteReadHealth(label: string, healthy: boolean): void {
+  if (healthy) failedReads.delete(label);
+  else if (!failedReads.has(label)) {
     failedReads.add(label);
     reportFailure(label);
   }
-  return outcome;
 }
 
 export function resetBridgeReadsForTests(): void {
