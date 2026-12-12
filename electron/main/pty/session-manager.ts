@@ -2292,14 +2292,19 @@ export class PtySessionManager extends EventEmitter {
       ([, session]) => !session.info.exited
     );
     await this.stopProcesses(active.map(([, session]) => session));
-    // Every group is dead. Their exit events come on a later turn, after the
-    // records below are gone, so each end is recorded now.
+    // Every group is dead. Record any late exit now so its last output
+    // participates in the final history write.
     for (const [id, session] of active) {
       if (!session.info.exited) this.recordExit(id, session, 0, undefined);
     }
     signal?.throwIfAborted();
-    for (const [id] of active) this.sessions.delete(id);
+    // A failed or abandoned flush leaves the app open. The stopped tabs
+    // still need their records and scrollback in that case.
     await this.flushHistory();
+    signal?.throwIfAborted();
+    for (const [id, session] of active) {
+      if (this.sessions.get(id) === session) this.sessions.delete(id);
+    }
   }
 }
 

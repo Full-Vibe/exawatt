@@ -866,6 +866,58 @@ describe('createRendererServerSupervisor', () => {
   });
 
   describe('when the operator cancels a quit', () => {
+    it('reloads once if a restart finished during shutdown', async () => {
+      let finish!: () => void;
+      let starts = 0;
+      const h = supervisorHarness(() => {
+        starts += 1;
+        return new Promise<void>(resolve => {
+          finish = resolve;
+        });
+      });
+      h.supervisor.exited(sigkill);
+      h.quitting();
+      finish();
+      await settle();
+      expect(h.reloads()).toBe(0);
+
+      h.quitting(false);
+      h.supervisor.shutdownCancelled();
+      h.supervisor.shutdownCancelled();
+      expect(h.reloads()).toBe(1);
+      expect(starts).toBe(1);
+    });
+
+    it('does not reload a new document for an earlier restart', async () => {
+      const h = supervisorHarness(async () => {});
+      h.supervisor.exited(sigkill);
+      h.quitting();
+      await settle();
+      h.supervisor.navigationReset();
+      h.quitting(false);
+      h.supervisor.shutdownCancelled();
+      expect(h.reloads()).toBe(0);
+    });
+
+    it('restarts again if the replacement died before cancellation', async () => {
+      let starts = 0;
+      const h = supervisorHarness(async () => {
+        starts += 1;
+      });
+      h.supervisor.exited(sigkill);
+      h.quitting();
+      await settle();
+      h.down();
+      h.supervisor.exited(sigkill);
+      h.quitting(false);
+      h.supervisor.shutdownCancelled();
+      expect(h.reloads()).toBe(0);
+      h.down(false);
+      await settle();
+      expect(starts).toBe(2);
+      expect(h.reloads()).toBe(1);
+    });
+
     it('serves again if shutdown had stopped the server', async () => {
       let restarts = 0;
       const h = supervisorHarness(async () => {

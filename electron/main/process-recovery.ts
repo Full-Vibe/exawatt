@@ -472,12 +472,15 @@ export function createRendererServerSupervisor(
   deps: RendererServerSupervisorDependencies
 ): {
   exited(details: { code: number }): void;
-  /** A shutdown that had begun returned to idle: serve again if it stopped. */
+  /** A fresh document supersedes a reload deferred by shutdown. */
+  navigationReset(): void;
+  /** Return to idle, restoring the server or finishing its deferred reload. */
   shutdownCancelled(): void;
 } {
   const budget = createRecoveryBudget(RECOVERY_BUDGET, deps.now ?? Date.now);
   const later = deps.later ?? laterUnref;
   let restarting = false;
+  let reloadPending = false;
   let asking = false;
   let retryPending = false;
 
@@ -487,7 +490,11 @@ export function createRendererServerSupervisor(
       () => {
         restarting = false;
         deps.record('renderer-server.restarted');
-        if (!deps.isQuitting()) deps.reloadWorkspace();
+        // The workspace may already have failed to load while the server
+        // was starting. Once it is serving, isDown() cannot tell us that
+        // this document still needs its reload (BUG-365).
+        if (deps.isQuitting()) reloadPending = true;
+        else deps.reloadWorkspace();
       },
       error => {
         restarting = false;
@@ -572,6 +579,7 @@ export function createRendererServerSupervisor(
 
   return {
     exited({ code }) {
+      reloadPending = false;
       const fields = { code };
       if (deps.isQuitting() || restarting) {
         deps.record('renderer-server.exited', { ...fields, action: 'none' });
@@ -585,7 +593,22 @@ export function createRendererServerSupervisor(
       deps.record('renderer-server.exited', { ...fields, action: 'restart' });
       restart();
     },
+    navigationReset() {
+      reloadPending = false;
+    },
     shutdownCancelled() {
+      if (deps.isQuitting()) return;
+      if (reloadPending) {
+        reloadPending = false;
+        if (!deps.isDown()) {
+          deps.record('renderer-server.resumed', {
+            action: 'reload',
+            after: 'cancelled-shutdown',
+          });
+          deps.reloadWorkspace();
+          return;
+        }
+      }
       resume('cancelled-shutdown');
     },
   };

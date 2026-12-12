@@ -280,6 +280,7 @@ const mainWindow = createMainWindowController({
   activateApp: () => app.focus({ steal: true }),
   onNavigationReset: () => {
     menu.resetAvailability();
+    rendererServerSupervisor.navigationReset();
     rendererHealth.navigationReset();
   },
   onCheckpointOwnerLost: id => checkpoints.release(id),
@@ -315,6 +316,9 @@ const rendererServerSupervisor = createRendererServerSupervisor({
   reloadWorkspace: () => {
     const win = mainWindow.live();
     if (win && workspace.isTarget(win.webContents.getURL())) {
+      // Retire queued load failures before cancellation resumes the health
+      // watch. Chromium may report the navigation on a later turn.
+      rendererHealth.navigationReset();
       win.webContents.reload();
     }
   },

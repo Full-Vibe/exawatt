@@ -399,6 +399,47 @@ describe('one stop path', () => {
     ]);
   });
 
+  it('keeps stopped tabs when the final history write fails', async () => {
+    const { manager: sessions } = manager();
+    const { session, proc } = await running(sessions);
+    proc.emit('last output');
+    const failure = new Error('history write failed');
+    vi.spyOn(sessions, 'flushHistory').mockRejectedValueOnce(failure);
+    await expect(sessions.stopAll()).rejects.toBe(failure);
+    expect(sessions.list()).toMatchObject([{ id: session.id, exited: true }]);
+    expect(sessions.buffer(session.id)).toContain('last output');
+  });
+
+  it('keeps stopped tabs if shutdown gives up during the final write', async () => {
+    const { manager: sessions } = manager();
+    const { session } = await running(sessions);
+    let writing!: () => void;
+    const started = new Promise<void>(resolve => {
+      writing = resolve;
+    });
+    let finish!: () => void;
+    vi.spyOn(sessions, 'flushHistory').mockImplementationOnce(
+      () =>
+        new Promise<void>(resolve => {
+          finish = resolve;
+          writing();
+        })
+    );
+    const controller = new AbortController();
+    const stopping = sessions.stopAll(controller.signal);
+    await started;
+    const timeout = new Error('shutdown timed out');
+    controller.abort(timeout);
+    sessions.resumeCreates();
+    const next = await running(sessions);
+    finish();
+    await expect(stopping).rejects.toBe(timeout);
+    expect(sessions.list()).toMatchObject([
+      { id: session.id, exited: true },
+      { id: next.session.id, exited: false },
+    ]);
+  });
+
   it('drops the records it stopped when its caller is still waiting', async () => {
     const { manager: sessions, exits } = manager();
     const { session, proc } = await running(sessions);
