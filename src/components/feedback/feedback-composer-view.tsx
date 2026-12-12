@@ -15,6 +15,7 @@ import {
 
 interface FeedbackComposerViewProps extends QuickCaptureBarProps {
   attempt: FeedbackAttempt | null;
+  rateLimitNotice?: string | null;
   onRetry: (id: string) => void;
   onEdit: (attempt: FeedbackAttempt) => void;
   onFinishWithoutImage: (id: string) => void;
@@ -53,6 +54,7 @@ function unconfirmedDescription(attempt: FeedbackAttempt): string {
  * This face is also the workbench surface; the store remains delivery owner. */
 export function FeedbackComposerView({
   attempt,
+  rateLimitNotice,
   onRetry,
   onEdit,
   onFinishWithoutImage,
@@ -73,7 +75,7 @@ export function FeedbackComposerView({
           : attempt.failureOutcome === 'not_accepted'
             ? 'Feedback not sent'
             : 'Couldn’t confirm your feedback was sent.';
-  const description = !attempt
+  const deliveryDescription = !attempt
     ? null
     : attempt.status === 'sent'
       ? attempt.acceptedWithoutImage
@@ -86,6 +88,10 @@ export function FeedbackComposerView({
             ? attempt.error
             : unconfirmedDescription(attempt)
           : null;
+  const description =
+    attempt?.status === 'error' && rateLimitNotice
+      ? rateLimitNotice
+      : deliveryDescription;
   const Icon =
     attempt?.status === 'sending'
       ? LoaderCircle
@@ -129,7 +135,7 @@ export function FeedbackComposerView({
           ? !!attempt.request.context?.diagnostics
           : props.attachDiagnostics
       }
-      error={attempt ? null : props.error}
+      error={attempt ? null : (rateLimitNotice ?? props.error)}
       submission={
         attempt ? (
           <section
@@ -178,6 +184,7 @@ export function FeedbackComposerView({
                   type="button"
                   size="sm"
                   data-feedback-action="retry"
+                  disabled={!!rateLimitNotice}
                   onClick={() => onRetry(attempt.id)}
                   className="min-w-40 text-sm"
                 >

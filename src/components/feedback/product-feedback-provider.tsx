@@ -12,7 +12,10 @@ import {
   type ReactNode,
 } from 'react';
 import type { AuthChangeEvent, Session } from '@supabase/supabase-js';
-import { submitProductFeedback } from '@exawatt/core/distribution';
+import {
+  isCompatibleServiceProblemError,
+  submitProductFeedback,
+} from '@exawatt/core/distribution';
 import { commandVerbMenuCommandId } from '@exawatt/core';
 import { createOptionalClient } from '@/lib/supabase/client';
 import { resolvedDistribution } from '@/lib/distribution/resolved';
@@ -119,8 +122,11 @@ function countFailure(failure: FeedbackFailure) {
   });
 }
 
+const FEEDBACK_LIMIT = 'This account reached the feedback limit.';
+
 /** What the composer says for a send that proved nothing was saved. */
 function refusalMessage(failure: FeedbackFailure): string {
+  if (failure.status === 429) return FEEDBACK_LIMIT;
   if (failure.failure === 'too-large')
     return 'This feedback is too large to send. Choose a smaller image.';
   if (failure.failure === 'signed-out') return 'Sign in to send this report.';
@@ -166,6 +172,17 @@ export function ProductFeedbackProvider({ children }: { children: ReactNode }) {
     inputRef.current = node;
   }, []);
   const [error, setError] = useState<string | null>(null);
+  // The limit belongs to this account, even after closing or editing the draft.
+  // Expiry only enables another deliberate send, never an automatic replay.
+  const [retryAt, setRetryAt] = useState<number | null>(null);
+  useEffect(() => {
+    if (retryAt === null) return;
+    const timer = window.setTimeout(
+      () => setRetryAt(null),
+      retryAt - Date.now()
+    );
+    return () => window.clearTimeout(timer);
+  }, [retryAt]);
   const [activeAttemptId, setActiveAttemptId] = useState<string | null>(null);
   // Independent channels cannot unlock another channel's unfinished evidence.
   const [preparing, setPreparing] = useState({
@@ -250,6 +267,7 @@ export function ProductFeedbackProvider({ children }: { children: ReactNode }) {
       const account = session?.user?.id ?? null;
       if (accountRef.current !== account || !token) {
         store.reset();
+        setRetryAt(null);
         invalidateReads();
         setOpen(false);
         setPreparing({ capture: false, diagnostics: false, image: false });
@@ -543,7 +561,7 @@ export function ProductFeedbackProvider({ children }: { children: ReactNode }) {
             certainty,
           })
         );
-        store.fail(
+        const retained = store.fail(
           attempt.id,
           failure.failure === 'too-large'
             ? refusalMessage(failure)
@@ -558,6 +576,15 @@ export function ProductFeedbackProvider({ children }: { children: ReactNode }) {
           certainty,
           failure.cause
         );
+        // A late response for a signed-out account cannot pause its successor.
+        if (
+          retained &&
+          isCompatibleServiceProblemError(cause) &&
+          cause.status === 429 &&
+          cause.retryAfterSeconds !== null
+        ) {
+          setRetryAt(Date.now() + cause.retryAfterSeconds * 1000);
+        }
       }
     },
     [store, upload]
@@ -581,7 +608,13 @@ export function ProductFeedbackProvider({ children }: { children: ReactNode }) {
     [store]
   );
   const send = useCallback(() => {
-    if (!open || preparing.capture || preparing.image || !tokenRef.current)
+    if (
+      retryAt !== null ||
+      !open ||
+      preparing.capture ||
+      preparing.image ||
+      !tokenRef.current
+    )
       return;
     const current = store.getSnapshot().drafts.composer;
     if (!current.message.trim()) {
@@ -634,16 +667,17 @@ export function ProductFeedbackProvider({ children }: { children: ReactNode }) {
     }
     setActiveAttemptId(attempt.id);
     void executeAttempt(attempt);
-  }, [open, preparing, store, executeAttempt, invalidateReads]);
+  }, [open, preparing, store, executeAttempt, invalidateReads, retryAt]);
   const retry = useCallback(
     (id: string) => {
       // No account check here: a retry with nobody signed in fails as
       // `signed-out`, which tells the user to sign in and is recorded, where
       // returning early left the button doing nothing (BUG-356).
+      if (retryAt !== null) return;
       const attempt = store.retry(id);
       if (attempt) void executeAttempt(attempt);
     },
-    [store, executeAttempt]
+    [store, executeAttempt, retryAt]
   );
   const editAttempt = useCallback(
     (attempt: FeedbackAttempt) => {
@@ -883,7 +917,12 @@ export function ProductFeedbackProvider({ children }: { children: ReactNode }) {
             error={error}
             busy={preparing.capture || preparing.image}
             diagnosticsPreparing={preparing.diagnostics}
-            sendDisabled={pending || cannotRetryCurrent}
+            rateLimitNotice={
+              retryAt === null
+                ? null
+                : `${FEEDBACK_LIMIT} Try again after ${new Date(retryAt).toLocaleString()}.`
+            }
+            sendDisabled={pending || cannotRetryCurrent || retryAt !== null}
             onImageFiles={files => void imageFiles(files)}
             onCaptureImage={
               captureAvailable ? () => void captureImage() : undefined

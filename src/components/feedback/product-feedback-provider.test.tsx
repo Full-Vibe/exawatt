@@ -1567,6 +1567,82 @@ describe('feedback delivery is recorded and bounded', () => {
     }
   );
 
+  it('holds a rate-limited report until Retry-After, then retries only on request with the same key', async () => {
+    const recordDelivery = installRecorder();
+    const refusal = feedbackProblem(429, true);
+    refusal.headers.set('Retry-After', '3600');
+    const fetchSpy = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(refusal)
+      .mockResolvedValueOnce(feedbackResponse());
+    vi.stubGlobal('fetch', fetchSpy);
+    await renderSignedIn();
+    await act(async () => feedback!.openFeedback());
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    await sendFeedback();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    const retry = receiptRegion().querySelector<HTMLButtonElement>(
+      '[data-feedback-action="retry"]'
+    )!;
+    expect(retry).toBeDisabled();
+    expect(receiptRegion().textContent).toContain(
+      new Date(Date.now() + 3_600_000).toLocaleString()
+    );
+    expect(receiptRegion()).not.toHaveTextContent('Feedback operation refused');
+    expect(recordDelivery).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: 429,
+        retryable: true,
+        certainty: 'not_accepted',
+      })
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_599_999);
+    });
+    expect(retry).toBeDisabled();
+    fireEvent.click(retry);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(retry).toBeEnabled();
+    expect(fetchSpy).toHaveBeenCalledOnce();
+    await act(async () => {
+      fireEvent.click(retry);
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(sentBody(fetchSpy, 1)).toEqual(sentBody(fetchSpy));
+  });
+
+  it('keeps the account delay when editing the refused draft', async () => {
+    installRecorder();
+    const refusal = feedbackProblem(429, true);
+    refusal.headers.set('Retry-After', '17');
+    const fetchSpy = vi.fn<typeof fetch>().mockResolvedValueOnce(refusal);
+    vi.stubGlobal('fetch', fetchSpy);
+    await renderSignedIn();
+    await act(async () => feedback!.openFeedback());
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    await sendFeedback();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    fireEvent.click(
+      receiptRegion().querySelector('[data-feedback-action="edit"]')!
+    );
+    await sendFeedback('Edited report');
+    const send = document.querySelector('[data-feedback-action="send"]');
+    expect(send).toBeDisabled();
+    expect(fetchSpy).toHaveBeenCalledOnce();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(17_000);
+    });
+    expect(send).toBeEnabled();
+    expect(fetchSpy).toHaveBeenCalledOnce();
+  });
+
   it('records a 503 problem with its status and code, and leaves the service prose out', async () => {
     const recordDelivery = installRecorder();
     vi.stubGlobal(
