@@ -357,13 +357,16 @@ export class ConnectedSourceRuntime {
    * server the operator has not already paired with.
    */
   async connect(sourceId: string): Promise<ConnectSourceResult> {
-    return this.connectSource(sourceId, 'operator');
+    return this.connectSource({ mode: 'operator', sourceId });
   }
 
   private async connectSource(
-    sourceId: string,
-    mode: 'operator' | 'resume'
+    request:
+      | { mode: 'operator'; sourceId: string }
+      | { mode: 'resume'; record: ConnectedSourceRecord }
   ): Promise<ConnectSourceResult> {
+    const sourceId =
+      request.mode === 'operator' ? request.sourceId : request.record.id;
     if (this.disposed) {
       return {
         ok: false,
@@ -373,7 +376,12 @@ export class ConnectedSourceRuntime {
         message: 'Exawatt is shutting down.',
       };
     }
-    const record = this.deps.store.get(sourceId);
+    // Resume uses the exact registry entry that authorized it. A second
+    // read here could fail after the one-time resume has already started.
+    const record =
+      request.mode === 'operator'
+        ? this.deps.store.get(sourceId)
+        : request.record;
     if (!record) {
       return {
         ok: false,
@@ -385,7 +393,7 @@ export class ConnectedSourceRuntime {
     }
 
     const entry = this.ensureSession(record);
-    const result = await entry.session.connect(mode);
+    const result = await entry.session.connect(request.mode);
     if (this.disposed) {
       return {
         ok: false,
@@ -454,21 +462,31 @@ export class ConnectedSourceRuntime {
    * for it. A saved source without one is left alone, because reaching that
    * server would be Exawatt's decision rather than the operator's.
    *
-   * Idempotent, and one source failing never blocks another.
+   * Status and roster IPC start this without awaiting the Gateways. Keep
+   * registry errors synchronous so the requesting surface gets the error
+   * instead of an empty roster, and its next read can try again.
    */
-  async observeSavedSources(): Promise<void> {
-    if (this.disposed || this.resumeStarted) return;
+  observeSavedSources(): Promise<void> {
+    if (this.disposed || this.resumeStarted) return Promise.resolve();
+    let records: ConnectedSourceRecord[];
+    try {
+      records = this.deps.store
+        .list()
+        .filter(record => record.hasDeviceCredential);
+    } catch (error) {
+      this.deps.recordDiagnostic?.('connected-sources.resume-failed', {
+        stage: 'registry',
+      });
+      throw error;
+    }
     this.resumeStarted = true;
-    const records = this.deps.store
-      .list()
-      .filter(record => record.hasDeviceCredential);
-    await Promise.allSettled(
+    return Promise.allSettled(
       records.map(record =>
-        this.connectSource(record.id, 'resume').catch(() => {
+        this.connectSource({ mode: 'resume', record }).catch(() => {
           this.deps.recordDiagnostic?.('connected-sources.resume-failed', {});
         })
       )
-    );
+    ).then(() => undefined);
   }
 
   /**

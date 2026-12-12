@@ -476,15 +476,16 @@ interface Harness {
 
 function harness(
   scripts: Record<string, SessionScript>,
-  records = Object.keys(scripts).map(id => record(id))
+  records = Object.keys(scripts).map(id => record(id)),
+  list = () => records
 ): Harness {
   const plans = new MemoryPlanStore();
   const sessions = new Map<string, FakeSession>();
   const diagnostics: { event: string; fields: Record<string, unknown> }[] = [];
   const runtime = new ConnectedSourceRuntime({
     store: {
-      list: () => records,
-      get: (id: string) => records.find(entry => entry.id === id) ?? null,
+      list,
+      get: (id: string) => list().find(entry => entry.id === id) ?? null,
     },
     plans,
     createSession: (source, context) => {
@@ -678,6 +679,35 @@ describe('ConnectedSourceRuntime — one source failing', () => {
     // Idempotent: a second surface asking does not re-reach anyone.
     await runtime.observeSavedSources();
     expect(sessions.get('beta')?.connectCalls).toBe(1);
+  });
+
+  it('reports an unreadable registry to the requesting surface and resumes on the next read', async () => {
+    const records = [record('alpha')];
+    const error = new Error('unreadable private registry path');
+    const list = vi
+      .fn(() => records)
+      .mockImplementationOnce(() => {
+        throw error;
+      });
+    const { runtime, sessions, diagnostics } = harness(
+      { alpha: { snapshots: [snapshot('alpha', [])] } },
+      records,
+      list
+    );
+
+    // The roster IPC starts observation without waiting on any Gateway.
+    expect(() => runtime.observeSavedSources()).toThrow(error);
+    expect(sessions.size).toBe(0);
+    expect(diagnostics).toEqual([
+      {
+        event: 'connected-sources.resume-failed',
+        fields: { stage: 'registry' },
+      },
+    ]);
+    await runtime.observeSavedSources();
+    await runtime.observeSavedSources();
+    expect(sessions.get('alpha')?.connectCalls).toBe(1);
+    expect(list).toHaveBeenCalledTimes(2);
   });
 
   it('constructs no session until an operator act asks for one', () => {
