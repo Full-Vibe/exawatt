@@ -20,7 +20,8 @@ interface TerminalInputOrder {
 }
 
 export function createTerminalInputOrder(
-  write: (data: string, operatorEngaged: boolean) => void
+  write: (data: string, operatorEngaged: boolean) => void,
+  attached?: Promise<void>
 ): TerminalInputOrder {
   let line: Promise<void> = Promise.resolve();
   let waiting = 0;
@@ -34,6 +35,9 @@ export function createTerminalInputOrder(
         waiting -= 1;
       });
   };
+  // Replay is the first turn in the same line as keyboard and paste input.
+  // The pane releases it on attachment or disposal.
+  if (attached) enqueue(() => attached);
   return {
     send(data, operatorEngaged) {
       if (inserting || waiting === 0) write(data, operatorEngaged);

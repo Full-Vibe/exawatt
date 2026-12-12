@@ -368,14 +368,32 @@ export function TerminalPane({
       const onTerminalPointerDown = () => markOperatorInput();
       // Everything xterm sends to the PTY goes through one line, so keys
       // pressed while a paste reads the clipboard follow the paste.
+      // Focus and Paste are available during snapshot retries. Listen now
+      // and let the bounded replay release their input in its original order.
+      let releaseInput!: () => void;
+      const attached = new Promise<void>(resolve => {
+        releaseInput = resolve;
+      });
+      cleanup.push(releaseInput);
       const input = createTerminalInputOrder((data, operatorEngaged) => {
-        if (disposed) return;
+        if (controller.signal.aborted) return;
         void callBridge('pty.write', () =>
           api.write(sessionId, data, operatorEngaged)
         ).then(result => {
           if (!disposed && result.status !== 'answered')
             setNotice('Check the terminal before sending that input again.');
         });
+      }, attached);
+      const typed = term.onData(data => {
+        const operatorEngaged = operatorInputPending;
+        operatorInputPending = false;
+        if (operatorInputTimer) clearTimeout(operatorInputTimer);
+        operatorInputTimer = null;
+        input.send(data, operatorEngaged);
+      });
+      cleanup.push(() => typed.dispose());
+      cleanup.push(() => {
+        if (operatorInputTimer) clearTimeout(operatorInputTimer);
       });
       // paste is ONE verb with ONE implementation (D28): ⌘V, Edit ▸ Paste and
       // the menu's Paste all read the clipboard in main, which turns copied
@@ -397,7 +415,7 @@ export function TerminalPane({
             return '';
           },
           text => {
-            if (disposed) return;
+            if (controller.signal.aborted) return;
             markOperatorInput();
             term.paste(terminalPasteText(text));
           }
@@ -540,6 +558,7 @@ export function TerminalPane({
         setFailedSession(sessionId);
         return;
       }
+      releaseInput();
       syncSize();
       if (activeRef.current) term.focus();
       // Late re-sync for TUIs that were mid-init when a resize landed
@@ -562,19 +581,6 @@ export function TerminalPane({
       }, 1500);
       cleanup.push(() => clearTimeout(resync));
 
-      // the exit marker arrives through the data stream (the session manager
-      // appends it to the buffer too, so replays after a fast death show it)
-      const typed = term.onData(data => {
-        const operatorEngaged = operatorInputPending;
-        operatorInputPending = false;
-        if (operatorInputTimer) clearTimeout(operatorInputTimer);
-        operatorInputTimer = null;
-        input.send(data, operatorEngaged);
-      });
-      cleanup.push(() => typed.dispose());
-      cleanup.push(() => {
-        if (operatorInputTimer) clearTimeout(operatorInputTimer);
-      });
       cleanup.push(
         observeTerminalGeometry({
           measure: el,

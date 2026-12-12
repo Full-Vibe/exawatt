@@ -456,6 +456,38 @@ describe('terminal recovery', () => {
     expect(xterm.state.terminals.at(-1)?.writes).toEqual(['live history']);
   });
 
+  it('keeps input in order through a delayed terminal attachment', async () => {
+    const pty = window.electron!.pty;
+    vi.mocked(pty.bufferSnapshot).mockImplementationOnce(
+      unansweredBridgeCall('pty:buffer-snapshot', 50)
+    );
+    vi.mocked(pty.clipboardRead).mockResolvedValue({
+      kind: 'text',
+      text: 'pasted',
+    });
+    vi.useFakeTimers();
+    render(pane);
+    await act(async () => {
+      await vi.dynamicImportSettled();
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    const term = xterm.state.terminals[0];
+    expect(term.writes).toEqual([]);
+    for (const listener of term.dataListeners) listener('a');
+    term.keyHandler!(new KeyboardEvent('keydown', { key: 'v', metaKey: true }));
+    for (const listener of term.dataListeners) listener('b');
+    expect(pty.write).not.toHaveBeenCalled();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(term.writes.length).toBeGreaterThan(0);
+    expect(vi.mocked(pty.write).mock.calls.map(([, key]) => key)).toEqual([
+      'a',
+      'pasted',
+      'b',
+    ]);
+  });
+
   it('lets queued keys through in order after an unanswered paste', async () => {
     const pty = window.electron!.pty;
     render(pane);
