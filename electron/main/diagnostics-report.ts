@@ -3,6 +3,7 @@ import path from 'path';
 import {
   anonymizeHomePath,
   redactDiagnosticValue,
+  redactDiagnosticText,
 } from './diagnostics-redaction';
 import { pseudonymizeValue } from './diagnostics-pseudonyms';
 import type {
@@ -69,7 +70,12 @@ export interface DiagnosticsReportInput {
    * built). It answers null for a healthy log. Until it is wired, a report
    * says nothing about write health, which is what it said before.
    */
-  logWriteHealth?: (filePath: string) => Record<string, unknown> | null;
+  logWriteHealth?: (filePath: string) => {
+    failingSince: string | null;
+    error: string | null;
+    lost: number;
+    unwritten: readonly string[];
+  } | null;
 }
 
 /**
@@ -143,7 +149,8 @@ function tailLog(
   name: string,
   file: string,
   readLog: (filePath: string) => DiagnosticsLogRead,
-  pseudonymKey: Buffer | null
+  pseudonymKey: Buffer | null,
+  health: ReturnType<NonNullable<DiagnosticsReportInput['logWriteHealth']>>
 ): DiagnosticsLogTail {
   const current = readLog(file);
   const newest =
@@ -164,33 +171,50 @@ function tailLog(
       : previous.status === 'unreadable'
         ? previous.code
         : undefined;
-  if (
-    current.status === 'absent' &&
-    previous.status === 'absent' &&
-    unreadable === undefined
-  ) {
-    return { name, present: false, lines: [] };
-  }
-  const complete = [...older.rows, ...newest.rows];
+  // Only known fields cross this boundary. A recorder may also carry its
+  // absolute path. Buffered records use the same redaction, pseudonyms,
+  // per-line and total limits as the two on-disk generations.
+  const failure = health?.failingSince ? health : null;
+  const buffered = failure?.unwritten ?? [];
+  const complete = [...older.rows, ...newest.rows, ...buffered];
   const selected = complete.slice(-TAIL_LINES);
   // Redacting on read as well as on write is not belt-and-braces: a user
   // upgrading into F5.1 still has pre-existing `auth.jsonl` and
   // `summarizer.jsonl` lines that the old writer never sanitized, and those
   // are exactly the lines a first diagnostics report would pick up.
-  const lines = selected.map(line => {
+  const lines = selected.map((line, index) => {
     let redacted: unknown;
     try {
       redacted = redactDiagnosticValue(JSON.parse(line));
     } catch {
-      redacted = { unparsed: anonymizeHomePath(line).slice(0, 400) };
+      redacted = { unparsed: redactDiagnosticText(line, 400) };
     }
     // Every line, old or new and from every log: the pseudonym is applied
     // where the id leaves the machine, not where it was written.
-    return pseudonymizeValue(redacted, pseudonymKey);
+    const safe = pseudonymizeValue(redacted, pseudonymKey);
+    const record =
+      index >= selected.length - buffered.length
+        ? { unwritten: true, record: safe }
+        : safe;
+    // Never cut a serialized field in the middle of a key or a secret.
+    if (Buffer.byteLength(JSON.stringify(record)) > 4096) {
+      return { omitted: 'oversized line' };
+    }
+    return record;
   });
   return {
     name,
-    present: true,
+    present: current.status !== 'absent' || previous.status !== 'absent',
+    ...(failure
+      ? {
+          writeHealth: {
+            failingSince: failure.failingSince,
+            error: failure.error,
+            lost: failure.lost,
+            unwritten: buffered.length,
+          },
+        }
+      : {}),
     ...(unreadable === undefined ? {} : { unreadable }),
     lines,
     ...(selected.length < complete.length || newest.cut || older.cut
@@ -239,19 +263,13 @@ export function buildDiagnosticsReport(
     },
     logs: LOG_NAMES.map(name => {
       const file = path.join(input.logDirectory, name);
-      const tail = tailLog(name, file, readLog, input.pseudonymKey);
-      // A log whose writes are failing is missing its newest lines: the tail
-      // says so beside whatever did reach disk.
-      const failing = input.logWriteHealth?.(file) ?? null;
-      return failing === null
-        ? tail
-        : {
-            ...tail,
-            writeHealth: redactDiagnosticValue(failing) as Record<
-              string,
-              unknown
-            >,
-          };
+      return tailLog(
+        name,
+        file,
+        readLog,
+        input.pseudonymKey,
+        input.logWriteHealth?.(file) ?? null
+      );
     }),
   };
 
@@ -267,35 +285,25 @@ function enforceByteCeiling(report: DiagnosticsReport): DiagnosticsReport {
   const size = () => Buffer.byteLength(JSON.stringify(report), 'utf8');
   if (size() <= MAX_REPORT_BYTES) return report;
 
-  // Trim the largest log first so one noisy subsystem cannot crowd out the
-  // others; stop when every log is down to a single line.
+  // Include the explanation itself in the budget. Prefer to retain every
+  // log's newest line, even if a single subsystem has been very noisy.
   let dropped = 0;
-  let guard = 0;
-  while (size() > MAX_REPORT_BYTES && guard < 10_000) {
-    guard += 1;
-    const widest = report.logs.reduce<DiagnosticsLogTail | null>(
-      (worst, log) =>
-        log.lines.length > (worst?.lines.length ?? 1) ? log : worst,
-      null
+  while (size() > MAX_REPORT_BYTES) {
+    const widest = report.logs.reduce((a, b) =>
+      b.lines.length > a.lines.length ? b : a
     );
-    if (!widest || widest.lines.length <= 1) break;
+    if (!widest.lines.length) {
+      // A pathological updater error can itself exceed the entire intake.
+      report.update = null;
+      report.notes = ['Omitted oversized update details and log lines.'];
+      break;
+    }
     widest.lines.shift();
     widest.truncated = true;
     dropped += 1;
+    report.notes = [
+      `Dropped ${dropped} older log line(s) to keep the report under ${MAX_REPORT_BYTES} bytes.`,
+    ];
   }
-  const notes: string[] = [];
-  if (dropped > 0) {
-    notes.push(
-      `Dropped ${dropped} older log line(s) to keep the report under ${MAX_REPORT_BYTES} bytes.`
-    );
-  }
-  // Say so rather than shipping a quietly oversized bundle the intake may
-  // reject: a report that cannot explain itself is the bug this feature fixes.
-  if (size() > MAX_REPORT_BYTES) {
-    notes.push(
-      `Report is still over ${MAX_REPORT_BYTES} bytes with every log at one line.`
-    );
-  }
-  if (notes.length > 0) report.notes = notes;
   return report;
 }

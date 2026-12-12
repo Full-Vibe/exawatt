@@ -171,6 +171,7 @@ describe('createDiagnosticsReports', () => {
     packaged: true,
     installPath: '/Applications/Exawatt.app',
     logDirectory: path.join(downloads, 'no-logs'),
+    pseudonymKey: null,
     updateStatus: null,
     liveSessions: 2,
     locale: 'en-US',
@@ -180,6 +181,7 @@ describe('createDiagnosticsReports', () => {
     const shown: string[] = [];
     const reports = createDiagnosticsReports({
       input,
+      record: vi.fn(),
       downloadsPath: () => downloads,
       showItemInFolder: file => shown.push(file),
     });
@@ -196,12 +198,21 @@ describe('createDiagnosticsReports', () => {
   });
 
   it('reports a save it could not make instead of throwing', async () => {
+    const record = vi.fn();
     const reports = createDiagnosticsReports({
       input,
+      record,
       downloadsPath: () => path.join(downloads, 'missing', 'dir'),
       showItemInFolder: () => {},
     });
-    expect(await reports.save(true)).toEqual({ ok: false, filePath: null });
+    expect(await reports.save(true)).toEqual({
+      ok: false,
+      filePath: null,
+      reason: 'ENOENT',
+    });
+    expect(record).toHaveBeenCalledWith('diagnostics-report.save-failed', {
+      reason: 'ENOENT',
+    });
   });
 });
 

@@ -187,7 +187,12 @@ describe('buildDiagnosticsReport', () => {
         readLog: logReader({ 'main.jsonl': '{"event":"last"}\n' }),
         logWriteHealth: file =>
           file.endsWith('main.jsonl')
-            ? { failingSince: '2026-12-09T10:00:00.000Z', error: 'ENOSPC' }
+            ? {
+                failingSince: '2026-12-09T10:00:00.000Z',
+                error: 'ENOSPC',
+                lost: 2,
+                unwritten: [],
+              }
             : null,
       })
     );
@@ -196,9 +201,57 @@ describe('buildDiagnosticsReport', () => {
     expect(main?.writeHealth).toEqual({
       failingSince: '2026-12-09T10:00:00.000Z',
       error: 'ENOSPC',
+      lost: 2,
+      unwritten: 0,
     });
     const auth = report.logs.find(log => log.name === 'auth.jsonl');
     expect(auth && 'writeHealth' in auth).toBe(false);
+  });
+
+  it('keeps buffered records bounded and scrubbed even without a file', () => {
+    const source = 'source-' + 'a'.repeat(24);
+    const buffered = Array.from({ length: 100 }, (_, index) =>
+      JSON.stringify({
+        index,
+        source,
+        detail: 'notes '.repeat(300),
+        home: os.homedir(),
+      })
+    );
+    buffered.push(
+      'Authorization: Bearer private-token',
+      JSON.stringify({ huge: Array(10).fill('notes '.repeat(300)) })
+    );
+    const report = buildDiagnosticsReport(
+      input({
+        updateStatus: null,
+        logWriteHealth: logPath => ({
+          logPath,
+          failingSince: '2026-12-09T10:00:00.000Z',
+          lost: 3,
+          error: 'ENOSPC',
+          unwritten: buffered,
+        }),
+      })
+    );
+    const serialized = JSON.stringify(report);
+    expect(serialized).not.toContain('logPath');
+    expect(serialized).not.toContain(os.homedir());
+    expect(serialized).not.toContain('private-token');
+    expect(serialized).not.toContain(source);
+    expect(serialized).toContain('source~');
+    expect(Buffer.byteLength(serialized)).toBeLessThanOrEqual(MAX_REPORT_BYTES);
+    for (const tail of report.logs) {
+      expect(tail.present).toBe(false);
+      expect(tail.writeHealth).toMatchObject({
+        lost: 3,
+        unwritten: buffered.length,
+      });
+      expect(tail.lines).toContainEqual({ omitted: 'oversized line' });
+      expect(
+        tail.lines.some(line => JSON.stringify(line).includes('REDACTED'))
+      ).toBe(true);
+    }
   });
 
   it('anonymizes the home directory out of the install path', () => {
