@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { recordOperatorStatsSyncEvent } from './operator-stats-ipc';
 import { readJsonFile } from './atomic-json-file';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -182,6 +183,40 @@ describe('appearance settings persistence', () => {
 
   // BUG-164: the cursor lets a sync resume where it stopped; the failure
   // record lets a relaunch say publishing stopped instead of looking idle.
+  it.each(['session', 'identity'])(
+    'persists %s network errors through the real IPC parser',
+    detail => {
+      const record = vi.fn();
+      setOperatorAutoPublish(true);
+      recordOperatorStatsSyncEvent(
+        {
+          kind: 'failed',
+          at: new Date().toISOString(),
+          failure: 'account',
+          retryable: true,
+          status: 0,
+          code: null,
+          detail,
+        },
+        record
+      );
+      const event = expect.objectContaining({
+        failure: 'account',
+        status: null,
+        detail,
+      });
+      expect(loadSettings().operatorProfile?.lastFailure).toMatchObject({
+        failure: 'account',
+        retryable: true,
+      });
+      expect(record).toHaveBeenCalledExactlyOnceWith(
+        'operator-stats.sync-failed',
+        event
+      );
+    }
+  );
+
+
   it('moves the publication cursor on success and remembers failure until then', () => {
     setOperatorAutoPublish(true, () => Date.parse('2026-08-03T18:00:00.000Z'));
     recordOperatorStatsSync({

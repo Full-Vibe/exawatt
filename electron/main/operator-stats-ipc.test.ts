@@ -193,35 +193,4 @@ describe('Operator stats sync record', () => {
       expect(fields.detail).toBeNull();
     }
   });
-
-  it.each(['session', 'identity'])(
-    'persists %s network errors through the real IPC parser',
-    detail => {
-      const record = vi.fn();
-      const persist = vi.fn(() => ({}));
-      recordOperatorStatsSyncEvent(
-        {
-          kind: 'failed',
-          at: SINCE,
-          failure: 'account',
-          retryable: true,
-          status: 0,
-          code: null,
-          detail,
-        },
-        record,
-        persist
-      );
-      const event = expect.objectContaining({
-        failure: 'account',
-        status: null,
-        detail,
-      });
-      expect(persist).toHaveBeenCalledExactlyOnceWith(event);
-      expect(record).toHaveBeenCalledExactlyOnceWith(
-        'operator-stats.sync-failed',
-        event
-      );
-    }
-  );
 });

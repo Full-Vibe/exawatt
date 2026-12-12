@@ -164,7 +164,7 @@ export function recordOperatorStatsSyncEvent(
       fields:
         raw && typeof raw === 'object' && !Array.isArray(raw)
           ? ['kind', 'at', 'coverage', 'failure', 'status'].filter(key =>
-              Object.hasOwn(raw, key)
+              Object.prototype.hasOwnProperty.call(raw, key)
             )
           : typeof raw,
     });

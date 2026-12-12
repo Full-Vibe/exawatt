@@ -33,7 +33,7 @@ export function recordFeedbackDelivery(
       fields:
         raw && typeof raw === 'object' && !Array.isArray(raw)
           ? ['outcome', 'stage', 'failure', 'status'].filter(key =>
-              Object.hasOwn(raw, key)
+              Object.prototype.hasOwnProperty.call(raw, key)
             )
           : typeof raw,
     });
