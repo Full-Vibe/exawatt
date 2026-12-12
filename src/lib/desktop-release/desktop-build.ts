@@ -10,6 +10,7 @@
 
 import type { DistributionContractV2 } from '@exawatt/core/distribution';
 import { resolvedDistribution } from '@/lib/distribution/resolved';
+import { recordServerFailure } from '@/lib/server/server-log';
 
 export interface DesktopBuild {
   version: string;
@@ -84,10 +85,24 @@ export type DesktopBuildRead =
   | { status: 'unreadable'; reason: string }
   | { status: 'published'; build: DesktopBuild };
 
+/**
+ * How long a read of the feed is served before it is read again. A new
+ * release shows on `/download` within this long of the feed advancing.
+ */
+export const DESKTOP_FEED_REVALIDATE_SECONDS = 60;
+
+/**
+ * Reads go through Next's data cache by default. `/download`, the artifact
+ * redirect and the changelog check in `src/proxy.ts` each used to read the
+ * feed afresh on every request, behind an 8 s timeout: a slow bucket slowed
+ * every visitor, and a failing one took the download offer away. Next keeps
+ * the last good answer while a refresh fails, and only a read with nothing
+ * stored behind it is `unreadable` (BUG-363).
+ */
 export async function readDesktopBuild(
   distribution: DistributionContractV2 = resolvedDistribution(),
   fetchImpl: typeof fetch = fetch,
-  init: RequestInit = { cache: 'no-store' }
+  init: RequestInit = { next: { revalidate: DESKTOP_FEED_REVALIDATE_SECONDS } }
 ): Promise<DesktopBuildRead> {
   const feedUrl = distribution.updates?.feedUrl;
   if (!feedUrl) return { status: 'unconfigured' };
@@ -97,13 +112,16 @@ export async function readDesktopBuild(
       signal: AbortSignal.timeout(8_000),
     });
     if (!response.ok) {
+      recordServerFailure('desktop-feed.unreadable', { status: response.status });
       return { status: 'unreadable', reason: `HTTP ${response.status}` };
     }
     const build = parseLatestMacFeed(await response.text(), feedUrl);
+    if (!build) recordServerFailure('desktop-feed.names-no-dmg', null);
     return build
       ? { status: 'published', build }
       : { status: 'unreadable', reason: 'latest-mac.yml names no DMG' };
   } catch (error) {
+    recordServerFailure('desktop-feed.unreadable', error);
     return {
       status: 'unreadable',
       reason: error instanceof Error ? error.message : String(error),
