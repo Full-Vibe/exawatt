@@ -126,10 +126,11 @@ export function useRecentlyClosed({
         return 'Reconnect to the desktop app before closing this tab.';
       if (
         operations.isBusy(tabId) ||
-        // A pending launch can be closed between attempts. Once a retry
-        // owns the start, an optimistic close could be rolled back before
-        // its answer, leaving no trace that Shell input was cancelled.
-        (tab.unconfirmedStart && operations.isStarting(tab.durableSessionId)) ||
+        // A start push can promote the tab before a retry answers. Keep
+        // its close blocked through both phases so an optimistic rollback
+        // cannot hide cancellation from the outstanding Shell command.
+        (tab.lifecycle !== 'draft' &&
+          operations.isStarting(tab.durableSessionId)) ||
         (tab.resumeState === 'resuming' && !tab.unconfirmedStart)
       )
         return 'A Session is still changing. Try closing it again when it finishes.';

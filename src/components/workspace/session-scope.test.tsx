@@ -868,18 +868,24 @@ describe('recovering workspace operations (BUG-361)', () => {
             release = () => resolve({ ok: true, session: started });
           })
       );
-      let retry!: Promise<boolean>;
-      await act(async () => {
-        retry = ask();
-        expect(view.result.current.closeBlocked(tabId)).toBeTruthy();
-        expect(
-          await view.result.current.closeTab(tabId, { force: true })
-        ).toMatchObject({ kind: 'noop', reason: expect.any(String) });
+      const retry = ask();
+      const refuseClose = () =>
+        act(async () => {
+          expect(view.result.current.closeBlocked(tabId)).toBeTruthy();
+          expect(
+            await view.result.current.closeTab(tabId, { force: true })
+          ).toMatchObject({ kind: 'noop', reason: expect.any(String) });
+        });
+      await refuseClose();
+      act(() => emit('start', started));
+      expect(view.result.current.projects[0].tabs[1]).toMatchObject({
+        sessionId: started.id,
       });
+      pty.list.mockResolvedValue([started]);
+      await refuseClose();
       expect(pty.closeSession).not.toHaveBeenCalled();
       expect(pty.write).not.toHaveBeenCalled();
       await act(async () => {
-        emit('start', started);
         release();
         expect(await retry).toBe(true);
       });
