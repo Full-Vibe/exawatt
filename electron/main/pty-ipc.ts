@@ -85,6 +85,7 @@ import { hydrateGoalVisual, retainGoalVisual } from './goal-visual-store';
 import {
   loadSettings,
   readSettings,
+  recoverSettings,
   settingsFile,
   type StoredSettings,
   setKeepAwakePolicy,
@@ -280,6 +281,7 @@ export function registerPtyIPC(
       {
         id: 'settings',
         file: settingsFile,
+        recover: recoverSettings,
         recovered: () => {
           refreshDevicePower();
           applyFeatureSettings();

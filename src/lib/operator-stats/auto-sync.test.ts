@@ -10,6 +10,16 @@
  * `auto-sync.dom.test.ts`, which has a window.
  */
 
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import * as os from 'node:os';
+import { isOperatorAutoPublishEnabled } from '@/lib/hosted-features/contract';
+import {
+  loadSettings,
+  recoverSettings,
+  settingsFile,
+  setOperatorAutoPublish,
+} from '../../../electron/main/settings-store';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Session, UserIdentity } from '@supabase/supabase-js';
 import {
@@ -25,6 +35,9 @@ import {
   type OperatorProfilePublicationState,
   type OperatorStatsSyncDeps,
 } from './auto-sync';
+
+const state = vi.hoisted(() => ({ userData: '' }));
+vi.mock('electron', () => ({ app: { getPath: () => state.userData } }));
 
 const SESSION = {
   access_token: 'header.payload.signature',
@@ -134,6 +147,39 @@ afterEach(() => {
 });
 
 describe('performOperatorStatsSync gates', () => {
+  it.each(['last-good', 'repaired'])(
+    'stays paused after restoring %s settings from before an opt-out',
+    async source => {
+      state.userData = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'publish-recovery-')
+      );
+      try {
+        const consent = setOperatorAutoPublish(true);
+        setOperatorAutoPublish(false);
+        fs.writeFileSync(settingsFile(), '{torn');
+        loadSettings();
+        if (source === 'repaired')
+          fs.writeFileSync(settingsFile(), JSON.stringify(consent));
+        recoverSettings('restore');
+        expect(loadSettings().operatorProfile?.startedAt).toBe(
+          consent.operatorProfile?.startedAt
+        );
+        const deps = buildDeps({
+          isAutoPublishEnabled: async () =>
+            isOperatorAutoPublishEnabled(loadSettings()),
+        });
+        expect((await performOperatorStatsSync(deps)).outcome).toBe('paused');
+        expect(deps.planSpy).not.toHaveBeenCalled();
+        expect(deps.postSpy).not.toHaveBeenCalled();
+        setOperatorAutoPublish(true);
+        expect((await performOperatorStatsSync(deps)).outcome).toBe('synced');
+        expect(deps.postSpy).toHaveBeenCalledOnce();
+      } finally {
+        fs.rmSync(state.userData, { recursive: true, force: true });
+      }
+    }
+  );
+
   it('does nothing at all while the switch is off — no plan, no post, no event', async () => {
     const deps = buildDeps({ isAutoPublishEnabled: async () => false });
 

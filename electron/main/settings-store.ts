@@ -6,6 +6,8 @@ import {
 } from '@exawatt/core/desktop-bridge';
 import {
   keepSupersededCopy,
+  recoverJsonFile,
+  type JsonStoreRecoveryAction,
   readJsonFile,
   updateJsonFileAtomic,
   reportJsonStoreReadFailure,
@@ -783,6 +785,21 @@ function mergeStored(
     stored[key] = record;
   }
   return { stored, superseded };
+}
+
+/**
+ * Restoring a previous generation cannot renew publishing consent (0029).
+ * Pause it before the recovery marker lifts, even on a hand repair. Preserve
+ * the publication history and every other field, including unknown ones.
+ */
+export function recoverSettings(action: JsonStoreRecoveryAction): void {
+  recoverJsonFile(settingsFile(), action, undefined, value => {
+    const profile = (value as { operatorProfile?: { autoPublish?: unknown } })
+      .operatorProfile;
+    if (profile?.autoPublish !== true) return false;
+    profile.autoPublish = false;
+    return true;
+  });
 }
 
 /**

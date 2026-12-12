@@ -584,7 +584,9 @@ export type JsonStoreRecoveryAction = 'restore' | 'fresh';
 export function recoverJsonFile(
   file: string,
   action: JsonStoreRecoveryAction,
-  valid: JsonValidator = jsonObject
+  valid: JsonValidator = jsonObject,
+  /** Mutate the candidate before the marker lifts. Return true to rewrite. */
+  prepareRestore?: (value: unknown) => boolean
 ): void {
   const marker = markerFor(file);
   if (!fs.existsSync(marker))
@@ -596,11 +598,15 @@ export function recoverJsonFile(
     source = candidate.source;
     // The marker outlives this write: a crash in between leaves the store
     // blocked with a valid document in place, and restore can run again.
+    const changed = prepareRestore?.(candidate.value);
     if (source === 'last-good') {
       // A crash between marker creation and quarantine, or a repair that
       // still fails validation, leaves bytes at the active path.
       setAside(file, 'corrupt');
-      replace(file, candidate.text, {});
+      replace(file, changed ? pretty(candidate.value) : candidate.text, {});
+    } else if (changed) {
+      keepSupersededCopy(file);
+      replace(file, pretty(candidate.value), {});
     }
   } else if (action === 'fresh') {
     // A repair attempted since quarantine and the last saved generation are

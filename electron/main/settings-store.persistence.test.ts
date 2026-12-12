@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { readJsonFile, recoverJsonFile } from './atomic-json-file';
+import { readJsonFile } from './atomic-json-file';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const electronState = vi.hoisted(() => ({ userData: '' }));
@@ -14,6 +14,7 @@ import {
   CLASSIC_RECOVERY_ELECTRON_APPEARANCE_PREFERENCES,
   loadSettings,
   readSettings,
+  recoverSettings,
   recordOperatorProfilePublicationState,
   recordOperatorStatsSync,
   setAppearancePreferences,
@@ -249,7 +250,7 @@ describe('appearance settings persistence', () => {
     expect(fs.readFileSync(preserved.recoveryFile, 'utf8')).toBe('{');
 
     // The copy saved before the damage comes back; the damaged bytes stay.
-    recoverJsonFile(file, 'restore');
+    recoverSettings('restore');
     expect(loadSettings()).toEqual({ contextLabels: { hosted: false } });
     expect(setHostedContextLabels(true).contextLabels).toEqual({
       hosted: true,
@@ -266,7 +267,7 @@ describe('appearance settings persistence', () => {
       JSON.stringify({ terminal: { fontSize: 15 }, appearance: classic })
     );
     expect(() => setHostedContextLabels(true)).toThrow(/needs recovery/);
-    recoverJsonFile(file, 'restore');
+    recoverSettings('restore');
     expect(loadSettings()).toEqual({
       terminal: { fontSize: 15 },
       appearance: normalizedClassic,
