@@ -512,6 +512,94 @@ describe('a failed save', () => {
     });
   }
 
+  it('a shutdown flush joins a background write even without new output', async () => {
+    const { value, reopen } = await store();
+    const window = live('owed');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    let started!: () => void;
+    const writing = new Promise<void>(resolve => (started = resolve));
+    let fail!: () => void;
+    const blocked = new Promise<void>(resolve => (fail = resolve));
+    const rename = vi
+      .spyOn(fs.promises, 'rename')
+      .mockImplementationOnce(async () => {
+        started();
+        await blocked;
+        throw diskFull();
+      });
+    const init = vi.spyOn(value, 'initialize');
+    try {
+      value.queue('tab', window, 1);
+      await vi.advanceTimersByTimeAsync(1);
+      await writing;
+      // The directory has already been initialized. Drain the caller's
+      // microtasks with the background rename still outstanding.
+      init.mockResolvedValueOnce(undefined);
+      let settled = false;
+      const shutdown = value.flush().finally(() => {
+        settled = true;
+      });
+      const outcome = shutdown.catch((error: unknown) => error);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      const premature = settled;
+      fail();
+      expect(await outcome).toBeInstanceOf(SessionHistoryFlushError);
+      expect(premature).toBe(false);
+      await value.flush();
+      expect(await reopen().load('tab')).toMatchObject({ text: 'owed' });
+    } finally {
+      fail();
+      init.mockRestore();
+      rename.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('loads the latest queued output after an append fails ahead of the read', async () => {
+    const { value, reopen } = await store(60_000);
+    const window = live('saved');
+    value.queue('tab', window, 1);
+    await value.flush();
+    let started!: () => void;
+    const writing = new Promise<void>(resolve => (started = resolve));
+    let fail!: () => void;
+    const blocked = new Promise<void>(resolve => (fail = resolve));
+    const append = vi
+      .spyOn(fs.promises, 'appendFile')
+      .mockImplementationOnce(async () => {
+        started();
+        await blocked;
+        throw diskFull();
+      });
+    try {
+      window.append(' + owed');
+      value.queue('tab', window, 2);
+      const saving = expect(value.flush()).rejects.toBeInstanceOf(
+        SessionHistoryFlushError
+      );
+      await writing;
+      const loading = value.load('tab');
+      fail();
+      await saving;
+      const loaded = await loading;
+      expect(loaded).toMatchObject({
+        text: 'saved + owed',
+        cursor: window.cursor,
+      });
+      if (loaded.status !== 'ok') throw new Error('Missing queued output');
+      const next = resumed(loaded);
+      next.append(' + resumed');
+      value.queue('tab', next, 3);
+      await value.flush();
+      expect(await reopen().load('tab')).toMatchObject({
+        text: 'saved + owed + resumed',
+      });
+    } finally {
+      fail();
+      append.mockRestore();
+    }
+  });
+
   it('stays queued, so asking again saves it', async () => {
     const { value, recorded } = await store();
     const window = live('saved\n');

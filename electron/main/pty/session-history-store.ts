@@ -164,6 +164,9 @@ interface FailingSave {
  */
 export class SessionHistoryStore {
   private readonly dirty = new Map<string, QueuedSource>();
+  /** The current write owns the dirty entry until commit. Explicit flushes
+   * join it even when no more bytes have arrived since the timer fired. */
+  private readonly saving = new Map<string, Promise<void>>();
   private readonly persisted = new Map<string, PersistedRecord>();
   private readonly journalBytes = new Map<string, number>();
   /** Sessions being deleted. Held only while the deletion runs, so a save
@@ -305,23 +308,30 @@ export class SessionHistoryStore {
     return { bytes, updatedAt, exists: bytes > 0 };
   }
 
+  private queuedRead(id: string): SessionHistoryRead | null {
+    const queued = this.dirty.get(id);
+    return queued
+      ? {
+          status: 'ok',
+          text: queued.source.text(),
+          cursor: queued.source.cursor,
+          updatedAt: queued.updatedAt,
+        }
+      : null;
+  }
+
   async load(id: string): Promise<SessionHistoryRead> {
     this.file(id);
     if (this.deleted.has(id)) return { status: 'absent' };
-    // Output queued and not yet saved is ahead of disk, so it is the answer
-    // (BUG-358: a read inside the flush delay used to lose that tail). A save
-    // already in flight is waited for by `serialize` below.
-    const queued = this.dirty.get(id);
-    if (queued) {
-      return {
-        status: 'ok',
-        text: queued.source.text(),
-        cursor: queued.source.cursor,
-        updatedAt: queued.updatedAt,
-      };
-    }
     return this.serialize(id, async () => {
+      // Look at the queue when the read actually runs. A write ahead of us
+      // may have failed, or a newer window may have been queued meanwhile.
+      if (this.deleted.has(id)) return { status: 'absent' };
+      const pending = this.queuedRead(id);
+      if (pending) return pending;
       const loaded = await this.loadUnlocked(id);
+      const newer = this.queuedRead(id);
+      if (newer) return newer;
       return loaded.status === 'ok'
         ? {
             status: 'ok',
@@ -595,14 +605,16 @@ export class SessionHistoryStore {
     const attempted = new Set<string>();
     const due = (id: string) =>
       !attempted.has(id) &&
-      (everything || (this.failing.get(id)?.retryAt ?? 0) <= Date.now());
+      (everything ||
+        (!this.saving.has(id) &&
+          (this.failing.get(id)?.retryAt ?? 0) <= Date.now()));
     try {
       await this.initialize();
     } catch (error) {
-      for (const [id, entry] of Array.from(this.dirty.entries())) {
+      for (const id of this.dirty.keys()) {
         if (!due(id)) continue;
         attempted.add(id);
-        this.saveFailed(id, entry, error);
+        this.saveFailed(id, error);
         failures.push(error);
       }
     }
@@ -615,14 +627,10 @@ export class SessionHistoryStore {
       await Promise.all(
         batch.map(async ([id, entry]) => {
           attempted.add(id);
-          if (this.dirty.get(id) === entry) this.dirty.delete(id);
           if (this.deleted.has(id)) return;
           try {
-            await this.serialize(id, () => this.persist(id, entry));
-            this.damaged.delete(id);
-            this.saveSucceeded(id);
+            await this.writeQueued(id, entry);
           } catch (error) {
-            this.saveFailed(id, entry, error);
             failures.push(error);
           }
         })
@@ -633,7 +641,9 @@ export class SessionHistoryStore {
       }
     }
     const retryAt = Math.min(
-      ...Array.from(this.dirty.keys(), id => this.failing.get(id)?.retryAt ?? 0)
+      ...Array.from(this.dirty.keys(), id =>
+        this.saving.has(id) ? Infinity : (this.failing.get(id)?.retryAt ?? 0)
+      )
     );
     if (Number.isFinite(retryAt)) {
       this.schedule(Math.max(this.flushDelayMs, retryAt - Date.now()));
@@ -643,10 +653,31 @@ export class SessionHistoryStore {
     }
   }
 
+  /** Only the owner of the write may retire it or count a failure. Do both
+   * inside the Session's serialized operation, before the next reader runs. */
+  private writeQueued(id: string, entry: QueuedSource): Promise<void> {
+    const active = this.saving.get(id);
+    if (active) return active;
+    const writing = this.serialize(id, async () => {
+      try {
+        await this.persist(id, entry);
+        if (this.dirty.get(id) === entry) this.dirty.delete(id);
+        this.damaged.delete(id);
+        this.saveSucceeded(id);
+      } catch (error) {
+        this.saveFailed(id, error);
+        throw error;
+      } finally {
+        this.saving.delete(id);
+      }
+    });
+    this.saving.set(id, writing);
+    return writing;
+  }
+
   /** The output stays queued unless newer output for the Session already is. */
-  private saveFailed(id: string, entry: QueuedSource, error: unknown): void {
+  private saveFailed(id: string, error: unknown): void {
     if (this.deleted.has(id)) return;
-    if (!this.dirty.has(id)) this.dirty.set(id, entry);
     const attempts = (this.failing.get(id)?.attempts ?? 0) + 1;
     const code = sessionFailureCode(error);
     if (this.failing.get(id)?.code !== code) {
