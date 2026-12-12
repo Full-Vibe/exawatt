@@ -1319,6 +1319,16 @@ describe('operator conversation discovery (BUG-117)', () => {
     expect(rows[0].cwd).toBe(nested);
   });
 
+  it('does not cache an unreadable history as an empty list', async () => {
+    const { root, cwd, adapter } = await claudeFixture();
+    const history = path.join(root, encode(cwd));
+    const catalog = new RecentConversationCatalog({ adapters: [adapter] });
+    await fs.promises.symlink(history, history);
+    await expect(catalog.list(cwd)).rejects.toMatchObject({ code: 'ELOOP' });
+    await fs.promises.unlink(history);
+    await expect(catalog.list(cwd)).resolves.toEqual([]);
+  });
+
   it('isolates rotating files and excludes malformed files and sidechain sessions', async () => {
     const { cwd, write, adapter } = await claudeFixture();
     const history = await write(cwd, 'healthy');

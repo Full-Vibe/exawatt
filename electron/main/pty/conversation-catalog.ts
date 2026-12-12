@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { randomUUID } from 'crypto';
 import type { PtyHarness } from './session-manager';
+import { recordStoreDiagnostic, storeErrorCode } from '../atomic-json-file';
 import { listProjectWorktrees } from './project-resolve';
 import {
   recordHostedCallHttpFailure,
@@ -142,17 +143,67 @@ class ProjectDirectoryScope {
   }
 }
 
-async function jsonlFiles(directory: string): Promise<string[]> {
-  let entries: fs.Dirent[];
-  try {
-    entries = await fs.promises.readdir(directory, { withFileTypes: true });
-  } catch {
-    return [];
+class HistoryReadError extends Error {
+  constructor(readonly code: string) {
+    super('Could not read local conversation history.');
   }
+}
+
+/** Keep readable siblings. Only missing paths (including rotating files)
+ *  are an ordinary empty history. Report once per adapter and request. */
+class HistoryScan {
+  private failure: HistoryReadError | undefined;
+
+  private failed(error: unknown): void {
+    const code = storeErrorCode(error);
+    if (code === 'ENOENT' || code === 'ENOTDIR') return;
+    this.failure ??= new HistoryReadError(code);
+  }
+
+  async entries(directory: string): Promise<fs.Dirent[]> {
+    try {
+      return await fs.promises.readdir(directory, { withFileTypes: true });
+    } catch (error) {
+      this.failed(error);
+      return [];
+    }
+  }
+
+  async files(
+    paths: string[]
+  ): Promise<Array<{ file: string; stat: fs.Stats }>> {
+    const settled = await Promise.allSettled(
+      paths.map(async file => ({ file, stat: await fs.promises.stat(file) }))
+    );
+    return settled.flatMap(result => {
+      if (result.status === 'fulfilled') return [result.value];
+      this.failed(result.reason);
+      return [];
+    });
+  }
+
+  complete<T>(rows: T[], onFailure?: (error: Error) => void): T[] {
+    if (this.failure) {
+      if (onFailure) onFailure(this.failure);
+      else if (!rows.length) throw this.failure;
+      else
+        recordStoreDiagnostic('conversation-catalog.partial', {
+          code: this.failure.code,
+        });
+    }
+    return rows;
+  }
+}
+
+async function jsonlFiles(
+  directory: string,
+  scan: HistoryScan
+): Promise<string[]> {
+  const entries = await scan.entries(directory);
   const nested = await Promise.all(
     entries.map(entry => {
       const entryPath = path.join(directory, entry.name);
-      if (entry.isDirectory()) return jsonlFiles(entryPath);
+      if (entry.isDirectory()) return jsonlFiles(entryPath, scan);
       return Promise.resolve(entry.name.endsWith('.jsonl') ? [entryPath] : []);
     })
   );
@@ -165,18 +216,10 @@ async function recentFiles(directory: string): Promise<
     stat: fs.Stats;
   }>
 > {
-  const files = await jsonlFiles(directory);
-  const settled = await Promise.allSettled(
-    files.map(async file => ({ file, stat: await fs.promises.stat(file) }))
-  );
-  return settled
-    .filter(
-      (
-        item
-      ): item is PromiseFulfilledResult<{ file: string; stat: fs.Stats }> =>
-        item.status === 'fulfilled'
-    )
-    .map(item => item.value)
+  const scan = new HistoryScan();
+  const files = await jsonlFiles(directory, scan);
+  return scan
+    .complete(await scan.files(files))
     .sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs)
     .slice(0, MAX_LEGACY_METADATA_FILES);
 }
@@ -708,24 +751,19 @@ export class ClaudeConversationAdapter implements ConversationCatalogAdapter {
         item.launchDirectory,
       ])
     );
-    try {
-      const prefixes = projectDirectories.map(
-        item => `${path.basename(item.historyDirectory)}-`
-      );
-      for (const entry of await fs.promises.readdir(projectsRoot, {
-        withFileTypes: true,
-      })) {
-        if (
-          entry.isDirectory() &&
-          prefixes.some(prefix => entry.name.startsWith(prefix))
-        ) {
-          const directory = path.join(projectsRoot, entry.name);
-          if (!knownDirectories.has(directory))
-            knownDirectories.set(directory, null);
-        }
+    const scan = new HistoryScan();
+    const prefixes = projectDirectories.map(
+      item => `${path.basename(item.historyDirectory)}-`
+    );
+    for (const entry of await scan.entries(projectsRoot)) {
+      if (
+        entry.isDirectory() &&
+        prefixes.some(prefix => entry.name.startsWith(prefix))
+      ) {
+        const directory = path.join(projectsRoot, entry.name);
+        if (!knownDirectories.has(directory))
+          knownDirectories.set(directory, null);
       }
-    } catch {
-      /* A not-yet-used source has no history directory. */
     }
     const rows = await Promise.all(
       [...knownDirectories.entries()].map(
@@ -737,6 +775,7 @@ export class ClaudeConversationAdapter implements ConversationCatalogAdapter {
             excludedIds
           );
           const transcripts = await this.readTranscripts(
+            scan,
             historyDirectory,
             launchDirectory,
             scope,
@@ -746,8 +785,8 @@ export class ClaudeConversationAdapter implements ConversationCatalogAdapter {
         }
       )
     );
-    return rows
-      .flat()
+    return scan
+      .complete(rows.flat())
       .sort((left, right) => right.updatedAt - left.updatedAt)
       .slice(0, MAX_PROJECT_RESULTS);
   }
@@ -825,6 +864,7 @@ export class ClaudeConversationAdapter implements ConversationCatalogAdapter {
   }
 
   private async readTranscripts(
+    scan: HistoryScan,
     projectDirectory: string,
     sourceDirectory: string | null,
     scope: ProjectDirectoryScope,
@@ -833,15 +873,8 @@ export class ClaudeConversationAdapter implements ConversationCatalogAdapter {
     const defaultLaunchDirectory = sourceDirectory
       ? await scope.launchDirectory(sourceDirectory)
       : null;
-    let entries: fs.Dirent[];
-    try {
-      entries = await fs.promises.readdir(projectDirectory, {
-        withFileTypes: true,
-      });
-    } catch {
-      return [];
-    }
-    const settled = await Promise.allSettled(
+    const entries = await scan.entries(projectDirectory);
+    const files = await scan.files(
       entries
         .filter(
           entry =>
@@ -849,13 +882,7 @@ export class ClaudeConversationAdapter implements ConversationCatalogAdapter {
             entry.name.endsWith('.jsonl') &&
             !indexedIds.has(path.basename(entry.name, '.jsonl'))
         )
-        .map(async entry => {
-          const file = path.join(projectDirectory, entry.name);
-          return { file, stat: await fs.promises.stat(file) };
-        })
-    );
-    const files = settled.flatMap(result =>
-      result.status === 'fulfilled' ? [result.value] : []
+        .map(entry => path.join(projectDirectory, entry.name))
     );
     files.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
     const rows: ConversationDraft[] = [];
@@ -1206,6 +1233,7 @@ export class GrokConversationAdapter implements ConversationCatalogAdapter {
       ProjectDirectoryScope.create(projectDir),
       this.root ?? this.environment().then(grokSessionsRoot),
     ]);
+    const scan = new HistoryScan();
     const directories = new Set<string>();
     for (const root of [projectDir, ...scope.roots]) {
       const encoded = encodeGrokCwdDirname(root);
@@ -1214,14 +1242,14 @@ export class GrokConversationAdapter implements ConversationCatalogAdapter {
     // Long-cwd (slug+hash) directories cannot be derived, only recognized, so
     // the corpus is enumerated once and matched through each directory's own
     // `.cwd` record. Bounded by the same list the derived path uses.
-    for (const entry of await this.longFormDirectories(sessionsRoot)) {
+    for (const entry of await this.longFormDirectories(sessionsRoot, scan)) {
       if (await scope.launchDirectory(entry.cwd)) directories.add(entry.path);
     }
     // Newest first across every directory BEFORE the bound, so a long
     // history never pushes today's session out of the list.
     const candidates: Array<RecentFile & { directory: string }> = [];
     for (const directory of directories) {
-      for (const file of await datedEntries(directory, entry =>
+      for (const file of await historyDates(scan, directory, entry =>
         path.join(entry, GROK_SESSION_FILES.summary)
       )) {
         candidates.push({ ...file, directory });
@@ -1282,20 +1310,16 @@ export class GrokConversationAdapter implements ConversationCatalogAdapter {
         correlationKey: null,
       });
     }
-    return rows.sort(
-      (a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id)
-    );
+    return scan
+      .complete(rows)
+      .sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
   }
 
   private async longFormDirectories(
-    sessionsRoot: string
+    sessionsRoot: string,
+    scan: HistoryScan
   ): Promise<Array<{ path: string; cwd: string }>> {
-    let entries: string[];
-    try {
-      entries = await fs.promises.readdir(sessionsRoot);
-    } catch {
-      return [];
-    }
+    const entries = (await scan.entries(sessionsRoot)).map(entry => entry.name);
     const out: Array<{ path: string; cwd: string }> = [];
     for (const entry of entries.slice(0, 5_000)) {
       if (decodeGrokCwdDirname(entry)) continue;
@@ -1345,10 +1369,11 @@ export class QwenConversationAdapter implements ConversationCatalogAdapter {
         path.join(runtimeRoot, 'projects', qwenProjectDirname(root), 'chats')
       )
     );
+    const scan = new HistoryScan();
     const candidates: RecentFile[] = [];
     for (const directory of directories) {
       candidates.push(
-        ...(await datedEntries(directory, entry =>
+        ...(await historyDates(scan, directory, entry =>
           entry.endsWith('.jsonl') ? entry : null
         ))
       );
@@ -1394,9 +1419,9 @@ export class QwenConversationAdapter implements ConversationCatalogAdapter {
         correlationKey: null,
       });
     }
-    return rows.sort(
-      (a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id)
-    );
+    return scan
+      .complete(rows)
+      .sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
   }
 }
 
@@ -1471,31 +1496,26 @@ interface RecentFile {
  */
 export async function datedEntries(
   directory: string,
+  pick: (entry: string) => string | null,
+  onFailure?: (error: Error) => void
+): Promise<RecentFile[]> {
+  const scan = new HistoryScan();
+  return scan.complete(await historyDates(scan, directory, pick), onFailure);
+}
+
+async function historyDates(
+  scan: HistoryScan,
+  directory: string,
   pick: (entry: string) => string | null
 ): Promise<RecentFile[]> {
-  let entries: string[];
-  try {
-    entries = await fs.promises.readdir(directory);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    // Missing is "never ran here"; anything else is a history that exists
-    // and could not be read, which must not read as an empty one.
-    if (code === 'ENOENT' || code === 'ENOTDIR') return [];
-    throw error;
-  }
-  const stats = await Promise.all(
-    entries.map(async entry => {
-      const relative = pick(entry);
-      if (!relative) return null;
-      const file = path.join(directory, relative);
-      try {
-        return { file, mtimeMs: (await fs.promises.stat(file)).mtimeMs };
-      } catch {
-        return null;
-      }
+  const entries = await scan.entries(directory);
+  const files = await scan.files(
+    entries.flatMap(entry => {
+      const relative = pick(entry.name);
+      return relative ? [path.join(directory, relative)] : [];
     })
   );
-  return stats.filter((stat): stat is RecentFile => stat !== null);
+  return files.map(({ file, stat }) => ({ file, mtimeMs: stat.mtimeMs }));
 }
 
 export function newestFirst<T extends RecentFile>(files: readonly T[]): T[] {
@@ -1809,12 +1829,14 @@ export class RecentConversationCatalog {
       adapters.map(adapter => adapter.list(cwd))
     );
     const deduped = new Map<string, ConversationDraft>();
+    let failure: HistoryReadError | undefined;
     for (const [index, result] of settled.entries()) {
       if (result.status !== 'fulfilled') {
-        console.warn(
-          `[conversation-catalog] ${adapters[index].constructor.name} failed`,
-          result.reason instanceof Error ? result.reason.message : result.reason
-        );
+        recordStoreDiagnostic('conversation-catalog.read-failed', {
+          adapter: adapters[index].constructor.name,
+          code: storeErrorCode(result.reason),
+        });
+        if (result.reason instanceof HistoryReadError) failure = result.reason;
         continue;
       }
       for (const candidate of result.value) {
@@ -1827,6 +1849,7 @@ export class RecentConversationCatalog {
         );
       }
     }
+    if (!deduped.size && failure) throw failure;
     this.reconcileIdentitylessProjectSessions(deduped);
     const cache = await this.readCache();
     return [...deduped.values()]
