@@ -663,6 +663,22 @@ describe('history metadata and per-Session serialization', () => {
     });
   });
 
+  it.each(['json', 'journal'])(
+    'rejects a failed %s metadata read instead of declaring history absent',
+    async suffix => {
+      const { value, root, recorded } = await store();
+      // A circular link makes stat fail even as a privileged user.
+      const file = path.join(root, 'sess-a.' + suffix);
+      await fs.promises.symlink(file, file);
+      await expect(value.meta('sess-a')).rejects.toThrow();
+      expect(recorded).toContainEqual({
+        event: 'session-history.metadata-failed',
+        fields: expect.objectContaining({ sessionId: 'sess-a', code: 'ELOOP' }),
+      });
+      expect(JSON.stringify(recorded)).not.toContain(root);
+    }
+  );
+
   it('serializes per Session, so one transcript cannot block another', async () => {
     const { value } = await store();
     await value.initialize();

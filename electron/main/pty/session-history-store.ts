@@ -271,9 +271,24 @@ export class SessionHistoryStore {
     const pending = queued
       ? { length: queued.source.length, updatedAt: queued.updatedAt }
       : this.persisted.get(id);
+    const inspect = async (file: 'snapshot' | 'journal') => {
+      try {
+        return await fs.promises.stat(
+          file === 'snapshot' ? this.file(id) : this.journal(id)
+        );
+      } catch (error) {
+        if (isMissing(error)) return null;
+        this.record('session-history.metadata-failed', {
+          sessionId: id,
+          file,
+          code: errorCode(error),
+        });
+        throw new Error('Terminal history could not be checked. Try again.');
+      }
+    };
     const [snapshot, journal] = await Promise.all([
-      fs.promises.stat(this.file(id)).catch(() => null),
-      fs.promises.stat(this.journal(id)).catch(() => null),
+      inspect('snapshot'),
+      inspect('journal'),
     ]);
     if (!snapshot && !journal) {
       return pending

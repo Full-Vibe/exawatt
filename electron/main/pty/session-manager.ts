@@ -1865,10 +1865,15 @@ export class PtySessionManager extends EventEmitter {
     let onExit: (exitedId: string) => void = () => {};
     let expiry: ReturnType<typeof setTimeout> | undefined;
     const exited = new Promise<void>((resolve, reject) => {
-      expiry = setTimeout(
-        () => reject(new Error('Agent stop was not confirmed.')),
-        10_000
-      );
+      expiry = setTimeout(() => {
+        if (session.info.exited) return;
+        session.stopRequested = false;
+        this.record('session.stop-unconfirmed', {
+          sessionId: session.info.durableSessionId,
+          deadlineMs: 10_000,
+        });
+        reject(new Error('Agent stop was not confirmed.'));
+      }, 10_000);
       onExit = exitedId => {
         if (exitedId === id) resolve();
       };

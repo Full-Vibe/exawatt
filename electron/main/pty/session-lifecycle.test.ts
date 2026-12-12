@@ -324,6 +324,27 @@ describe('one stop path', () => {
     ]);
   });
 
+  it('does not claim a crash after an unconfirmed stop', async () => {
+    const { manager: sessions, recorded, exits } = manager();
+    const { session, proc } = await running(sessions);
+    // The platform fallback can return after signalling a process that stays alive.
+    vi.spyOn(proc, 'kill').mockImplementation(() => {});
+    vi.useFakeTimers();
+    const rejected = expect(
+      sessions.stopAndConfirmExit(session.id)
+    ).rejects.toThrow();
+    await vi.advanceTimersByTimeAsync(10_000);
+    await rejected;
+    expect(recorded).toContainEqual({
+      event: 'session.stop-unconfirmed',
+      fields: expect.objectContaining({ sessionId: session.durableSessionId }),
+    });
+    proc.exit({ exitCode: 17 });
+    expect(exits).toEqual([
+      [session.id, 17, session.durableSessionId, null, false],
+    ]);
+  });
+
   it('still records the stop that worked as a stop', async () => {
     const { manager: sessions, exits } = manager();
     const { session } = await running(sessions);
