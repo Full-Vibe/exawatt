@@ -34,6 +34,7 @@
  * recorded reason, never one of those two.
  */
 
+import { createLatestRequest } from '@/hooks/use-latest-request';
 import { observeSettings, settingsOrThrow } from '@/lib/settings/settings-read';
 import type { Session, UserIdentity } from '@supabase/supabase-js';
 import type {
@@ -615,6 +616,10 @@ export function subscribeOperatorStatsSync(listener: () => void): () => void {
  * interval, flip-on, Sync now) can never double-post.
  * ------------------------------------------------------------------ */
 
+// A removal revokes the entire pending sync, including a consent read
+// that may settle after the removal itself has finished.
+const publicationConsent = createLatestRequest();
+
 function defaultDeps(signal: AbortSignal): OperatorStatsSyncDeps | null {
   const distribution = resolvedDistribution();
   const endpoint = distribution.services.operatorStats;
@@ -623,13 +628,14 @@ function defaultDeps(signal: AbortSignal): OperatorStatsSyncDeps | null {
   if (!endpoint) return null;
   const localApi = window.electron?.operatorStats;
   if (!localApi) return null;
+  const consent = publicationConsent.current();
   const settingsBridge = window.electron?.settings;
   const supabase = createOptionalClient(distribution);
   return {
     isAutoPublishEnabled: async () => {
       if (!settingsBridge) throw new Error('Publishing preference unavailable');
       const settings = settingsOrThrow(await settingsBridge.get());
-      return !removing && isOperatorAutoPublishEnabled(settings);
+      return consent.current && isOperatorAutoPublishEnabled(settings);
     },
     getSession: () => readSession(supabase),
     getGithubIdentity: () => readGithub(supabase),
@@ -719,6 +725,7 @@ export async function removeOperatorStatsProfile(
   const settings = window.electron?.settings;
   if (removing || !settings) return 'pause-failed';
   removing = true;
+  publicationConsent.invalidate();
   try {
     const saved = await settings.setOperatorAutoPublish(false);
     if (saved.operatorProfile?.autoPublish !== false) return 'pause-failed';
