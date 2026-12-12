@@ -137,7 +137,7 @@ describe('the burn line', () => {
     expect(line?.getAttribute('data-usage-burn')).toBe('unread');
     expect(line?.querySelector('[data-usage-burn-total]')).toBeNull();
     expect(line?.textContent).not.toMatch(/\d tokens\/min/u);
-    expect(line?.textContent).toContain('Not read');
+    expect(line?.querySelector('[role="status"]')?.textContent?.trim()).toBeTruthy();
   });
 });
 

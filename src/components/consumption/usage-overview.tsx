@@ -73,7 +73,7 @@ function BurnLine({ burn, read }: { burn: UsageBurn; read: boolean }) {
           ))}
         </div>
       ) : (
-        <p className="text-sm" style={{ color: CHROME.textDim }}>
+        <p role="status" className="text-sm" style={{ color: CHROME.textDim }}>
           Waiting for a current reading.
         </p>
       )}
