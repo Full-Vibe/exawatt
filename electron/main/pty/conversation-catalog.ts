@@ -66,12 +66,16 @@ export interface ConversationDraft extends Omit<
   correlationKey: string | null;
 }
 
+// A partial list can be useful for browsing. It cannot prove that a
+// transcript uniquely identifies a Session.
+type HistoryPurpose = 'display' | 'identity';
+
 export interface ConversationCatalogAdapter {
   /** Sources served by this adapter. This is the registration seam for future
    * harnesses; Project Session history deliberately serves every launchable
    * Agent harness. */
   readonly harnesses: readonly ConversationHarness[];
-  list(cwd: string): Promise<ConversationDraft[]>;
+  list(cwd: string, purpose?: HistoryPurpose): Promise<ConversationDraft[]>;
 }
 
 interface CachedSummary {
@@ -154,6 +158,8 @@ class HistoryReadError extends Error {
 class HistoryScan {
   private failure: HistoryReadError | undefined;
 
+  constructor(private readonly purpose: HistoryPurpose = 'display') {}
+
   failed(error: unknown): void {
     if (error instanceof SyntaxError) return;
     const code = storeErrorCode(error);
@@ -195,7 +201,7 @@ class HistoryScan {
   complete<T>(rows: T[], onFailure?: (error: Error) => void): T[] {
     if (this.failure) {
       if (onFailure) onFailure(this.failure);
-      else if (!rows.length) throw this.failure;
+      else if (!rows.length || this.purpose === 'identity') throw this.failure;
       else
         recordStoreDiagnostic('conversation-catalog.partial', {
           code: this.failure.code,
@@ -481,14 +487,17 @@ export class CodexConversationAdapter implements ConversationCatalogAdapter {
     private readonly environment: () => Promise<NodeJS.ProcessEnv> = harnessEnvironment
   ) {}
 
-  async list(cwd: string): Promise<ConversationDraft[]> {
+  async list(
+    cwd: string,
+    purpose: HistoryPurpose = 'display'
+  ): Promise<ConversationDraft[]> {
     const [scope, store] = await Promise.all([
       ProjectDirectoryScope.create(cwd, this.projectDirectories),
       this.store(),
     ]);
     const indexed = await this.readIndexed(scope, store.stateDatabase);
     if (indexed) return indexed;
-    return this.readLegacyTranscripts(scope, store.sessionsRoot);
+    return this.readLegacyTranscripts(scope, store.sessionsRoot, purpose);
   }
 
   /** Where Codex keeps this operator's conversations, as his login shell
@@ -601,9 +610,10 @@ export class CodexConversationAdapter implements ConversationCatalogAdapter {
    * opened after Project membership is established. */
   private async readLegacyTranscripts(
     scope: ProjectDirectoryScope,
-    sessionsRoot: string
+    sessionsRoot: string,
+    purpose: HistoryPurpose
   ): Promise<ConversationDraft[]> {
-    const scan = new HistoryScan();
+    const scan = new HistoryScan(purpose);
     const files = await recentFiles(sessionsRoot, scan);
     const rows: ConversationDraft[] = [];
 
@@ -737,7 +747,10 @@ export class ClaudeConversationAdapter implements ConversationCatalogAdapter {
     private readonly environment: () => Promise<NodeJS.ProcessEnv> = harnessEnvironment
   ) {}
 
-  async list(cwd: string): Promise<ConversationDraft[]> {
+  async list(
+    cwd: string,
+    purpose: HistoryPurpose = 'display'
+  ): Promise<ConversationDraft[]> {
     const [workingDirectories, projectsRoot] = await Promise.all([
       this.projectDirectories(cwd),
       this.root ?? this.environment().then(claudeProjectsRoot),
@@ -764,7 +777,7 @@ export class ClaudeConversationAdapter implements ConversationCatalogAdapter {
         item.launchDirectory,
       ])
     );
-    const scan = new HistoryScan();
+    const scan = new HistoryScan(purpose);
     const prefixes = projectDirectories.map(
       item => `${path.basename(item.historyDirectory)}-`
     );
@@ -1661,7 +1674,7 @@ export class RecentConversationCatalog {
       meaningfulOperatorText(initialTask)
     );
     if (!correlationKey) return [];
-    const identities = (await this.listDrafts(cwd, harness))
+    const identities = (await this.listDrafts(cwd, harness, 'identity'))
       .filter(
         candidate =>
           candidate.correlationKey === correlationKey &&
@@ -1787,15 +1800,16 @@ export class RecentConversationCatalog {
 
   private async listDrafts(
     cwd: string,
-    harness?: ConversationHarness
+    harness?: ConversationHarness,
+    purpose: HistoryPurpose = 'display'
   ): Promise<ConversationDraft[]> {
     const generation = this.cacheGeneration;
-    const key = `${generation}:${path.resolve(cwd)}:${harness ?? 'all'}`;
+    const key = `${generation}:${purpose}:${path.resolve(cwd)}:${harness ?? 'all'}`;
     const cached = this.listCache.get(key);
     if (cached && cached.expiresAt > this.now()) return cached.drafts;
     const existing = this.listInFlight.get(key);
     if (existing) return existing;
-    const request = this.loadDrafts(cwd, harness).finally(() => {
+    const request = this.loadDrafts(cwd, harness, purpose).finally(() => {
       this.listInFlight.delete(key);
     });
     this.listInFlight.set(key, request);
@@ -1823,13 +1837,14 @@ export class RecentConversationCatalog {
 
   private async loadDrafts(
     cwd: string,
-    harness?: ConversationHarness
+    harness: ConversationHarness | undefined,
+    purpose: HistoryPurpose
   ): Promise<ConversationDraft[]> {
     const adapters = harness
       ? this.adapters.filter(adapter => adapter.harnesses.includes(harness))
       : this.adapters;
     const settled = await Promise.allSettled(
-      adapters.map(adapter => adapter.list(cwd))
+      adapters.map(adapter => adapter.list(cwd, purpose))
     );
     const deduped = new Map<string, ConversationDraft>();
     let failure: HistoryReadError | undefined;
@@ -1839,6 +1854,7 @@ export class RecentConversationCatalog {
           adapter: adapters[index].constructor.name,
           code: storeErrorCode(result.reason),
         });
+        if (purpose === 'identity') throw result.reason;
         if (result.reason instanceof HistoryReadError) failure = result.reason;
         continue;
       }

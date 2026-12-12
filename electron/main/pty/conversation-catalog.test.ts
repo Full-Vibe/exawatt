@@ -1329,6 +1329,35 @@ describe('operator conversation discovery (BUG-117)', () => {
     await expect(catalog.list(cwd)).resolves.toEqual([]);
   });
 
+  it('shows readable history but requires complete evidence to repair an identity', async () => {
+    const { cwd, write, adapter } = await claudeFixture();
+    await write(cwd, 'healthy');
+    await write(cwd, 'blocked', {
+      message: { role: 'user', content: 'Task for healthy' },
+    });
+    const catalog = new RecentConversationCatalog({ adapters: [adapter] });
+    const lookup = () =>
+      catalog.providerIdentityCandidates('claude', cwd, 'Task for healthy');
+    const stat = fs.promises.stat.bind(fs.promises);
+    const probe = vi.spyOn(fs.promises, 'stat').mockImplementation(
+      (...args: Parameters<typeof fs.promises.stat>) => {
+        if (String(args[0]).endsWith('/blocked.jsonl')) {
+          return Promise.reject(Object.assign(new Error(), { code: 'EIO' }));
+        }
+        return stat(...args);
+      }
+    );
+    try {
+      await expect(catalog.listForHarness('claude', cwd)).resolves.toMatchObject([
+        { id: 'healthy' },
+      ]);
+      await expect(lookup()).rejects.toMatchObject({ code: 'EIO' });
+    } finally {
+      probe.mockRestore();
+    }
+    expect((await lookup()).sort()).toEqual(['blocked', 'healthy']);
+  });
+
   it('reports a failed file open after enumerating a readable Claude history', async () => {
     const { cwd, write, adapter } = await claudeFixture();
     await write(cwd, 'session');

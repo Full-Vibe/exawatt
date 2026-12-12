@@ -107,6 +107,42 @@ describe('resume identity reconciliation', () => {
     expect(results).toEqual([]);
   });
 
+  it('isolates unreadable histories without inferring ownership from missing evidence', async () => {
+    const results = await reconcileResumeIdentities(
+      [
+        hint('durable', 'Known', null, 'claude'),
+        hint('unreadable', 'Unknown', null, 'claude'),
+        hint('uncertain', 'Possible match', null, 'claude'),
+        hint('healthy', 'Other harness'),
+      ],
+      new Map([
+        [
+          'durable',
+          { harness: 'claude', harnessSessionId: 'known', cwd: '/project' },
+        ],
+      ]),
+      async candidate => {
+        if (candidate.durableSessionId === 'unreadable') {
+          throw new Error('History unavailable');
+        }
+        return ['same-id'];
+      }
+    );
+
+    expect(results).toEqual([
+      expect.objectContaining({
+        durableSessionId: 'durable',
+        harnessSessionId: 'known',
+        source: 'durable-index',
+      }),
+      expect.objectContaining({
+        durableSessionId: 'healthy',
+        harnessSessionId: 'same-id',
+        source: 'task-correlation',
+      }),
+    ]);
+  });
+
   it('namespaces provider identities by harness', async () => {
     const results = await reconcileResumeIdentities(
       [

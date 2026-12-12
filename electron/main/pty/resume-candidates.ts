@@ -262,7 +262,7 @@ export async function reconcileResumeIdentities(
     }
   }
 
-  const candidateSets = await Promise.all(
+  const lookups = await Promise.allSettled(
     unresolved.map(async hint => ({
       hint,
       candidates: hint.initialTask
@@ -271,6 +271,19 @@ export async function reconcileResumeIdentities(
           )
         : [],
     }))
+  );
+  // The catalog records failed reads. Missing evidence can hide a second
+  // owner within this harness, but never invalidates a durable match or
+  // a different harness's independent identity namespace.
+  const incomplete = new Set(
+    lookups.flatMap((result, index) =>
+      result.status === 'rejected' ? [unresolved[index].harness] : []
+    )
+  );
+  const candidateSets = lookups.flatMap(result =>
+    result.status === 'fulfilled' && !incomplete.has(result.value.hint.harness)
+      ? [result.value]
+      : []
   );
   const owners = new Map<string, string[]>();
   for (const { hint, candidates } of candidateSets) {
