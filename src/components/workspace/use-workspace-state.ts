@@ -223,9 +223,8 @@ export function useWorkspaceState(options: WorkspaceStateOptions = {}) {
   // again once main has skipped it, until that request's inputs change.
   const agentNames = useAgentNames();
   useEffect(() => {
-    if (!ready) return;
-    const requests = agentNameRequests(projects, agentNames);
-    if (requests.length > 0) void ensureAgentNames(requests);
+    // An empty set withdraws any retries for tabs no longer in the layout.
+    void ensureAgentNames(ready ? agentNameRequests(projects, agentNames) : []);
   }, [ready, projects, agentNames]);
   // The single release moment: the layout is the renderer's authority on which
   // Sessions exist, so an identity it has stopped naming is unreachable and is

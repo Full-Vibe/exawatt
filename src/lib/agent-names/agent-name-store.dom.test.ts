@@ -27,7 +27,10 @@ async function freshStore() {
   return import('./agent-name-store');
 }
 
-afterEach(() => removeBridgeDouble());
+afterEach(() => {
+  removeBridgeDouble();
+  vi.useRealTimers();
+});
 
 describe('the renderer mirror of Agent names', () => {
   it('reads main’s names and follows its pushes', async () => {
@@ -138,6 +141,42 @@ describe('the renderer mirror of Agent names', () => {
     expect(ensure).toHaveBeenCalledTimes(2);
     answer({ records: [record('odd', 'claude-1', '/q')], skipped: [] });
     await moved;
+  });
+
+  it('retries only transient and missing answers for Sessions still in the layout', async () => {
+    vi.useFakeTimers();
+    const ensure = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ records: [], skipped: [] })
+      .mockResolvedValueOnce({ records: [record('a', 'new')], skipped: [] });
+    installBridgeDouble({ pty: { ensureAgentNames: ensure } });
+    const store = await freshStore();
+    const a = { durableSessionId: 'a', projectKey: '/p', harness: 'claude' };
+    await store.ensureAgentNames([a, { ...a, durableSessionId: 'b' }]);
+    await store.ensureAgentNames([a]);
+    expect(ensure).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(ensure).toHaveBeenCalledTimes(3);
+    expect(ensure.mock.calls.slice(1)).toEqual([[[a]], [[a]]]);
+    const { result } = renderHook(() => store.useAgentNames());
+    expect(result.current.get('a')?.name).toBe('new');
+  });
+
+  it('recovers the initial mirror without waiting for a push', async () => {
+    vi.useFakeTimers();
+    const list = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValue([record('a', 'new')]);
+    installBridgeDouble({
+      pty: { agentNames: list, onAgentNamesChanged: () => () => {} },
+    });
+    const store = await freshStore();
+    const { result } = renderHook(() => store.useAgentNames());
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(result.current.get('a')?.name).toBe('new');
+    expect(list).toHaveBeenCalledTimes(2);
   });
 
   it('answers a rename outside the desktop app with a reason', async () => {

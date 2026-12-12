@@ -1,6 +1,7 @@
 'use client';
 
 import { useSyncExternalStore } from 'react';
+import { callBridge, readBridge, readRetry } from '@/lib/bridge';
 import type {
   AgentNameRecord,
   AgentNameRequest,
@@ -50,21 +51,29 @@ function attachBridge(): void {
   const pty = window.electron?.pty;
   if (!pty?.agentNames || !pty.onAgentNamesChanged) return;
   bridgeAttached = true;
-  pty.onAgentNamesChanged(records => publishAgentNames(records));
-  void pty
-    .agentNames()
-    .then(records => {
-      // Anything that arrived while this read was in flight is newer.
-      const next = new Map(
-        records.map(record => [record.durableSessionId, record])
-      );
-      for (const [id, record] of snapshot) next.set(id, record);
-      snapshot = next;
-      emit();
-    })
-    .catch(error => {
-      console.warn('Agent names are unavailable', error);
-    });
+  const retry = readRetry();
+  let receivedPush = false;
+  pty.onAgentNamesChanged(records => {
+    receivedPush = true;
+    retry.reset();
+    publishAgentNames(records);
+  });
+  const load = async () => {
+    const outcome = await readBridge('pty.agentNames', () => pty.agentNames());
+    if (receivedPush) return;
+    if (outcome.status !== 'answered') {
+      retry.schedule(() => void load());
+      return;
+    }
+    // A name assigned or renamed while reading wins over an older snapshot.
+    const next = new Map(
+      outcome.value.map(record => [record.durableSessionId, record])
+    );
+    for (const [id, record] of snapshot) next.set(id, record);
+    snapshot = next;
+    emit();
+  };
+  void load();
 }
 
 function subscribe(listener: () => void): () => void {
@@ -111,49 +120,63 @@ const inFlight = new Set<string>();
  *  asked again until their inputs change (a new key). */
 const skipped = new Map<string, string>();
 
-/**
- * Ask main to name Sessions that have none. Fire-and-forget by design: a
- * name that cannot be dealt leaves the surface on its fallback, never
- * blocks the workspace. A request already in flight is not re-sent, and one
- * main skipped (or never answered) is terminal for those exact inputs.
- */
+const retry = readRetry();
+let wanted = new Map<string, AgentNameRequest>();
+const deferred = new Set<string>();
+
+/** The layout supplies the complete outstanding set. Retry only its still
+ * missing names. A skip from main is terminal for those exact inputs, a
+ * timeout, a rejection or a partial answer is not. */
 export async function ensureAgentNames(
   requests: readonly AgentNameRequest[]
 ): Promise<void> {
+  wanted = new Map(requests.map(request => [requestKey(request), request]));
+  for (const key of deferred) if (!wanted.has(key)) deferred.delete(key);
+  if (!deferred.size) retry.reset();
+  await requestNames();
+}
+
+async function requestNames(): Promise<void> {
   const pty = typeof window === 'undefined' ? undefined : window.electron?.pty;
   if (!pty?.ensureAgentNames) return;
-  const asking = requests.filter(request => {
-    const key = requestKey(request);
-    return !inFlight.has(key) && !skipped.has(key);
-  });
-  if (asking.length === 0) return;
-  const keys = asking.map(requestKey);
-  for (const key of keys) inFlight.add(key);
-  try {
-    const answer = await pty.ensureAgentNames([...asking]);
-    mergeAgentNames(answer.records);
-    const reasons = new Map(
-      answer.skipped.map(skip => [skip.durableSessionId, skip.reason])
-    );
-    const answered = new Set(
-      answer.records.map(record => record.durableSessionId)
-    );
-    asking.forEach((request, index) => {
-      const reason =
-        reasons.get(request.durableSessionId) ??
-        (answered.has(request.durableSessionId) ? null : 'No answer');
-      if (reason !== null) skipped.set(keys[index]!, reason);
-    });
-  } catch (error) {
-    console.warn('Could not name Agents', error);
-    const reason =
-      error instanceof Error && error.message
-        ? error.message
-        : 'Could not name Agents';
-    for (const key of keys) skipped.set(key, reason);
-  } finally {
-    for (const key of keys) inFlight.delete(key);
+  const asking = [...wanted].filter(
+    ([key]) => !inFlight.has(key) && !skipped.has(key) && !deferred.has(key)
+  );
+  if (!asking.length) return;
+  for (const [key] of asking) inFlight.add(key);
+  const outcome = await readBridge(
+    'pty.ensureAgentNames',
+    () => pty.ensureAgentNames(asking.map(([, request]) => request)),
+    answer => answer.records.length + answer.skipped.length >= asking.length
+  );
+  const answer = outcome.status === 'answered' ? outcome.value : null;
+  const records = new Map(
+    answer?.records.map(record => [record.durableSessionId, record])
+  );
+  const reasons = new Map(
+    answer?.skipped.map(skip => [skip.durableSessionId, skip.reason])
+  );
+  const fresh: AgentNameRecord[] = [];
+  for (const [key, request] of asking) {
+    inFlight.delete(key);
+    if (!wanted.has(key)) continue;
+    const record = records.get(request.durableSessionId);
+    const reason = reasons.get(request.durableSessionId);
+    if (record) fresh.push(record);
+    else if (reason !== undefined) skipped.set(key, reason);
+    else {
+      deferred.add(key);
+      continue;
+    }
+    wanted.delete(key);
   }
+  if (deferred.size)
+    retry.schedule(() => {
+      deferred.clear();
+      void requestNames();
+    });
+  else retry.reset();
+  mergeAgentNames(fresh);
 }
 
 /** The operator's rename, answered by main with the name or the reason. */
@@ -169,7 +192,19 @@ export async function renameAgent(
       reason: 'Renaming is available in the desktop app',
     };
   }
-  const result = await pty.renameAgent(durableSessionId, name);
+  const outcome = await callBridge('pty.renameAgent', () =>
+    pty.renameAgent(durableSessionId, name)
+  );
+  if (outcome.status !== 'answered')
+    return {
+      ok: false,
+      code: 'unknown',
+      reason:
+        outcome.status === 'unanswered'
+          ? 'Check the Agent name before renaming again.'
+          : outcome.message,
+    };
+  const result = outcome.value;
   if (result.ok) mergeAgentNames([result.record]);
   return result;
 }
