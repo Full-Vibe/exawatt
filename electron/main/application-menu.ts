@@ -170,7 +170,7 @@ const separator = (): MenuItemConstructorOptions => ({ type: 'separator' });
  * for Updates, and nothing to try again with. This one needs only the build's
  * identity and three callbacks.
  */
-export interface StartupMenuContext {
+interface StartupMenuContext {
   appName: string;
   version: string;
   buildSha: string;

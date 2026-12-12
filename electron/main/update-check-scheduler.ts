@@ -81,7 +81,7 @@ export interface UpdateCheckFinished {
 }
 
 /** What a request for a check now came to. */
-export type UpdateCheckRun =
+type UpdateCheckRun =
   | { ran: true; outcome: ProductUpdateCheckOutcome }
   | { ran: false; because: 'shutting-down' | 'downloading' };
 
@@ -99,7 +99,7 @@ const realTimers: SchedulerTimers = {
   clear: handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
 };
 
-export interface UpdateCheckSchedulerDependencies {
+interface UpdateCheckSchedulerDependencies {
   /** Asks the feed once. Resolves whether a newer version was found;
    *  rejects with the failure. May never settle: the deadline covers it. */
   check: (trigger: UpdateCheckTrigger) => Promise<boolean>;

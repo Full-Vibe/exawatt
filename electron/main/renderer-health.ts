@@ -31,7 +31,7 @@ import type { RendererServerHealth } from './renderer-server';
  */
 
 /** What the failure screen says. */
-export interface RendererFailureNotice {
+interface RendererFailureNotice {
   /** Chromium's error, the server's state or the restart's failure. */
   reason: string;
 }
@@ -52,7 +52,7 @@ interface RendererHealthDependencies {
 
 type Cause = 'load-failed' | 'load-stalled' | 'wake' | 'retry';
 
-export interface RendererHealthWatch {
+interface RendererHealthWatch {
   /** A workspace load failed. */
   loadFailed(details: { errorCode: number; errorDescription: string }): void;
   /** The window has been loading past its deadline. */

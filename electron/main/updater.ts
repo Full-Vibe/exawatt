@@ -325,7 +325,7 @@ function withdrawMissingDownload(): boolean {
   return true;
 }
 
-export interface ProductUpdaterRegistration {
+interface ProductUpdaterRegistration {
   feedUrl: string;
   countLiveSessions: () => number;
   /** Starts the update restart; resolves when the shutdown ends either way. */
