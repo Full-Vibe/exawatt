@@ -16,7 +16,8 @@
  * persist with the layout so a relaunch restores identity instead of
  * re-deriving it from scrollback.
  */
-import { useCallback, useEffect } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
+import { useLatestRequest } from '@/hooks/use-latest-request';
 import type { GoalVisual, PtyAttention } from '@exawatt/core/desktop-bridge';
 import type { Latest, Project, WorkspaceLayout } from './workspace-model';
 import type { PersistedV7 } from './persisted-layout';
@@ -27,6 +28,18 @@ import {
   withLiveSessionFacts,
 } from './layout-serialize';
 import type { RecentProjects } from './recent-projects';
+
+function recordPersistenceFailure(operation: string): void {
+  void window.electron?.app
+    ?.reportRenderError?.({
+      kind: 'error',
+      message: `Workspace ${operation} failed.`,
+      stack: null,
+      source: 'workspace-persistence',
+      pathname: window.location.pathname,
+    })
+    ?.catch(() => undefined);
+}
 
 export function useWorkspacePersistence({
   projects,
@@ -72,6 +85,8 @@ export function useWorkspacePersistence({
    *  relaunch still offers them. The change it makes schedules the save. */
   keepResumable: (tabIds: readonly string[]) => void;
 }): void {
+  const checkpoints = useLatestRequest();
+  const checkpointSubmitted = useRef(false);
   const serializeWorkspace = useCallback(
     (cleanShutdown = false): PersistedV7 => {
       const layout = stateRef.current;
@@ -94,18 +109,23 @@ export function useWorkspacePersistence({
     ]
   );
 
+  const saveLayout = useCallback(
+    async (operation: 'save' | 'unmount save') => {
+      try {
+        await window.electron?.workspace?.save(serializeWorkspace());
+      } catch {
+        recordPersistenceFailure(operation);
+      }
+    },
+    [serializeWorkspace]
+  );
+
   // ---- persistence: debounced; ended tabs remain as explicit resume targets ----
   // Goal subtitles and their last ready visual persist with the layout so a
   // relaunch restores identity instead of re-deriving it from scrollback.
   useEffect(() => {
     if (!ready) return;
-    const ws = window.electron?.workspace;
-    if (!ws) return;
-    const handle = setTimeout(() => {
-      void ws
-        .save(serializeWorkspace())
-        .catch(error => console.error('Workspace persistence failed', error));
-    }, 400);
+    const handle = setTimeout(() => void saveLayout('save'), 400);
     return () => clearTimeout(handle);
   }, [
     projects,
@@ -116,7 +136,7 @@ export function useWorkspacePersistence({
     goalVisuals,
     attention,
     ready,
-    serializeWorkspace,
+    saveLayout,
   ]);
 
   // Route changes can unmount Terminal before the debounce fires (for example,
@@ -125,15 +145,12 @@ export function useWorkspacePersistence({
   useEffect(
     () => () => {
       if (!readyRef.current) return;
-      // The shutdown coordinator already owns a clean two-stage checkpoint.
-      if (shutdownTargetsRef.current.size > 0) return;
-      const ws = window.electron?.workspace;
-      if (!ws) return;
-      void ws
-        .save(serializeWorkspace())
-        .catch(error => console.error('Workspace unmount save failed', error));
+      // Only a submitted checkpoint can take the place of this flush.
+      // Unmount invalidates any checkpoint still waiting for pty.list.
+      if (checkpointSubmitted.current) return;
+      void saveLayout('unmount save');
     },
-    [readyRef, serializeWorkspace, shutdownTargetsRef]
+    [readyRef, saveLayout]
   );
 
   useEffect(() => {
@@ -142,23 +159,44 @@ export function useWorkspacePersistence({
     const ws = window.electron?.workspace;
     const ptyApi = window.electron?.pty;
     if (!appApi || !ws || !ptyApi) return;
-    void appApi.setWorkspaceCheckpointOwner(true);
+    void appApi
+      .setWorkspaceCheckpointOwner(true)
+      .catch(() => recordPersistenceFailure('checkpoint registration'));
     const offCheckpoint = appApi.onCheckpointRequest(({ requestId, stage }) => {
-      if (stage === 'pre-stop') {
-        shutdownTargetsRef.current = shutdownTargets(stateRef.current.projects);
-      }
-      const state = serializeWorkspace(stage === 'stopped');
-      void ptyApi
-        .list()
-        .then(live => ws.save(withLiveSessionFacts(state, live)))
-        .then(() => appApi.completeCheckpoint(requestId, true))
-        .catch(() => appApi.completeCheckpoint(requestId, false));
+      const ticket = checkpoints.begin();
+      const save = async (): Promise<boolean> => {
+        if (stage === 'pre-stop') {
+          checkpointSubmitted.current = false;
+          shutdownTargetsRef.current = shutdownTargets(
+            stateRef.current.projects
+          );
+        }
+        const live = await ptyApi.list();
+        // A cancelled quit, newer stage or unmount ends this request's
+        // authority to write. Read the layout only when ready to commit.
+        if (!ticket.current) return false;
+        const state = serializeWorkspace(stage === 'stopped');
+        const submitted = ws.save(withLiveSessionFacts(state, live));
+        checkpointSubmitted.current = true;
+        await submitted;
+        return true;
+      };
+      void save()
+        .catch(() => {
+          if (ticket.current) checkpointSubmitted.current = false;
+          recordPersistenceFailure(`${stage} checkpoint`);
+          return false;
+        })
+        .then(ok => appApi.completeCheckpoint(requestId, ok))
+        .catch(() => recordPersistenceFailure('checkpoint reply'));
     });
     // Main publishes `idle` only outside an attempt, and a window's messages
     // arrive in order, so an idle status with Sessions still parked means
     // the shutdown that parked them is over and the app is still open.
     const offStatus = appApi.onShutdownStatus(status => {
       if (status.phase !== 'idle') return;
+      checkpoints.invalidate();
+      checkpointSubmitted.current = false;
       const parked = shutdownTargetsRef.current;
       if (parked.size === 0) return;
       shutdownTargetsRef.current = new Set();
@@ -166,9 +204,19 @@ export function useWorkspacePersistence({
       if (stopped.length > 0) keepResumable(stopped);
     });
     return () => {
+      checkpoints.invalidate();
       offCheckpoint();
       offStatus();
-      void appApi.setWorkspaceCheckpointOwner(false);
+      void appApi
+        .setWorkspaceCheckpointOwner(false)
+        .catch(() => recordPersistenceFailure('checkpoint release'));
     };
-  }, [keepResumable, ready, serializeWorkspace, shutdownTargetsRef, stateRef]);
+  }, [
+    checkpoints,
+    keepResumable,
+    ready,
+    serializeWorkspace,
+    shutdownTargetsRef,
+    stateRef,
+  ]);
 }

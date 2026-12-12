@@ -49,13 +49,15 @@ const idle: ShutdownStatus = {
 };
 
 /** Main, as this hook sees it: what it saved and what it can push. */
-function main() {
+function main(list: () => Promise<never[]> = async () => []) {
+  const reportRenderError = vi.fn(async () => undefined);
   const saved: unknown[] = [];
   const completed: Array<[string, boolean]> = [];
   let checkpoint: ((request: CheckpointRequest) => void) | undefined;
   let status: ((status: ShutdownStatus) => void) | undefined;
   installBridgeDouble({
     app: {
+      reportRenderError,
       setWorkspaceCheckpointOwner: async () => {},
       onCheckpointRequest: handler => {
         checkpoint = handler;
@@ -78,10 +80,11 @@ function main() {
         saved.push(state);
       },
     },
-    pty: { list: async () => [] },
+    pty: { list },
   });
   return {
     saved,
+    reportRenderError,
     completed,
     checkpoint: (request: CheckpointRequest) => checkpoint?.(request),
     status: (next: ShutdownStatus) => status?.(next),
@@ -240,4 +243,70 @@ it('saves on unmount again after a shutdown that left the app open', async () =>
   unmount();
 
   expect(world.saved.length).toBe(before + 1);
+});
+
+it.each(['idle', 'unmount', 'supersession'] as const)(
+  'cannot save an older layout after %s while waiting for live Session facts',
+  async ending => {
+    let finish!: () => void;
+    const late = new Promise<never[]>(resolve => {
+      finish = () => resolve([]);
+    });
+    const world = main(
+      vi
+        .fn<() => Promise<never[]>>()
+        .mockReturnValueOnce(late)
+        .mockResolvedValue([])
+    );
+    const { result, unmount } = mount();
+    act(() =>
+      world.checkpoint({ requestId: 'old', reason: 'quit', stage: 'pre-stop' })
+    );
+    if (ending === 'idle') act(() => world.status(idle));
+    act(() => result.current.patch('tab-a', { title: 'after' }));
+    if (ending === 'supersession') {
+      act(() =>
+        world.checkpoint({ requestId: 'new', reason: 'quit', stage: 'stopped' })
+      );
+    }
+    if (ending === 'unmount') {
+      // Leave before the debounce: this unmount owns the only current save.
+      unmount();
+      expect(world.saved).toHaveLength(1);
+    } else {
+      await act(async () => vi.runOnlyPendingTimersAsync());
+    }
+    expect(world.lastTabs()[0].title).toBe('after');
+    const before = world.saved.length;
+    await act(async () => {
+      finish();
+      await late;
+    });
+    expect(world.saved).toHaveLength(before);
+    expect(world.completed).not.toContainEqual(['old', true]);
+  }
+);
+
+it('reports a serialization exception and answers the checkpoint as failed', async () => {
+  const world = main();
+  mount();
+  const merge = vi
+    .spyOn(RecentProjects.prototype, 'mergeOpen')
+    .mockImplementationOnce(() => {
+      throw new Error('bad recents');
+    });
+  try {
+    await act(async () => {
+      world.checkpoint({
+        requestId: 'failed',
+        reason: 'quit',
+        stage: 'pre-stop',
+      });
+    });
+    expect(world.completed).toEqual([['failed', false]]);
+    expect(world.reportRenderError).toHaveBeenCalledOnce();
+    expect(world.saved).toHaveLength(0);
+  } finally {
+    merge.mockRestore();
+  }
 });
