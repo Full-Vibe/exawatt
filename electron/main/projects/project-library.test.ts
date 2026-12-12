@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, rm, writeFile } from 'fs/promises';
+import { mkdtemp, mkdir, rm, symlink, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -34,6 +34,16 @@ describe('Project directory discovery', () => {
         suggested: false,
       },
     ]);
+  });
+
+  it('does not report an inaccessible directory as missing', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'exawatt-projects-'));
+    roots.push(root);
+    const loop = join(root, 'loop');
+    await symlink(loop, loop);
+    await expect(resolveProjectDirectory(loop)).rejects.toMatchObject({
+      code: 'ELOOP',
+    });
   });
 
   it('rejects missing and relative directories before discovery', async () => {

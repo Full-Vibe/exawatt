@@ -26,8 +26,21 @@ async function validateDirectory(raw: string): Promise<string> {
     throw new Error('Choose a valid absolute directory');
   }
   const resolved = path.resolve(raw);
-  const stat = await fs.promises.stat(resolved).catch(() => null);
-  if (!stat?.isDirectory()) throw new Error(`Directory does not exist: ${raw}`);
+  let stat: fs.Stats;
+  try {
+    stat = await fs.promises.stat(resolved);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR')
+      throw new Error(`Directory does not exist: ${raw}`);
+    throw Object.assign(
+      new Error(
+        'Could not check the selected directory. Check access and try again.'
+      ),
+      { code }
+    );
+  }
+  if (!stat.isDirectory()) throw new Error('Choose a directory.');
   return resolved;
 }
 
