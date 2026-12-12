@@ -54,7 +54,12 @@ export function productUpdateNotice(
     };
   }
   if (status.phase === 'downloaded') {
-    return { id: 'product-update:ready', version };
+    // The version that is ready, not the newest one the feed named: a newer
+    // download in flight does not bring back a dismissed "ready".
+    return {
+      id: 'product-update:ready',
+      version: status.ready?.version ?? version,
+    };
   }
   return { id: 'product-update:progress', version };
 }

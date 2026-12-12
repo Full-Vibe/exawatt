@@ -448,10 +448,17 @@ export function registerProductUpdater(
       }
       record('updater.restart-requested', { availableVersion: ready.version });
       // The shutdown reports its own progress and its own refusal; this
-      // answer says only that it began.
-      void registration
-        .restartForUpdate()
-        .catch(error => record('updater.restart-failed', describeError(error)));
+      // answer says only that it began. A restart that throws instead is
+      // said on the notice, with the version still ready to try again: the
+      // click used to end in nothing.
+      void registration.restartForUpdate().catch(error => {
+        record('updater.restart-failed', describeError(error));
+        fail(
+          'staging',
+          ready.version,
+          `The restart did not start. ${error instanceof Error ? error.message : String(error)}`
+        );
+      });
       return 'started';
     }
   );

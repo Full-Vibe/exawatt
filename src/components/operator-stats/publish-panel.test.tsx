@@ -272,6 +272,8 @@ function electronPanel(
     liveSessions: 0,
     error: null,
     enabled: true,
+    ready: null,
+    lastCheck: null,
     disabledReason: null,
     logPath: null,
   };
@@ -279,7 +281,7 @@ function electronPanel(
   const updates = {
     getStatus: vi.fn(async () => status),
     check: vi.fn(async () => status),
-    restart: vi.fn(async () => undefined),
+    restart: vi.fn(async () => 'started' as const),
     onStatus: vi.fn((handler: (next: ProductUpdateStatus) => void) => {
       updateListeners.add(handler);
       return () => updateListeners.delete(handler);

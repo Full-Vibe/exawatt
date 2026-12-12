@@ -64,6 +64,8 @@ import {
   flushDiagnostics,
 } from './diagnostics-log';
 import { createMenuController } from './menu-controller';
+import { buildStartupMenuTemplate } from './application-menu';
+import { createRendererHealthWatch } from './renderer-health';
 import {
   createRendererRecovery,
   createRendererServerSupervisor,
@@ -129,7 +131,8 @@ const userDataPath = () => app.getPath('userData');
 if (process.platform === 'darwin' && windowLaunchMode !== 'foreground') {
   app.setActivationPolicy('accessory');
 }
-// No default menu while booting; the real command menu arrives with services.
+// No default menu before Electron is ready. The startup menu is installed
+// the moment it is; the command menu replaces it when services are up.
 Menu.setApplicationMenu(null);
 
 // Settled by `main.ts` before the instance lock, which is the profile's.
@@ -209,12 +212,22 @@ const rendererServer = createRendererServer({
 // renderer intentionally waits until the launch frame exists so archive I/O
 // cannot delay the first visible acknowledgement.
 const rendererWasWarmAtLaunch = !isDev && rendererServer.hasWarmCache();
-let rendererReadyPromise = rendererWasWarmAtLaunch
+let rendererReadyPromise: Promise<string> | null = rendererWasWarmAtLaunch
   ? app.whenReady().then(() => rendererServer.start())
   : null;
 // Bootstrap awaits and reports this same promise; an early observer keeps a
 // very fast failure from becoming an unhandled rejection before ready.
 void rendererReadyPromise?.catch(() => {});
+/** The server's start for this startup attempt. A start that failed is not
+ *  the answer to the next attempt: it used to stay rejected for the run. */
+function rendererReady(): Promise<string> {
+  if (isDev) return Promise.resolve(DEV_URL);
+  const starting = (rendererReadyPromise ??= rendererServer.start());
+  void starting.catch(() => {
+    if (rendererReadyPromise === starting) rendererReadyPromise = null;
+  });
+  return starting;
+}
 
 const workspace = createWorkspaceTarget({
   isDev,
@@ -273,6 +286,22 @@ const mainWindow = createMainWindowController({
     rendererRecovery.rendererGone(win, details),
   onRenderUnresponsive: win => rendererRecovery.rendererUnresponsive(win),
   onRenderResponsive: () => rendererRecovery.rendererResponsive(),
+  // Startup owns the first workspace load and retries it itself; every
+  // later failed load is the health watch's.
+  onLoadFailed: details => {
+    if (details.workspace && !startingUp) rendererHealth.loadFailed(details);
+    else {
+      mainDiagnostics('window.load-failed', {
+        ...details,
+        duringStartup: startingUp !== null,
+      });
+    }
+  },
+  onLoadStalled: details => {
+    if (details.workspace) rendererHealth.loadStalled(details);
+    else mainDiagnostics('window.load-stalled', details);
+  },
+  onStartupRetry: () => retryFromFailureScreen('launch-screen'),
   record: mainDiagnostics,
 });
 const rendererServerSupervisor = createRendererServerSupervisor({
@@ -290,6 +319,41 @@ const rendererServerSupervisor = createRendererServerSupervisor({
   quit: () => app.quit(),
 });
 const startupScreen = createStartupScreen(() => mainWindow.current());
+/** The window on the launch screen, saying `stage`. */
+function showFailureScreen(detail: string): void {
+  startupScreen.update({
+    progress: startupScreen.stage().progress,
+    label: 'Workspace did not open',
+    detail,
+    failed: true,
+  });
+  const win = mainWindow.live();
+  if (!win || win.webContents.getURL().startsWith('data:text/html')) return;
+  void win
+    .loadURL(
+      launchScreenUrl(launchAppearance().bootstrap, identity.productName)
+    )
+    .catch(error =>
+      mainDiagnostics('window.failure-screen-not-shown', {
+        message: error instanceof Error ? error.message : String(error),
+      })
+    );
+}
+// The renderer by what the window can load, beside recovery's supervision
+// of which processes are alive (BUG-365).
+const rendererHealth = createRendererHealthWatch({
+  record: processDiagnostics,
+  isQuitting: isShuttingDown,
+  health: () => rendererServer.health(),
+  replace: () => rendererServer.replace(),
+  openWorkspace: () => {
+    const win = mainWindow.live();
+    if (!win) return;
+    // A failed load here comes back through `did-fail-load`.
+    void win.loadURL(workspace.url()).catch(() => {});
+  },
+  showFailure: failure => showFailureScreen(failure.reason),
+});
 
 const deepLinks = createDeepLinkRouter({
   protocolScheme: identity.protocolScheme,
@@ -299,6 +363,9 @@ const deepLinks = createDeepLinkRouter({
   safeAuthError: error => runtime.safeAuthError(error),
   isWorkspaceTarget: target => workspace.isTarget(target),
   welcome: webId => void recordWebLink(webId),
+  openWindow: () => {
+    if (app.isReady() && canPresentWindow()) presentWindow();
+  },
   record: (event, fields) => runtime.recordAuthDiagnostic(event, fields),
 });
 // Before app.whenReady(), so a link that launches the app is not lost.
@@ -306,13 +373,21 @@ registerDeepLinkProtocol(app, identity.protocolScheme, deepLinks, process);
 // A later launch over this profile is the operator asking for Exawatt: it
 // brings this window forward. A link reaches this process through
 // `open-url` above, from macOS, whichever copy it launched.
+/**
+ * Whether a window may be opened or brought forward: until a shutdown is past
+ * its confirmation. One answer for a Dock click, a second launch and a link.
+ * `activate` used to ask whether the shutdown coordinator existed and was
+ * idle, so after a failed startup a Dock click could not reopen the window.
+ */
+const canPresentWindow = () => !isShuttingDown();
+/** Brings the main window forward, opening it when there is none. */
+function presentWindow(): 'opened' | ReturnType<typeof mainWindow.present> {
+  if (mainWindow.live()) return mainWindow.present();
+  openMainWindow(runtime.startupComplete);
+  return 'opened';
+}
 routeSecondLaunches(app, {
-  bringForward: () => {
-    if (isShuttingDown()) return 'quitting';
-    if (mainWindow.live()) return mainWindow.present();
-    openMainWindow(runtime.startupComplete);
-    return 'opened';
-  },
+  bringForward: () => (canPresentWindow() ? presentWindow() : 'quitting'),
   record: (event, fields) => mainDiagnostics(event, fields),
 });
 
@@ -421,6 +496,7 @@ const menu = createMenuController({
           workspaceUrl: () => workspace.url(),
           reload: (target, reloadOptions) =>
             mainWindow.reload(target, reloadOptions),
+          record: mainDiagnostics,
         },
         focused,
         options
@@ -451,10 +527,7 @@ function startCommandSurface(): Promise<void> {
     isTest,
     env,
     build,
-    rendererReady: () =>
-      isDev
-        ? Promise.resolve(DEV_URL)
-        : (rendererReadyPromise ??= rendererServer.start()),
+    rendererReady,
     pruneRendererLeftovers: () => rendererServer.pruneLeftovers(),
     setTrustedRendererOrigin,
     startupScreen,
@@ -505,17 +578,90 @@ function startCommandSurface(): Promise<void> {
         ],
       }),
     shutdownSequence,
-    rebuildMenu: () => menu.rebuild(),
+    rebuildMenu: () => {
+      menu.rebuild();
+      commandMenuBuilt = true;
+    },
     mainDiagnostics,
     setEnginePhase: setCommandEnginePhase,
     enterWorkspace: () => mainWindow.navigate(workspace.url()),
+    isShuttingDown,
     quitApp: () => app.quit(),
   });
 }
 
-/** Opens the main window over the launch appearance this launch resolves. */
-function openMainWindow(workspaceReady: boolean): void {
-  const appearance = applyNativeAppearancePreference(
+/**
+ * Startup: one attempt at a time, and a failed one can be tried again from
+ * the failure screen or the menu (BUG-365). A retry runs the same bootstrap;
+ * the steps that finished are skipped (`StartupSteps`).
+ */
+let startupAttempts = 0;
+let startingUp: Promise<void> | null = null;
+function startUp(trigger: 'launch' | 'launch-screen' | 'menu'): void {
+  if (startingUp || runtime.startupComplete || isShuttingDown()) return;
+  startupAttempts += 1;
+  const attempt = startupAttempts;
+  if (attempt > 1) {
+    mainDiagnostics('startup.retried', { attempt, trigger });
+    setCommandEnginePhase('starting');
+    startupScreen.update({
+      progress: startupScreen.stage().progress,
+      label: 'Starting again',
+      detail: 'Picking up where startup stopped',
+    });
+    installStartupMenu(false);
+  }
+  startingUp = startCommandSurface()
+    .then(() => {
+      if (attempt > 1) mainDiagnostics('startup.completed', { attempt });
+    })
+    .catch(error => {
+      reportCommandSurfaceFailure(error, {
+        productName: identity.productName,
+        setEnginePhase: setCommandEnginePhase,
+        startupScreen,
+        record: mainDiagnostics,
+        attempt,
+        step: runtime.startup.failed,
+      });
+      // The command menu may already be up (a failure after it was built).
+      if (!commandMenuBuilt) installStartupMenu(true);
+    })
+    .finally(() => {
+      startingUp = null;
+    });
+}
+/** Try Again on the failure screen, and View > Retry Startup: startup when it
+ *  has not finished, the workspace when it has. */
+function retryFromFailureScreen(trigger: 'launch-screen' | 'menu'): void {
+  if (!runtime.startupComplete) startUp(trigger);
+  else rendererHealth.retry();
+}
+
+let commandMenuBuilt = false;
+function installStartupMenu(canRetryStartup: boolean): void {
+  Menu.setApplicationMenu(
+    Menu.buildFromTemplate(
+      buildStartupMenuTemplate({
+        appName: app.name,
+        version: app.getVersion(),
+        buildSha: buildInfo.sha.slice(0, 12),
+        onCheckForUpdates:
+          productUpdateFeedUrl !== null
+            ? () => void runtime.checkForUpdatesFromMenu(nativeDialogs)
+            : undefined,
+        onReloadWindow: (focused, options) =>
+          mainWindow.reload(focused, options),
+        canRetryStartup,
+        onRetryStartup: () => retryFromFailureScreen('menu'),
+      })
+    )
+  );
+}
+
+/** The launch appearance this launch resolves. */
+function launchAppearance() {
+  return applyNativeAppearancePreference(
     loadSettings().appearance,
     nativeTheme,
     {
@@ -526,6 +672,11 @@ function openMainWindow(workspaceReady: boolean): void {
       ),
     }
   );
+}
+
+/** Opens the main window over the launch appearance this launch resolves. */
+function openMainWindow(workspaceReady: boolean): void {
+  const appearance = launchAppearance();
   mainWindow.open(
     workspaceReady
       ? workspace.url()
@@ -534,7 +685,11 @@ function openMainWindow(workspaceReady: boolean): void {
   );
 }
 
-app.whenReady().then(() => {
+/** Everything a launch does once Electron is ready. */
+function launch(): void {
+  // First: a launch that fails below still has Quit, Reload and the menu's
+  // way back in.
+  installStartupMenu(false);
   installMainInstrumentation(userDataPath(), mainDiagnostics, powerMonitor);
   // Permissions come first: the unreadable-state notice and every other
   // notification path ask the registry before they post (ENG-045).
@@ -563,6 +718,14 @@ app.whenReady().then(() => {
     { record: mainDiagnostics }
   );
   runtime.hostPower = hostPower;
+  // A server that stopped answering while the Mac slept is found on wake,
+  // not at the operator's next click.
+  let asleep = false;
+  hostPower.subscribe(snapshot => {
+    const wasAsleep = asleep;
+    asleep = snapshot.systemSleep !== 'awake';
+    if (wasAsleep && !asleep && runtime.startupComplete) rendererHealth.woke();
+  });
   handleTrusted('app:host-power', () => hostPower.getSnapshot());
   app.once('will-quit', hostPower.dispose);
   // ENG-047 F6: a dogfood build's device is the team's, and `app_active`
@@ -588,24 +751,48 @@ app.whenReady().then(() => {
   appearanceChannels();
   // Warm server startup is already in flight. On a version cache miss, give
   // the native launch frame priority over archive extraction.
-  let commandSurface = rendererWasWarmAtLaunch ? startCommandSurface() : null;
+  if (rendererWasWarmAtLaunch) startUp('launch');
   openMainWindow(false);
-  commandSurface ??= startCommandSurface();
+  startUp('launch');
+}
 
-  app.on('activate', () => {
-    if (runtime.shutdownCoordinator?.phase !== 'idle') return;
-    if (BrowserWindow.getAllWindows().length === 0) {
-      openMainWindow(runtime.startupComplete);
+app
+  .whenReady()
+  .then(launch)
+  .catch(error => {
+    // A throw above used to be an unhandled rejection: no window, no record.
+    mainDiagnostics('startup.failed', {
+      attempt: 0,
+      step: 'launch',
+      name: error instanceof Error ? error.name : 'Error',
+      message: error instanceof Error ? error.message : String(error),
+      stack: error instanceof Error ? (error.stack ?? null) : null,
+    });
+    try {
+      setCommandEnginePhase('paused');
+      if (!mainWindow.live()) openMainWindow(false);
+      startupScreen.update({
+        progress: startupScreen.stage().progress,
+        label: 'Command engine paused',
+        detail: `${identity.productName} could not finish launching`,
+        failed: true,
+      });
+      installStartupMenu(!startingUp && !runtime.startupComplete);
+    } catch (showError) {
+      mainDiagnostics('startup.failure-not-shown', {
+        message:
+          showError instanceof Error ? showError.message : String(showError),
+      });
     }
   });
 
-  void commandSurface.catch(error =>
-    reportCommandSurfaceFailure(error, {
-      productName: identity.productName,
-      setEnginePhase: setCommandEnginePhase,
-      startupScreen,
-    })
-  );
+// Registered outside the launch so a launch that failed part way still
+// answers a Dock click.
+app.on('activate', () => {
+  if (!app.isReady() || !canPresentWindow()) return;
+  if (BrowserWindow.getAllWindows().length === 0) {
+    openMainWindow(runtime.startupComplete);
+  }
 });
 
 watchProcessDeaths(app, process, processDiagnostics, details =>

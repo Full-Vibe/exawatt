@@ -127,8 +127,8 @@ function fakeModules() {
       installProductUpdate: () => log.push('updater:install'),
       checkForUpdatesFromMenu: async () => {},
       currentUpdateStatus: () => ({ phase: 'idle' }),
-      registerProductUpdater: (feed: string) =>
-        log.push(`updater:register:${feed}`),
+      registerProductUpdater: ({ feedUrl }: { feedUrl: string }) =>
+        log.push(`updater:register:${feedUrl}`),
       startProductUpdater: (signed: boolean) =>
         log.push(`updater:start(signed=${signed})`),
     },
@@ -227,6 +227,7 @@ function dependencies(
     mainDiagnostics: () => {},
     setEnginePhase: phase => world.log.push(`engine:${phase}`),
     enterWorkspace: async () => void world.log.push('window:workspace'),
+    isShuttingDown: () => false,
     quitApp: () => world.log.push('app:quit'),
     loadRuntime: async () => fakeModules() as never,
     ...rest,
@@ -285,7 +286,7 @@ describe('bootstrapCommandSurface', () => {
     after('shutdown:coordinator', 'menu:rebuild');
     after('menu:rebuild', 'engine:ready');
     after('engine:ready', 'window:workspace');
-    after('window:workspace', 'watch:installed-build');
+    after('renderer:prune', 'window:workspace');
     after('watch:installed-build', 'renderer:prune');
   });
 
@@ -450,6 +451,7 @@ describe('reloadWindow', () => {
           isWorkspaceTarget: target => target.startsWith('http://renderer'),
           workspaceUrl: () => 'http://renderer/workspace',
           reload,
+          record: vi.fn(),
         },
         undefined,
         { ignoringCache: false }
@@ -480,6 +482,7 @@ describe('reportCommandSurfaceFailure', () => {
   it('pauses the engine and marks the current stage failed', () => {
     const updates: unknown[] = [];
     let phase = '';
+    const record = vi.fn();
     reportCommandSurfaceFailure(new Error('boom'), {
       productName: 'Exawatt',
       setEnginePhase: next => {
@@ -489,17 +492,16 @@ describe('reportCommandSurfaceFailure', () => {
         stage: () => ({ progress: 0.62, label: '', detail: '' }),
         update: stage => updates.push(stage),
       },
-      logError: () => {},
+      record,
+      attempt: 1,
+      step: 'renderer',
     });
 
     expect(phase).toBe('paused');
-    expect(updates).toEqual([
-      {
-        progress: 0.62,
-        label: 'Command engine paused',
-        detail: 'Exawatt could not start its local command services',
-        failed: true,
-      },
-    ]);
+    expect(updates).toMatchObject([{ progress: 0.62, failed: true }]);
+    expect(record).toHaveBeenCalledWith(
+      'startup.failed',
+      expect.objectContaining({ attempt: 1, step: 'renderer', message: 'boom' })
+    );
   });
 });

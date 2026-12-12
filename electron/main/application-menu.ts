@@ -163,6 +163,79 @@ function verbItems(
  *  menu rows may share one literal. */
 const separator = (): MenuItemConstructorOptions => ({ type: 'separator' });
 
+/**
+ * The menu from the moment Electron is ready until the command menu replaces
+ * it (BUG-365). The command menu is built from services startup brings up,
+ * so a startup that failed had no menu at all: no Quit, no Reload, no Check
+ * for Updates, and nothing to try again with. This one needs only the build's
+ * identity and three callbacks.
+ */
+export interface StartupMenuContext {
+  appName: string;
+  version: string;
+  buildSha: string;
+  /** Absent for a distribution with no update feed. */
+  onCheckForUpdates?: () => void;
+  onReloadWindow: ApplicationMenuContext['onReloadWindow'];
+  /** True while a failed startup is waiting to be tried again. */
+  canRetryStartup: boolean;
+  onRetryStartup: () => void;
+}
+
+export function buildStartupMenuTemplate(
+  context: StartupMenuContext
+): MenuItemConstructorOptions[] {
+  return [
+    {
+      label: context.appName,
+      submenu: [
+        { role: 'about' },
+        { label: `Version ${context.version}`, enabled: false },
+        { label: `Build ${context.buildSha}`, enabled: false },
+        ...(context.onCheckForUpdates
+          ? [
+              {
+                label: 'Check for Updates…',
+                click: context.onCheckForUpdates,
+              },
+            ]
+          : []),
+        separator(),
+        { role: 'hide' },
+        { role: 'hideOthers' },
+        { role: 'unhide' },
+        separator(),
+        { role: 'quit' },
+      ],
+    },
+    {
+      label: 'View',
+      submenu: [
+        {
+          label: 'Reload',
+          accelerator: 'CmdOrCtrl+R',
+          click: (_item, window) =>
+            context.onReloadWindow(window, { ignoringCache: false }),
+        },
+        {
+          label: 'Retry Startup',
+          enabled: context.canRetryStartup,
+          click: context.onRetryStartup,
+        },
+      ],
+    },
+    {
+      label: 'Window',
+      submenu: [
+        { role: 'minimize' },
+        { role: 'zoom' },
+        separator(),
+        { role: 'front' },
+      ],
+    },
+  ];
+}
+
 export function buildApplicationMenuTemplate(
   context: ApplicationMenuContext
 ): MenuItemConstructorOptions[] {

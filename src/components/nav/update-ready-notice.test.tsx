@@ -90,7 +90,7 @@ afterEach(() => {
 });
 
 function installApi(productUpdates = true) {
-  const restartUpdate = vi.fn(async () => undefined);
+  const restartUpdate = vi.fn(async () => 'started' as const);
   installBridgeDouble({
     platform: 'darwin',
     app: {
@@ -132,6 +132,8 @@ function installApi(productUpdates = true) {
                 liveSessions: 0,
                 error: null,
                 enabled: true,
+                ready: null,
+                lastCheck: null,
                 disabledReason: null,
                 logPath: null,
               }),
@@ -208,13 +210,15 @@ describe('UpdateReadyNotice', () => {
         liveSessions: 4,
         error: null,
         enabled: true,
+        ready: { version: '1.1.0', staged: false },
+        lastCheck: null,
         disabledReason: null,
         logPath: null,
       })
     );
     expect(screen.getByText(/ready to install/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /Restart to Update/ }));
-    expect(restart).toHaveBeenCalledOnce();
+    expect(restart).toHaveBeenCalledWith('1.1.0');
   });
 
   it('states that the current build remains installed after failure', async () => {
@@ -230,6 +234,8 @@ describe('UpdateReadyNotice', () => {
         liveSessions: 0,
         error: 'network unavailable',
         enabled: true,
+        ready: null,
+        lastCheck: null,
         disabledReason: null,
         logPath: '/tmp/updater.jsonl',
       })
@@ -254,6 +260,8 @@ describe('UpdateReadyNotice', () => {
         liveSessions: 0,
         error: null,
         enabled: true,
+        ready: null,
+        lastCheck: null,
         disabledReason: null,
         logPath: null,
       })
@@ -277,6 +285,8 @@ describe('UpdateReadyNotice', () => {
       liveSessions: 1,
       error: null,
       enabled: true,
+      ready: { version: '1.1.0', staged: false },
+      lastCheck: null,
       disabledReason: null,
       logPath: null,
     };
@@ -288,6 +298,14 @@ describe('UpdateReadyNotice', () => {
     );
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
     act(() => emitStatus?.({ ...ready, availableVersion: '1.2.0' }));
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    act(() =>
+      emitStatus?.({
+        ...ready,
+        availableVersion: '1.2.0',
+        ready: { version: '1.2.0', staged: false },
+      })
+    );
     expect(screen.getByRole('status')).toBeInTheDocument();
     expect(restart).not.toHaveBeenCalled();
   });
@@ -322,6 +340,8 @@ describe('UpdateReadyNotice', () => {
       liveSessions: 0,
       error: 'Could not locate update bundle',
       enabled: true,
+      ready: null,
+      lastCheck: null,
       disabledReason: null,
       logPath: null,
     };
@@ -347,6 +367,8 @@ describe('UpdateReadyNotice', () => {
         liveSessions: 0,
         error: 'network unavailable',
         enabled: true,
+        ready: null,
+        lastCheck: null,
         disabledReason: null,
         logPath: null,
       })
@@ -475,6 +497,8 @@ describe('UpdateReadyNotice', () => {
       liveSessions: 1,
       error: null,
       enabled: true,
+      ready: { version: '1.1.0', staged: false },
+      lastCheck: null,
       disabledReason: null,
       logPath: null,
     };
@@ -483,7 +507,7 @@ describe('UpdateReadyNotice', () => {
       productUpdateNotice(downloaded)!.id
     );
     fireEvent.click(notice()!.querySelector('[data-update-action="restart"]')!);
-    expect(restart).toHaveBeenCalledOnce();
+    expect(restart).toHaveBeenCalledWith('1.1.0');
 
     act(() =>
       emitShutdown?.(
@@ -580,6 +604,8 @@ describe('UpdateReadyNotice', () => {
         liveSessions: 0,
         error: null,
         enabled: true,
+        ready: { version: '1.1.0', staged: false },
+        lastCheck: null,
         disabledReason: null,
         logPath: null,
       };
@@ -771,6 +797,8 @@ describe("What's new", () => {
     liveSessions: 0,
     error: null,
     enabled: true,
+    ready: null,
+    lastCheck: null,
     disabledReason: null,
     logPath: null,
     ...patch,

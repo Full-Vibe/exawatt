@@ -473,13 +473,19 @@ describe('Restart to Update', () => {
     expect(restartForUpdate).not.toHaveBeenCalled();
   });
 
-  it('records a restart that could not begin', async () => {
-    const { restart, restartForUpdate } = await ready();
+  // BUG-365 (7.4): a restart that threw in main ended in nothing on screen.
+  it('says a restart that could not begin, and keeps the version ready', async () => {
+    const { restart, restartForUpdate, status } = await ready();
     restartForUpdate.mockRejectedValue(new Error('coordinator threw'));
 
     expect(restart('1.1.0')).toBe('started');
     await vi.advanceTimersByTimeAsync(0);
     expect(events()).toContain('updater.restart-failed');
+    expect(status()).toMatchObject({
+      phase: 'error',
+      error: 'The restart did not start. coordinator threw',
+      ready: { version: '1.1.0', staged: false },
+    });
   });
 
   it('keeps the refused version ready, so the restart can be tried again', async () => {

@@ -87,6 +87,8 @@ export function UpdateReadyNotice() {
   const [installRefused, setInstallRefused] = useState(false);
   // The Cancel request itself did not reach main (BUG-355, 7.4).
   const [cancelFailed, setCancelFailed] = useState(false);
+  // The request to restart never reached main, so nothing else will say so.
+  const [restartUnsent, setRestartUnsent] = useState(false);
   const installedReads = useLatestRequest();
   const statusReads = useLatestRequest();
   const dismissalReads = useLatestRequest();
@@ -221,7 +223,7 @@ export function UpdateReadyNotice() {
     ? shutdown.cancellable && !shutdown.waitingOn
       ? 'Waiting for your confirmation…'
       : shutdown.phase === 'preparing'
-        ? `Preparing ${productName} ${status?.availableVersion ?? 'update'}…`
+        ? `Preparing ${productName} ${status?.ready?.version ?? status?.availableVersion ?? 'update'}…`
         : shutdown.phase === 'checkpointing'
           ? 'Saving Session state…'
           : shutdown.phase === 'stopping'
@@ -238,7 +240,7 @@ export function UpdateReadyNotice() {
             : status?.phase === 'downloading'
               ? `Downloading ${productName} ${status.availableVersion} · ${Math.round(status.percent ?? 0)}%`
               : status?.phase === 'downloaded'
-                ? `${productName} ${status.availableVersion} is ready to install.`
+                ? `${productName} ${status.ready?.version ?? status.availableVersion} is ready to install.`
                 : // the reason is the whole value of this line: without it a
                   // stuck user can only report "it failed" (ENG-030 OS1.6)
                   `Update failed, so ${productName} ${status?.currentVersion} stays installed. ${status?.error ?? 'No reason was reported.'}`;
@@ -246,6 +248,34 @@ export function UpdateReadyNotice() {
   const dismissed = showLocal ? localNotice : (news ?? productNotice);
   const waitingOn = shutdownActive ? shutdown.waitingOn : null;
   const cancelUnsent = shutdownActive && shutdown.cancellable && cancelFailed;
+  // The version main holds downloaded. It stays through a later failed
+  // check, a newer download and a refused install, so the restart stays
+  // offered beside whatever the line above says (BUG-365).
+  const readyVersion =
+    !shutdownActive && !showLocal && !news
+      ? (status?.ready?.version ?? null)
+      : null;
+
+  // Names the version the button was shown for: main refuses a restart into
+  // a download that replaced it, and the status it holds now is read back.
+  const restartToUpdate = (version: string) => {
+    const updates = window.electron?.app?.updates;
+    if (!updates) return;
+    setRestartUnsent(false);
+    void updates
+      .restart(version)
+      .then(outcome => {
+        if (outcome === 'started') return;
+        const ticket = statusReads.begin();
+        void updates
+          .getStatus()
+          .then(next => {
+            if (ticket.current) setStatus(next);
+          })
+          .catch(() => undefined);
+      })
+      .catch(() => setRestartUnsent(true));
+  };
 
   return (
     <NoticeLaneItem lane="update">
@@ -261,11 +291,13 @@ export function UpdateReadyNotice() {
                   (status?.phase === 'checking' ||
                     status?.phase === 'downloading'))
               ? 'pending'
-              : showLocal || status?.phase === 'downloaded'
-                ? 'success'
-                : status?.phase === 'error'
-                  ? 'error'
-                  : 'neutral'
+              : readyVersion && restartUnsent
+                ? 'error'
+                : showLocal || status?.phase === 'downloaded'
+                  ? 'success'
+                  : status?.phase === 'error'
+                    ? 'error'
+                    : 'neutral'
         }
         title={message}
         description={
@@ -275,6 +307,8 @@ export function UpdateReadyNotice() {
               ? WAITING_ON[waitingOn]
               : shutdownActive && shutdown.cancellable
                 ? 'If the dialog is missing, cancel and try again.'
+                : readyVersion && restartUnsent
+                  ? 'The restart did not start. Try again.'
                 : !shutdownActive &&
                     !news &&
                     (showLocal || status?.phase === 'downloaded')
@@ -306,15 +340,13 @@ export function UpdateReadyNotice() {
                 <ArrowUpRight className="size-4" aria-hidden="true" />
               </a>
             </Button>
-          ) : !shutdownActive &&
-            !showLocal &&
-            status?.phase === 'downloaded' ? (
+          ) : readyVersion ? (
             <Button
               type="button"
               size="sm"
               variant="outline"
               data-update-action="restart"
-              onClick={() => void window.electron?.app?.updates?.restart()}
+              onClick={() => restartToUpdate(readyVersion)}
             >
               <RefreshCw className="size-4" aria-hidden="true" />
               Restart to Update

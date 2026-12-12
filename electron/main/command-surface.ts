@@ -37,6 +37,8 @@ import {
 import type { ShutdownCoordinator } from './shutdown-coordinator';
 import type { ShutdownSequence } from './shutdown-sequence';
 import { registerSystemShortcutIPC } from './system-shortcuts';
+import { UPDATES_NOT_STARTED_DIALOG } from './update-check-scheduler';
+import type { NavigateOutcome } from './window';
 import type {
   CommandEnginePhase,
   ElectronAuthError,
@@ -52,9 +54,57 @@ import type {
  * What the rest of main needs from that runtime lives on `CommandRuntime`,
  * which starts empty and is filled here. Every reader treats an empty field as
  * "not started yet", the same way the module globals it replaces did.
+ *
+ * Bootstrap can be run again after it fails (BUG-365). Each step that reads,
+ * constructs or registers something is named in `StartupSteps`; a step that
+ * finished answers from there, so a retry resumes at the step that failed
+ * and nothing is registered or read twice.
  */
 
+const messageOf = (error: unknown) =>
+  error instanceof Error ? error.message : String(error);
+
+/** What startup has finished, and which step stopped the last attempt. */
+export class StartupSteps {
+  private readonly done = new Map<string, unknown>();
+  /** The first step that threw in the current attempt. */
+  failed: string | null = null;
+
+  /** A new attempt: what finished stays finished. */
+  begin(): void {
+    this.failed = null;
+  }
+
+  /** Runs a step that has not finished; answers from the record when it has. */
+  once<T>(name: string, run: () => T): T {
+    if (this.done.has(name)) return this.done.get(name) as T;
+    try {
+      const value = run();
+      this.done.set(name, value);
+      return value;
+    } catch (error) {
+      this.failed ??= name;
+      throw error;
+    }
+  }
+
+  async onceAsync<T>(name: string, run: () => Promise<T>): Promise<T> {
+    if (this.done.has(name)) return this.done.get(name) as T;
+    try {
+      const value = await run();
+      this.done.set(name, value);
+      return value;
+    } catch (error) {
+      this.failed ??= name;
+      throw error;
+    }
+  }
+}
+
 export class CommandRuntime {
+  readonly startup = new StartupSteps();
+  /** `main.jsonl`, once the composition root has opened it. */
+  record: DiagnosticRecorder = () => {};
   hostPower: HostPowerObserver | null = null;
   ptySessions: PtySessionManager | null = null;
   shutdownCoordinator: ShutdownCoordinator | null = null;
@@ -93,13 +143,17 @@ export class CommandRuntime {
     toVersion: string | null;
     reason: string;
   } = reason => ({ fromVersion: '', toVersion: null, reason });
+  /** Until the updater runtime loads, asking says so (it used to do nothing). */
   checkForUpdatesFromMenu: (
     dialogs: Pick<NativeDialogBroker<BrowserWindow>, 'messageBox'>
-  ) => Promise<void> = async () => {};
+  ) => Promise<void> = async dialogs => {
+    await dialogs.messageBox(null, { ...UPDATES_NOT_STARTED_DIALOG });
+  };
   /** Null until the updater runtime loads; the report says so rather than
    *  inventing an idle status (ENG-025 F5). */
   currentUpdateStatus: () => Record<string, unknown> | null = () => null;
-  /** The workspace has been loaded once, so a new window opens straight to it. */
+  /** The engine is ready and the renderer serves, so a window opens straight
+   *  to the workspace. It does not wait on the first workspace load. */
   startupComplete = false;
   installedBuildWatch: ReturnType<typeof watchInstalledBuild> | null = null;
 
@@ -119,7 +173,9 @@ export class CommandRuntime {
     this.googlePlanAccount?.dispose();
     this.usageAlerts?.dispose();
     void this.disposeConnectedSources().catch(error =>
-      console.error('[shutdown] connected sources did not close', error)
+      this.record('shutdown.connected-sources-not-closed', {
+        message: messageOf(error),
+      })
     );
   }
   disposeConnectedSources: () => Promise<void> = async () => {};
@@ -217,8 +273,11 @@ interface CommandSurfaceDependencies {
   rebuildMenu: () => void;
   mainDiagnostics: DiagnosticRecorder;
   setEnginePhase: (phase: CommandEnginePhase) => void;
-  /** Navigates the main window to the workspace, if it still exists. */
-  enterWorkspace: () => Promise<void>;
+  /** Navigates the main window to the workspace, if it still exists. The
+   *  answer says whether it loaded; a rejection is a load that failed. */
+  enterWorkspace: () => Promise<NavigateOutcome | void>;
+  /** True once a shutdown is past its confirmation. */
+  isShuttingDown: () => boolean;
   /** `app.quit()`: the test updater's install ends the app with it. */
   quitApp: () => void;
   loadRuntime?: () => Promise<CommandRuntimeModules>;
@@ -233,6 +292,9 @@ export async function bootstrapCommandSurface(
   deps: CommandSurfaceDependencies
 ): Promise<void> {
   const { runtime, startupScreen } = deps;
+  const steps = runtime.startup;
+  steps.begin();
+  runtime.record = deps.mainDiagnostics;
   const { app } = deps.electron;
   const userDataPath = () => app.getPath('userData');
   const buildInfo = deps.build.buildInfo;
@@ -245,30 +307,34 @@ export async function bootstrapCommandSurface(
   const productUpdateFeedUrl =
     distribution.updates?.feedUrl ??
     (testUpdate ? 'https://updates.invalid/test' : null);
-  const rendererReady = deps.rendererReady().then(url => {
-    // The trusted origin is established by the step that establishes the
-    // origin. It used to be set at the tail of bootstrap, which meant the
-    // engine-state channel — the one surface whose whole job is to report a
-    // failed bootstrap — would have rejected its own renderer (BUG-016).
-    deps.setTrustedRendererOrigin(url);
-    startupScreen.update({
-      progress: 0.62,
-      label: 'Renderer online',
-      detail: 'Local command surface is accepting connections',
+  const rendererReady = steps
+    .onceAsync('renderer', () => deps.rendererReady())
+    .then(url => {
+      // The trusted origin is established by the step that establishes the
+      // origin. It used to be set at the tail of bootstrap, which meant the
+      // engine-state channel — the one surface whose whole job is to report a
+      // failed bootstrap — would have rejected its own renderer (BUG-016).
+      deps.setTrustedRendererOrigin(url);
+      startupScreen.update({
+        progress: 0.62,
+        label: 'Renderer online',
+        detail: 'Local command surface is accepting connections',
+      });
+      return url;
     });
-    return url;
-  });
 
-  const runtimeReady = (deps.loadRuntime ?? loadCommandRuntimeModules)().then(
-    modules => {
+  const runtimeReady = steps
+    .onceAsync('runtime-modules', () =>
+      (deps.loadRuntime ?? loadCommandRuntimeModules)()
+    )
+    .then(modules => {
       startupScreen.update({
         progress: 0.36,
         label: 'Command engine loaded',
         detail: 'Agent and Session services are initializing',
       });
       return modules;
-    }
-  );
+    });
 
   const [trustedRendererUrl, modules] = await Promise.all([
     rendererReady,
@@ -299,9 +365,9 @@ export async function bootstrapCommandSurface(
   runtime.isLinkOutcome = modules.auth.isElectronAuthLinkOutcome;
 
   const logDirectory = path.join(userDataPath(), 'logs');
-  const authLogPath = path.join(logDirectory, 'auth.jsonl');
-  const recordAuthDiagnostic =
-    modules.authDiagnostics.createPersistentAuthDiagnostics({
+  const recordAuthDiagnostic = steps.once('auth-diagnostics', () => {
+    const authLogPath = path.join(logDirectory, 'auth.jsonl');
+    const recorder = modules.authDiagnostics.createPersistentAuthDiagnostics({
       logPath: authLogPath,
       context: {
         buildSha: buildInfo.sha,
@@ -314,10 +380,12 @@ export async function bootstrapCommandSurface(
         arch: process.arch,
       },
     });
-  runtime.recordAuthDiagnostic = recordAuthDiagnostic;
-  recordAuthDiagnostic('auth.runtime.ready', {
-    transport: 'electron.net.fetch',
-    logPath: authLogPath,
+    runtime.recordAuthDiagnostic = recorder;
+    recorder('auth.runtime.ready', {
+      transport: 'electron.net.fetch',
+      logPath: authLogPath,
+    });
+    return recorder;
   });
 
   // Chromium's network stack, not Node's: the account reads leave from the
@@ -333,27 +401,36 @@ export async function bootstrapCommandSurface(
     'electron.net.fetch'
   );
 
-  runtime.authCoordinator = new modules.auth.ElectronAuthCoordinator({
-    expectedRendererOrigin: trustedRendererUrl,
-    openExternal: url => deps.electron.shell.openExternal(url),
-    cookies: createElectronAuthCookies(
-      deps.electron.session.defaultSession.cookies,
-      trustedRendererUrl,
-      recordAuthDiagnostic
-    ),
-    fetch: authFetch,
-    recordDiagnostic: recordAuthDiagnostic,
+  steps.once('auth-coordinator', () => {
+    runtime.authCoordinator = new modules.auth.ElectronAuthCoordinator({
+      expectedRendererOrigin: trustedRendererUrl,
+      openExternal: url => deps.electron.shell.openExternal(url),
+      cookies: createElectronAuthCookies(
+        deps.electron.session.defaultSession.cookies,
+        trustedRendererUrl,
+        recordAuthDiagnostic
+      ),
+      fetch: authFetch,
+      recordDiagnostic: recordAuthDiagnostic,
+    });
   });
-  const runStateStore = new modules.runState.RunStateStore(
-    path.join(userDataPath(), 'run-state.json'),
-    app.getVersion()
-  );
-  runtime.runStateStore = runStateStore;
+  // The run record is read once: a second `begin` would read this run as
+  // the interrupted one before it.
   const [, recovery] = await Promise.all([
-    ptySessions.configurePersistence(path.join(userDataPath(), 'sessions')),
-    runStateStore.begin(),
+    steps.onceAsync('session-persistence', () =>
+      ptySessions.configurePersistence(path.join(userDataPath(), 'sessions'))
+    ),
+    steps.onceAsync('run-record', async () => {
+      const runStateStore = new modules.runState.RunStateStore(
+        path.join(userDataPath(), 'run-state.json'),
+        app.getVersion()
+      );
+      const previous = await runStateStore.begin();
+      runtime.runStateStore = runStateStore;
+      runtime.previousRun = previous;
+      return previous;
+    }),
   ]);
-  runtime.previousRun = recovery;
   startupScreen.update({
     progress: 0.78,
     label: 'Session index restored',
@@ -364,8 +441,11 @@ export async function bootstrapCommandSurface(
   // they must exist. Adding a module's channels is a row here; adding one of
   // main's own channels is an entry in its table (`ipc-table.ts`). The two
   // consumption rows construct their services where the channels need them,
-  // so a constructor that throws leaves every earlier row registered.
-  registerIpcModules([
+  // so a constructor that throws leaves every earlier row registered. A
+  // retried startup skips the rows that finished. A row that threw part way
+  // through its own channels cannot be registered again in this process:
+  // the retry fails on its first channel and says so.
+  const ipcRows: Parameters<typeof registerIpcModules>[0] = [
     {
       id: 'agent-sources',
       register: () => modules.agentSourcesIpc.registerAgentSourcesIPC(),
@@ -489,22 +569,36 @@ export async function bootstrapCommandSurface(
       },
     },
     { id: 'analytics', register: registerAnalyticsIPC },
-  ]);
-  const shutdownCoordinator = new modules.shutdown.ShutdownCoordinator(
-    deps.shutdownSequence.coordinatorDependencies({
-      sessions: ptySessions,
-      shutdownCopy: modules.shutdown.shutdownCopy,
-      markClean: intent =>
-        runtime.runStateStore?.markClean(intent) ?? Promise.resolve(),
-    })
+  ];
+  registerIpcModules(
+    ipcRows.map(row => ({
+      id: row.id,
+      register: () => steps.once(`ipc:${row.id}`, row.register),
+    }))
   );
-  runtime.shutdownCoordinator = shutdownCoordinator;
+  const shutdownCoordinator = steps.once('shutdown-coordinator', () => {
+    const coordinator = new modules.shutdown.ShutdownCoordinator(
+      deps.shutdownSequence.coordinatorDependencies({
+        sessions: ptySessions,
+        shutdownCopy: modules.shutdown.shutdownCopy,
+        markClean: intent =>
+          runtime.runStateStore?.markClean(intent) ?? Promise.resolve(),
+      })
+    );
+    runtime.shutdownCoordinator = coordinator;
+    return coordinator;
+  });
   if (productUpdateFeedUrl !== null) {
-    modules.updater.registerProductUpdater(
-      productUpdateFeedUrl,
-      () => runtime.liveSessionCount(),
-      () => shutdownCoordinator.request('update'),
-      testUpdate ? createTestUpdaterBoundary(testUpdate, deps.quitApp) : null
+    steps.once('updater-registered', () =>
+      modules.updater.registerProductUpdater({
+        feedUrl: productUpdateFeedUrl,
+        countLiveSessions: () => runtime.liveSessionCount(),
+        restartForUpdate: () => shutdownCoordinator.request('update'),
+        isShuttingDown: deps.isShuttingDown,
+        double: testUpdate
+          ? createTestUpdaterBoundary(testUpdate, deps.quitApp)
+          : null,
+      })
     );
   }
   deps.rebuildMenu();
@@ -515,25 +609,37 @@ export async function bootstrapCommandSurface(
   });
 
   deps.setEnginePhase('ready');
+  runtime.startupComplete = true;
+
+  // Everything the engine being ready allows starts here. These used to
+  // wait behind the first workspace load, which had no deadline: a load
+  // that never finished left the run with no update checks, no installed
+  // build watch and Check for Updates calling the copy unsigned (BUG-365).
+  steps.once('installed-build-watch', () => {
+    runtime.installedBuildWatch = watchInstalledBuild({
+      statePath: path.join(userDataPath(), 'update-state.json'),
+      currentSha: buildInfo.sha,
+      allWindows: () => deps.electron.BrowserWindow.getAllWindows(),
+      record: deps.mainDiagnostics,
+    });
+  });
+  if (productUpdateFeedUrl !== null) {
+    steps.once('updater-started', () =>
+      modules.updater.startProductUpdater(
+        buildInfo.delivery === 'signed',
+        recovery.installFailure,
+        runtime.hostPower
+      )
+    );
+  }
+  if (!deps.isDev) {
+    steps.once('renderer-prune', () => deps.pruneRendererLeftovers());
+  }
 
   // The engine is ready whatever this one navigation does. A reload landing
   // during it aborts the load, and letting that reject here reported
-  // "Command engine paused" over a working engine and skipped every step
-  // below, the updater included.
+  // "Command engine paused" over a working engine.
   await enterWorkspace(deps);
-  runtime.startupComplete = true;
-  runtime.installedBuildWatch = watchInstalledBuild({
-    statePath: path.join(userDataPath(), 'update-state.json'),
-    currentSha: buildInfo.sha,
-    allWindows: () => deps.electron.BrowserWindow.getAllWindows(),
-  });
-  if (productUpdateFeedUrl !== null) {
-    modules.updater.startProductUpdater(
-      buildInfo.delivery === 'signed',
-      recovery.installFailure
-    );
-  }
-  if (!deps.isDev) deps.pruneRendererLeftovers();
 }
 
 /**
@@ -542,23 +648,25 @@ export async function bootstrapCommandSurface(
  * a reload opens the workspace (`reloadWindow`), because startup is complete.
  */
 async function enterWorkspace(
-  deps: Pick<CommandSurfaceDependencies, 'enterWorkspace' | 'startupScreen'> & {
-    logError?: (message: string, error: unknown) => void;
-  }
+  deps: Pick<
+    CommandSurfaceDependencies,
+    'enterWorkspace' | 'startupScreen' | 'mainDiagnostics'
+  >
 ): Promise<boolean> {
-  let failure: unknown;
+  let failure = '';
   for (let attempt = 0; attempt < WORKSPACE_ENTRY_ATTEMPTS; attempt += 1) {
     try {
-      await deps.enterWorkspace();
-      return true;
+      const outcome = await deps.enterWorkspace();
+      // No window to load into: the next one opens on the workspace.
+      if (outcome !== 'timed-out') return outcome !== 'no-window';
+      // Still loading at its deadline. Another load would only abort it.
+      failure = 'The workspace was still loading at its deadline';
+      break;
     } catch (error) {
-      failure = error;
+      failure = messageOf(error);
     }
   }
-  (deps.logError ?? ((message, cause) => console.error(message, cause)))(
-    '[startup] workspace did not open',
-    failure
-  );
+  deps.mainDiagnostics('startup.workspace-not-opened', { message: failure });
   deps.startupScreen.update({
     progress: ENTERING_WORKSPACE_PROGRESS,
     label: 'Workspace did not open',
@@ -583,6 +691,7 @@ export function reloadWindow(
     isWorkspaceTarget: (url: string) => boolean;
     workspaceUrl: () => string;
     reload: (focused: unknown, options: { ignoringCache: boolean }) => void;
+    record: DiagnosticRecorder;
   },
   focused: unknown,
   options: { ignoringCache: boolean }
@@ -593,18 +702,22 @@ export function reloadWindow(
     win &&
     !deps.isWorkspaceTarget(win.webContents.getURL())
   ) {
-    void win
-      .loadURL(deps.workspaceUrl())
-      .catch(error => console.error('[window] workspace did not open', error));
+    void win.loadURL(deps.workspaceUrl()).catch(error =>
+      deps.record('window.workspace-not-opened', {
+        message: messageOf(error),
+      })
+    );
     return;
   }
   deps.reload(focused, options);
 }
 
 /**
- * Says a failed bootstrap on the splash AND on the wire. Without the second
- * half, a renderer that reaches a product surface anyway shows a complete,
- * zeroed local read (BUG-016).
+ * Says a failed bootstrap on the splash, on the wire AND in `main.jsonl`.
+ * Without the wire, a renderer that reaches a product surface anyway shows a
+ * complete, zeroed local read (BUG-016). Without the record, the cause went
+ * to a console nobody has in a packaged app (BUG-365). The splash's failed
+ * state carries Try Again.
  */
 export function reportCommandSurfaceFailure(
   error: unknown,
@@ -615,13 +728,19 @@ export function reportCommandSurfaceFailure(
       stage(): StartupStage;
       update(stage: StartupStage): void;
     };
-    logError?: (message: string, error: unknown) => void;
+    record: DiagnosticRecorder;
+    /** Which try this was, and the step that stopped it. */
+    attempt: number;
+    step: string | null;
   }
 ): void {
-  (deps.logError ?? ((message, cause) => console.error(message, cause)))(
-    '[startup] command surface failed',
-    error
-  );
+  deps.record('startup.failed', {
+    attempt: deps.attempt,
+    step: deps.step ?? 'unknown',
+    name: error instanceof Error ? error.name : 'Error',
+    message: messageOf(error),
+    stack: error instanceof Error ? (error.stack ?? null) : null,
+  });
   deps.setEnginePhase('paused');
   deps.startupScreen.update({
     progress: deps.startupScreen.stage().progress,
