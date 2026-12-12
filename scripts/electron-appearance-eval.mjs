@@ -67,7 +67,7 @@ const autoPreferences = () =>
   appearancePreferences({ mode: 'auto', ...AUTO_PAIR });
 const manualPreferences = themeId =>
   appearancePreferences({ mode: 'manual', themeId });
-const classicRecovery = manualPreferences('exawatt-classic-dark');
+const damagedMirror = '{';
 
 function scenarioUserData(name) {
   const directory = join(root, name);
@@ -96,7 +96,16 @@ function normalizeHex(value) {
 }
 
 async function setMockSystemAppearance(app, appearance) {
-  await app.evaluate(({ nativeTheme }, next) => {
+  await app.evaluate(({ app, nativeTheme }, next) => {
+    // A focus refresh re-reads settings and returns Auto to the real OS.
+    // Keep the simulated OS active across focus changes, including when
+    // the scenario switches it live. Leave manual selections alone.
+    const key = Symbol.for('exawatt.eval.mockAppearance');
+    if (app[key]) app.off('browser-window-focus', app[key]);
+    app[key] = () => {
+      if (nativeTheme.themeSource === 'system') nativeTheme.themeSource = next;
+    };
+    app.on('browser-window-focus', app[key]);
     nativeTheme.themeSource = next;
   }, appearance);
 }
@@ -181,7 +190,6 @@ async function inspectRenderer(app, page, label, expected) {
         foreground: bodyStyle.color,
         settings: await window.electron?.settings?.get(),
         native: await window.electron?.app?.appearance?.(),
-        mirror: mirror ? JSON.parse(mirror) : null,
         mirrorRaw: mirror,
         appearanceTrace: window.__EXAWATT_APPEARANCE_TRACE__ ?? [],
       };
@@ -311,11 +319,21 @@ async function inspectRenderer(app, page, label, expected) {
       `${label} settings preference mismatch`
     );
   }
-  assertDeep(
-    renderer.mirror,
-    expected.mirrorAppearance,
-    `${label} bootstrap mirror mismatch`
-  );
+  // An unreadable settings file can supply a recovery theme for this
+  // launch, but cannot authorize a new persisted preference.
+  if (expected.unreadable) {
+    assertDeep(
+      renderer.mirrorRaw,
+      damagedMirror,
+      `${label} overwrote the mirror without a readable preference`
+    );
+  } else {
+    assertDeep(
+      renderer.mirrorRaw ? JSON.parse(renderer.mirrorRaw) : null,
+      expected.mirrorAppearance,
+      `${label} bootstrap mirror mismatch`
+    );
+  }
 
   await page.screenshot({ path: join(screenshots, `${label}.png`) });
   return { renderer, native };
@@ -374,7 +392,6 @@ async function launch(
         startup
       );
 
-      if (mockAuto) await setMockSystemAppearance(app, osAppearance);
       // withElectronApp resolves after the initial window has begun loading,
       // so addInitScript cannot observe that document retroactively. Let that
       // navigation reach its own DOM boundary before replacing it; otherwise
@@ -385,6 +402,9 @@ async function launch(
       await page.waitForURL(`${BASE}/workspace`, {
         waitUntil: 'domcontentloaded',
       });
+      // Completing startup can reapply the stored system source. Inject
+      // the simulated OS change only once that navigation has committed.
+      if (mockAuto) await setMockSystemAppearance(app, osAppearance);
       await page.reload({ waitUntil: 'domcontentloaded' });
       // Wait for the reloaded Workspace itself, not for a request it may make.
       // This used to wait for the keyboard-override server action's POST, so a
@@ -757,8 +777,9 @@ try {
     },
     async (_app, page) => {
       await page.locator('[data-command-altitude]').waitFor();
-      await page.evaluate(() =>
-        localStorage.setItem('exawatt.appearance.v1', '{')
+      await page.evaluate(
+        value => localStorage.setItem('exawatt.appearance.v1', value),
+        damagedMirror
       );
     }
   );
@@ -782,7 +803,6 @@ try {
         themeId: 'exawatt-classic-dark',
         nativeSource: 'dark',
         unreadable: true,
-        mirrorAppearance: classicRecovery,
         bootstrapThemeId: 'exawatt-classic-dark',
       });
       // A settings file that fails its stored schema is set aside whole and

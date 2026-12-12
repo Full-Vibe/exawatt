@@ -149,8 +149,8 @@ try {
           `The second copy did not say it handed off:\n${handedOff.output}`
         );
       }
-      const [answered] = await waitFor(
-        () => mainEvents(profile, 'instance.second-launch'),
+      const answered = await waitFor(
+        () => mainEvents(profile, 'instance.second-launch')[0],
         'the running app to answer the second launch'
       );
       if (answered.presented !== 'hidden') {
