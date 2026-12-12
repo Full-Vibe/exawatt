@@ -535,6 +535,42 @@ describe('createDiagnosticsLog', () => {
     expect(diagnosticsLogHealth(logPath)).toBeNull();
   });
 
+  it('drains each log at quit after writing suppression counts, even if another log stays blocked', () => {
+    const blocked = path.join(directory, 'blocked');
+    const recovered = path.join(directory, 'recovered');
+    for (const dir of [blocked, recovered]) fs.writeFileSync(dir, '');
+    const otherPath = path.join(blocked, 'other.jsonl');
+    createDiagnosticsLog(otherPath)('other');
+    const logPath = path.join(recovered, 'main.jsonl');
+    const record = boundDiagnosticRecorder(createDiagnosticsLog(logPath), {
+      perMinute: 1,
+      perHour: 10,
+      perDay: 100,
+    });
+    record('x');
+    record('x');
+    fs.rmSync(recovered);
+
+    flushDiagnostics();
+    expect(healthOf(otherPath).unwritten).toHaveLength(1);
+    expect(diagnosticsLogHealth(logPath)).toBeNull();
+    expect(read(logPath)).toMatchObject([
+      { event: 'x' },
+      { event: 'x.suppressing' },
+      { event: 'x.suppressed', suppressed: 1 },
+      { event: 'diagnostics.log-recovered', held: 3, lost: 0 },
+    ]);
+
+    fs.rmSync(blocked);
+    flushDiagnostics();
+    vi.advanceTimersByTime(MINUTE);
+    expect(read(otherPath).map(line => line.event)).toEqual([
+      'other',
+      'diagnostics.log-recovered',
+    ]);
+    expect(read(logPath)).toHaveLength(4);
+  });
+
   it('bounds the lines it holds in memory and counts the ones it let go', () => {
     const blocker = path.join(directory, 'logs');
     fs.writeFileSync(blocker, '');
@@ -591,6 +627,92 @@ describe('createDiagnosticsLog', () => {
       held: 101,
       lost: 2,
     });
+    expect(diagnosticsLogHealth(logPath)).toBeNull();
+  });
+
+  it.each(['readSync', 'ftruncateSync'] as const)(
+    'repairs a partial append before replay after %s failed',
+    failedOperation => {
+      const logPath = path.join(directory, 'main.jsonl');
+      const record = createDiagnosticsLog(logPath);
+      record('before');
+      const append = fs.appendFileSync;
+      vi.spyOn(fs, 'appendFileSync').mockImplementationOnce(
+        (file, data, options) => {
+          const line = Buffer.from(String(data));
+          append(file, line.subarray(0, line.indexOf('é') + 1), options);
+          throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+        }
+      );
+      vi.spyOn(fs, failedOperation).mockImplementationOnce(() => {
+        throw Object.assign(new Error('temporarily unavailable'), {
+          code: 'EIO',
+        });
+      });
+
+      record('partial', { text: 'é' });
+      record('next');
+      expect(healthOf(logPath).unwritten).toHaveLength(2);
+      vi.advanceTimersByTime(30 * SECOND);
+
+      expect(read(logPath)).toMatchObject([
+        { event: 'before' },
+        { event: 'partial', text: 'é' },
+        { event: 'next' },
+        { event: 'diagnostics.log-recovered', held: 2, lost: 0 },
+      ]);
+      expect(diagnosticsLogHealth(logPath)).toBeNull();
+    }
+  );
+
+  it('does not lose or duplicate identical records when an uncertain complete line leaves the buffer', () => {
+    const logPath = path.join(directory, 'main.jsonl');
+    const record = createDiagnosticsLog(logPath);
+    const append = fs.appendFileSync;
+    vi.spyOn(fs, 'appendFileSync').mockImplementationOnce((...args) => {
+      append(...args);
+      throw new Error('close failed');
+    });
+    vi.spyOn(fs, 'readSync').mockImplementationOnce(() => {
+      throw new Error('inspection failed');
+    });
+    for (let n = 0; n < 101; n++) record('same');
+    expect(healthOf(logPath).lost).toBe(1);
+    flushDiagnostics();
+
+    const lines = read(logPath);
+    expect(lines.filter(line => line.event === 'same')).toHaveLength(101);
+    expect(lines.at(-1)).toMatchObject({
+      event: 'diagnostics.log-recovered',
+      held: 101,
+      lost: 0,
+    });
+  });
+
+  it('recognizes a complete recovery summary after its first inspection failed', () => {
+    const blocker = path.join(directory, 'logs');
+    fs.writeFileSync(blocker, '');
+    const logPath = path.join(blocker, 'main.jsonl');
+    const record = createDiagnosticsLog(logPath);
+    record('x');
+    fs.rmSync(blocker);
+    const append = fs.appendFileSync;
+    vi.spyOn(fs, 'appendFileSync')
+      .mockImplementationOnce(append)
+      .mockImplementationOnce((...args) => {
+        append(...args);
+        throw new Error('close failed');
+      });
+    vi.spyOn(fs, 'readSync').mockImplementationOnce(() => {
+      throw new Error('inspection failed');
+    });
+    vi.advanceTimersByTime(30 * SECOND);
+    expect(healthOf(logPath).unwritten).toHaveLength(0);
+    flushDiagnostics();
+    expect(read(logPath).map(line => line.event)).toEqual([
+      'x',
+      'diagnostics.log-recovered',
+    ]);
     expect(diagnosticsLogHealth(logPath)).toBeNull();
   });
 

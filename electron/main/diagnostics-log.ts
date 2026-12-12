@@ -153,9 +153,17 @@ function identityOf(event: string, fields: DiagnosticFields): string | null {
 /** Only sources with an outstanding timer belong here. */
 const pending = new Set<() => void>();
 
-/** The normal quit path runs these synchronously before unref'd timers die. */
+/** Quit first records outstanding counts, then gives each buffered log one
+ * synchronous attempt before its unref'd retry timer dies. */
 export function flushDiagnostics(): void {
   for (const flush of [...pending]) flush();
+  for (const log of [...failingLogs.values()]) {
+    try {
+      log.retry();
+    } catch {
+      // Even a broken clock or scheduler must not prevent another log's drain.
+    }
+  }
 }
 
 /**
@@ -357,19 +365,64 @@ const UNWRITTEN_TAIL_LINES = 100;
 /** How long a log that failed is left alone before the next attempt. */
 const WRITE_RETRY_MS = 30_000;
 
-const failingLogs = new Map<string, () => DiagnosticsLogHealth>();
+const failingLogs = new Map<
+  string,
+  { health(): DiagnosticsLogHealth; retry(): void }
+>();
 
 /** Null for healthy logs and logs this process did not open. */
 export function diagnosticsLogHealth(
   logPath: string
 ): DiagnosticsLogHealth | null {
-  return failingLogs.get(path.resolve(logPath))?.() ?? null;
+  return failingLogs.get(path.resolve(logPath))?.health() ?? null;
 }
 
 function errorCode(error: unknown): string {
   const code = (error as { code?: unknown } | null)?.code;
   if (typeof code === 'string') return code;
   return error instanceof Error ? error.name : 'unknown';
+}
+
+interface LogLine {
+  text: string;
+  /** A recovery summary accounts for losses up to its own write. */
+  summaryLost?: number;
+}
+
+/**
+ * An append can write a prefix before the disk fills, or fail on close
+ * after writing the whole line. Keep a complete line, undo only an exact
+ * prefix, and propagate inspection failures so no replay can race repair.
+ */
+function reconcileAppend(
+  logPath: string,
+  offset: number,
+  line: LogLine
+): boolean {
+  let fd: number;
+  try {
+    fd = fs.openSync(logPath, 'r+');
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') return false;
+    throw error;
+  }
+  try {
+    const added = fs.fstatSync(fd).size - offset;
+    if (added <= 0) return false;
+    const expected = Buffer.from(line.text);
+    const length = Math.min(added, expected.length);
+    const tail = Buffer.alloc(length);
+    if (fs.readSync(fd, tail, 0, length, offset) !== length)
+      throw Object.assign(new Error('Incomplete log tail read'), {
+        code: 'EIO',
+      });
+    if (!tail.equals(expected.subarray(0, length))) return false;
+    if (length === expected.length) return true;
+    fs.ftruncateSync(fd, offset);
+    return false;
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 /**
@@ -406,45 +459,31 @@ export function createDiagnosticsLog(
     retryAt: number;
     recovered: number;
   } | null = null;
-  const unwritten: string[] = [];
+  const unwritten: LogLine[] = [];
+  // A failed inspection leaves the write unresolved, even if its line
+  // later falls out of the bounded tail. Identity distinguishes repeats.
+  let uncertain: { offset: number; line: LogLine } | null = null;
   let lost = 0;
   let cancelRetry: (() => void) | null = null;
 
-  function append(line: string): void {
+  function append(line: LogLine): void {
     if (!directoryReady) {
       fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
       directoryReady = true;
     }
     let size = fs.existsSync(logPath) ? fs.statSync(logPath).size : 0;
-    const bytes = Buffer.byteLength(line);
+    const bytes = Buffer.byteLength(line.text);
     if (size > 0 && size + bytes > maxBytes) {
       fs.renameSync(logPath, `${logPath}.1`);
       size = 0;
     }
     try {
-      fs.appendFileSync(logPath, line, { encoding: 'utf8', mode: 0o600 });
+      fs.appendFileSync(logPath, line.text, { encoding: 'utf8', mode: 0o600 });
     } catch (error) {
-      // An append can write a prefix before a full disk stops it, or throw
-      // on close after writing the entire line. Only roll back bytes that
-      // match this writer's own incomplete line. A complete line stays put
-      // and must not be replayed.
-      if (!fs.existsSync(logPath)) throw error;
-      const fd = fs.openSync(logPath, 'r+');
-      try {
-        const added = fs.fstatSync(fd).size - size;
-        if (added > 0 && added <= bytes) {
-          const tail = Buffer.alloc(added);
-          if (
-            fs.readSync(fd, tail, 0, added, size) === added &&
-            tail.equals(Buffer.from(line).subarray(0, added))
-          ) {
-            if (added === bytes) return;
-            fs.ftruncateSync(fd, size);
-          }
-        }
-      } finally {
-        fs.closeSync(fd);
-      }
+      uncertain = { offset: size, line };
+      const complete = reconcileAppend(logPath, size, line);
+      uncertain = null;
+      if (complete) return;
       throw error;
     }
   }
@@ -482,12 +521,15 @@ export function createDiagnosticsLog(
     if (!failure) {
       const episode = { since: at, error: code, retryAt: 0, recovered: 0 };
       failure = episode;
-      failingLogs.set(key, () => ({
-        failingSince: new Date(episode.since).toISOString(),
-        error: episode.error,
-        unwritten: [...unwritten],
-        lost,
-      }));
+      failingLogs.set(key, {
+        retry,
+        health: () => ({
+          failingSince: new Date(episode.since).toISOString(),
+          error: episode.error,
+          unwritten: unwritten.map(line => line.text),
+          lost,
+        }),
+      });
     }
     failure.error = code;
     failure.retryAt = at + retryIn;
@@ -496,24 +538,56 @@ export function createDiagnosticsLog(
   /** A retry only finishes when its summary is on disk too. */
   function drain(at: number): void {
     if (!failure) return;
+    let summaryWritten = false;
+    if (uncertain) {
+      const { offset, line } = uncertain;
+      const complete = reconcileAppend(logPath, offset, line);
+      uncertain = null;
+      if (complete) {
+        if (line.summaryLost !== undefined) {
+          // A summary that made it already covers the prior batch. Only
+          // records buffered since that append belong to the next batch.
+          lost -= line.summaryLost;
+          failure.recovered = 0;
+          summaryWritten = unwritten.length === 0;
+        } else {
+          if (unwritten[0] === line) unwritten.shift();
+          else lost -= 1; // Already evicted, but present on disk.
+          failure.recovered += 1;
+        }
+      }
+    }
     while (unwritten.length > 0) {
       append(unwritten[0]);
       unwritten.shift();
       failure.recovered += 1;
     }
-    append(
-      lineOf(at, 'diagnostics.log-recovered', {
-        unwritableForMs: Math.max(0, at - failure.since),
-        error: failure.error,
-        held: failure.recovered,
-        lost,
-      })
-    );
+    if (!summaryWritten) {
+      append({
+        text: lineOf(at, 'diagnostics.log-recovered', {
+          unwritableForMs: Math.max(0, at - failure.since),
+          error: failure.error,
+          held: failure.recovered,
+          lost,
+        }),
+        summaryLost: lost,
+      });
+    }
     cancelRetry?.();
     cancelRetry = null;
     failure = null;
     failingLogs.delete(key);
     lost = 0;
+  }
+
+  function retry(): void {
+    const at = now();
+    try {
+      drain(at);
+    } catch (error) {
+      failed(at, error);
+      armRetry();
+    }
   }
 
   /** Held lines do not wait for the next record to be written. */
@@ -522,19 +596,13 @@ export function createDiagnosticsLog(
     cancelRetry = schedule(
       () => {
         cancelRetry = null;
-        const at = now();
-        try {
-          drain(at);
-        } catch (error) {
-          failed(at, error);
-          armRetry();
-        }
+        retry();
       },
       Math.max(0, failure.retryAt - now())
     );
   }
 
-  function keep(line: string): void {
+  function keep(line: LogLine): void {
     unwritten.push(line);
     if (unwritten.length > UNWRITTEN_TAIL_LINES) {
       unwritten.shift();
@@ -555,7 +623,7 @@ export function createDiagnosticsLog(
   return (event, fields = {}) => {
     try {
       const at = now();
-      const line = lineOf(at, event, fields);
+      const line = { text: lineOf(at, event, fields) };
       if (failure && at < failure.retryAt) {
         keep(line);
         return;
