@@ -11,7 +11,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ProjectOpener, useProjectOpenerState } from './project-opener';
 import { REMOTE_HOME_KIND } from '@/lib/projects/contract';
 import { installBridgeDouble } from '@/test-support/desktop-bridge-double';
-import type { DirectoryPickOutcome } from '@exawatt/core/desktop-bridge';
+import type {
+  DirectoryPickOutcome,
+  ProjectScanResult,
+} from '@exawatt/core/desktop-bridge';
 
 const { listProjects, projectRegistryScope, rebindProjectPath } = vi.hoisted(
   () => ({
@@ -360,6 +363,103 @@ describe('Project opener', () => {
       expect(window.electron!.dialog!.openDirectory).toHaveBeenCalledOnce()
     );
     await act(async () => finish({ status: 'cancelled' }));
+  });
+
+  const oldScan: ProjectScanResult = {
+    ok: true,
+    candidates: [{ projectDir: '/old/a', projectName: 'A', suggested: true }],
+  };
+
+  it.each(['failed', 'empty'])(
+    'keeps a newer %s scan authoritative when an earlier scan completes',
+    async outcome => {
+      const first = Promise.withResolvers<ProjectScanResult>();
+      const scan = vi.mocked(window.electron!.projects!.scanDirectory);
+      scan
+        .mockReturnValueOnce(first.promise)
+        .mockResolvedValueOnce(
+          outcome === 'failed'
+            ? { ok: false, error: 'Access denied' }
+            : { ok: true, candidates: [] }
+        );
+      vi.mocked(window.electron!.dialog!.openDirectory)
+        .mockResolvedValueOnce({ status: 'picked', path: '/old' })
+        .mockResolvedValueOnce({ status: 'picked', path: '/new' });
+      renderControlledProjectOpener({
+        workspaceProjects: [],
+        onOpenProject: vi.fn(),
+        onImportProjects: vi.fn(),
+      });
+      const start = document.querySelector('[data-project-route="import"]')!;
+      fireEvent.click(start);
+      await waitFor(() => expect(scan).toHaveBeenCalledWith('/old'));
+      await act(async () => {
+        fireEvent.click(start);
+      });
+      expect(scan).toHaveBeenLastCalledWith('/new');
+      await act(async () => first.resolve(oldScan));
+      expect(screen.queryByRole('checkbox')).toBeNull();
+      const confirm = document.querySelector('[data-project-import-confirm]');
+      if (outcome === 'failed') {
+        expect(screen.getByRole('alert')).toBeVisible();
+        expect(confirm).toBeNull();
+      } else {
+        expect(confirm).toBeDisabled();
+      }
+    }
+  );
+
+  it('forgets a scan still running when the chooser closes', async () => {
+    const first = Promise.withResolvers<ProjectScanResult>();
+    const scan = vi.mocked(window.electron!.projects!.scanDirectory);
+    scan.mockReturnValueOnce(first.promise);
+    const props = {
+      onOpenChange: vi.fn(),
+      workspaceProjects: [],
+      onOpenProject: vi.fn(),
+      onImportProjects: vi.fn(),
+    };
+    const view = render(
+      <ProjectOpener
+        {...props}
+        open
+        initialRoute="import"
+        importDirectory="/old"
+      />
+    );
+    await waitFor(() => expect(scan).toHaveBeenCalledWith('/old'));
+    view.rerender(<ProjectOpener {...props} open={false} />);
+    await act(async () => first.resolve(oldScan));
+    view.rerender(<ProjectOpener {...props} open />);
+    expect(document.querySelector('[data-project-import-review]')).toBeNull();
+    expect(
+      document.querySelector('[data-project-route="import"]')
+    ).toBeEnabled();
+  });
+
+  it('clears a completed selection as soon as a different folder is requested', async () => {
+    const second = Promise.withResolvers<ProjectScanResult>();
+    const scan = vi.mocked(window.electron!.projects!.scanDirectory);
+    scan.mockResolvedValueOnce(oldScan).mockReturnValueOnce(second.promise);
+    const props = {
+      open: true,
+      initialRoute: 'import' as const,
+      onOpenChange: vi.fn(),
+      workspaceProjects: [],
+      onOpenProject: vi.fn(),
+      onImportProjects: vi.fn(),
+    };
+    const view = render(<ProjectOpener {...props} importDirectory="/old" />);
+    expect(
+      await screen.findByRole('checkbox', { checked: true })
+    ).toBeVisible();
+    view.rerender(<ProjectOpener {...props} importDirectory="/new" />);
+    expect(document.querySelector('[data-project-import-confirm]')).toBeNull();
+    await act(async () =>
+      second.resolve({ ok: false, error: 'Access denied' })
+    );
+    expect(screen.getByRole('alert')).toBeVisible();
+    expect(screen.queryByRole('checkbox')).toBeNull();
   });
 
   it('scans a parent folder and imports the reviewed selection', async () => {

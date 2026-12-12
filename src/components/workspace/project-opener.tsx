@@ -107,6 +107,12 @@ export function useProjectOpenerState(): {
   };
 }
 
+/** Ask for a folder; the path, or null (the door says why, if it failed). */
+async function pickDirectory(title: string): Promise<string | null> {
+  const outcome = await requestDirectory(title);
+  return outcome.status === 'picked' ? outcome.path : null;
+}
+
 export function ProjectOpener({
   open,
   onOpenChange,
@@ -159,7 +165,10 @@ export function ProjectOpener({
     ReturnType<typeof extractRecentProjects>
   >([]);
   const [query, setQuery] = useState('');
-  const [loading, setLoading] = useState(false);
+  const [loadingLibrary, setLoadingLibrary] = useState(false);
+  const [scanning, setScanning] = useState(false);
+  const loading = loadingLibrary || scanning;
+  const importRequest = useRef<symbol | null>(null);
   const [readFailed, setReadFailed] = useState(false);
   const [registry, setRegistry] = useState<RegistryPosition>('local');
   const [error, setError] = useState<string | null>(null);
@@ -190,7 +199,7 @@ export function ProjectOpener({
     }
     let cancelled = false;
     let syncFailed = false;
-    setLoading(true);
+    setLoadingLibrary(true);
     setRegistry('local');
     setConnectSupported(Boolean(window.electron?.connectedSources));
     void Promise.all([
@@ -214,7 +223,7 @@ export function ProjectOpener({
       // "Local Projects" there told the operator his Projects lived on this
       // machine when they were in an account nobody could reach (BUG-190).
       setRegistry(syncFailed ? 'unavailable' : scope);
-      setLoading(false);
+      setLoadingLibrary(false);
     });
     return () => {
       cancelled = true;
@@ -266,13 +275,6 @@ export function ProjectOpener({
         })),
     [library]
   );
-
-  /** Ask for a folder; the path, or null (the door says why, if it failed). */
-  const pickDirectory = async (title: string): Promise<string | null> => {
-    setError(null);
-    const outcome = await requestDirectory(title);
-    return outcome.status === 'picked' ? outcome.path : null;
-  };
 
   // Connecting is a route out of this chooser, so it takes the screen the way
   // the native picker does: one modal at a time, and cancelling comes back to
@@ -327,6 +329,7 @@ export function ProjectOpener({
   };
 
   const browse = async () => {
+    setError(null);
     const dir = await pickDirectory('Open Project');
     if (!dir) return;
     try {
@@ -342,19 +345,25 @@ export function ProjectOpener({
     }
   };
 
-  const beginImport = async () => {
-    const dir = await pickDirectory('Choose a folder containing Projects');
-    if (dir) await reviewImport(dir);
-  };
-
-  /** Scan a picked folder and put its Projects up for review. */
-  const reviewImport = async (directory: string) => {
-    setLoading(true);
+  // The chooser can stay mounted across a close, and a second picker can
+  // open while the first scan is still running. Only the latest request
+  // owns the review, including its preselected folders and its failure.
+  const reviewImport = async (picked?: string) => {
+    const request = Symbol();
+    importRequest.current = request;
+    setCandidates(null);
+    setSelected(new Set());
     setError(null);
+    setScanning(false);
+    const directory =
+      picked ?? (await pickDirectory('Choose a folder containing Projects'));
+    if (!directory || request !== importRequest.current) return;
+    setScanning(true);
     try {
       const scan = await callBridge('projects.scanDirectory', () =>
         window.electron!.projects.scanDirectory(directory)
       );
+      if (request !== importRequest.current) return;
       if (scan.status !== 'answered') {
         setError('Couldn’t check that folder. Try again.');
         return;
@@ -375,22 +384,26 @@ export function ProjectOpener({
         )
       );
     } catch (cause) {
+      if (request !== importRequest.current) return;
       setError(
         !isBridgeTimeout(cause) && cause instanceof Error
           ? cause.message
           : 'Projects could not be discovered in that folder.'
       );
     } finally {
-      setLoading(false);
+      if (request === importRequest.current) setScanning(false);
     }
   };
 
   // An import summoned with its folder already picked goes straight to the
   // review, the way a Browse-then-Import inside the chooser arrives there.
   useEffect(() => {
-    if (!open || initialRoute !== 'import' || !importDirectory) return;
-    // Only on the transition into an open chooser with a folder to review.
-    void reviewImport(importDirectory);
+    if (open && initialRoute === 'import' && importDirectory)
+      void reviewImport(importDirectory);
+    else setScanning(false);
+    return () => {
+      importRequest.current = null;
+    };
   }, [open, initialRoute, importDirectory]);
 
   const finishImport = async () => {
@@ -669,7 +682,7 @@ export function ProjectOpener({
                   disabled={picking}
                   connectSupported={connectSupported}
                   onBrowse={() => void browse()}
-                  onImport={() => void beginImport()}
+                  onImport={() => void reviewImport()}
                   onConnect={beginConnect}
                   trailing={
                     REGISTRY_LABEL[registry] && (
