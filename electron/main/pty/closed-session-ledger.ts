@@ -65,36 +65,47 @@ function validLedger(value: unknown): boolean {
 }
 
 /**
- * The durable Session ids the saved workspace layout shows as tabs. It reads
- * only the stable identity path (`projects[].tabs[].durableSessionId`), as
- * `mergeHarnessIdentities` does. `null` is a fact: no workspace was ever
- * saved, so no tab exists. Any other shape it cannot read is not an answer,
- * and it throws so the reap deletes nothing.
+ * Follow the durable identity upgrades in workspace-state/persisted-layout.ts.
+ * An unreadable local tab makes deletion unsafe. Remote tabs have no PTY
+ * history. A null layout means no workspace was ever saved.
  */
 export function layoutSessionIds(layout: unknown): Set<string> {
   const ids = new Set<string>();
   if (layout === null) return ids;
-  const projects =
-    typeof layout === 'object'
-      ? (layout as { projects?: unknown }).projects
-      : undefined;
+  const saved = layout as {
+    v?: number;
+    projects?: unknown;
+    initiatives?: unknown;
+  };
+  if (
+    saved?.v !== undefined &&
+    (!Number.isInteger(saved.v) || saved.v < 1 || saved.v > 7)
+  ) {
+    throw new Error('Unsupported saved workspace layout');
+  }
+  const legacy = saved?.v !== undefined && saved.v < 5;
+  const projects = saved?.v === 1 ? saved.initiatives : saved?.projects;
   if (!Array.isArray(projects)) {
     throw new Error('The saved workspace layout has no project list');
   }
   for (const project of projects) {
-    const tabs =
-      typeof project === 'object' && project !== null
-        ? (project as { tabs?: unknown }).tabs
-        : undefined;
-    if (!Array.isArray(tabs)) {
+    if (!Array.isArray(project?.tabs)) {
       throw new Error('A saved project has no tab list');
     }
-    for (const tab of tabs) {
-      const id =
-        typeof tab === 'object' && tab !== null
-          ? (tab as { durableSessionId?: unknown }).durableSessionId
-          : undefined;
-      if (typeof id === 'string') ids.add(id);
+    for (const tab of project.tabs) {
+      if (tab?.kind === 'remote-agent') continue;
+      const id = legacy ? tab?.id : tab?.durableSessionId || tab?.id;
+      if (typeof id !== 'string' || !id.trim()) {
+        throw new Error('A saved tab has no Session identity');
+      }
+      if (ids.has(id)) {
+        if (typeof tab.id !== 'string' || !tab.id.trim()) {
+          throw new Error('A duplicate saved Session has no tab identity');
+        }
+        ids.add(`${tab.id}-session`);
+      } else {
+        ids.add(id);
+      }
     }
   }
   return ids;

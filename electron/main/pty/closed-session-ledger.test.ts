@@ -133,10 +133,46 @@ describe('ClosedSessionLedger (D23)', () => {
     expect(purged).toEqual(['closed', 'still-a-tab']);
   });
 
+  it.each([1, 4, 7])('protects a tab restored by id in layout v%i', async v => {
+    const ledger = make();
+    ledger.add(entry('old'));
+    ledger.add(entry('closed'));
+    clock += 2000;
+    const projects = [{ tabs: [{ id: 'old' }] }];
+    layout = async () =>
+      v === 1 ? { v, initiatives: projects } : { v, projects };
+    expect(await ledger.reap()).toBe(1);
+    expect(purged).toEqual(['closed']);
+  });
+
+  it('protects the identity assigned when two saved sessions share a durable id', async () => {
+    const ids = layoutSessionIds({
+      v: 7,
+      projects: [
+        {
+          tabs: [
+            { id: 'one', durableSessionId: 'same' },
+            { id: 'two', durableSessionId: 'same' },
+            { id: 'remote', kind: 'remote-agent' },
+          ],
+        },
+      ],
+    });
+    expect(ids).toEqual(new Set(['same', 'two-session']));
+  });
+
   it.each([
     ['cannot be read', () => Promise.reject(new Error('needs recovery'))],
     ['is not a layout it knows', async () => ({ version: 9 })],
     ['has a project without tabs', async () => ({ projects: [{}] })],
+    [
+      'has a tab without an identity',
+      async () => ({ v: 7, projects: [{ tabs: [{}] }] }),
+    ],
+    [
+      'has an unreadable tab',
+      async () => ({ v: 7, projects: [{ tabs: [null] }] }),
+    ],
   ])('deletes nothing when the saved layout %s', async (_case, read) => {
     const ledger = make(1000);
     ledger.add(entry('old'));
