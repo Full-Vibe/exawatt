@@ -157,6 +157,22 @@ describe('the Google card', () => {
     );
   });
 
+  it('keeps a Google card with a reason when the folder check failed', () => {
+    const scenario = usageScenario('google-not-readable');
+    const { view } = renderScenario({
+      ...scenario,
+      accounts: scenario.accounts.map(account =>
+        account.source === 'antigravity'
+          ? { ...account, observedAt: null, failure: 'presence-unreadable' }
+          : account
+      ),
+    });
+    const card = view.container.querySelector('[data-usage-account="antigravity"]');
+    expect(card?.getAttribute('data-usage-health')).toBe('unreadable');
+    expect(card?.querySelector('[data-usage-health-note]')?.textContent).toBeTruthy();
+    expect(card?.querySelector('[data-usage-bar]')).toBeNull();
+  });
+
   it('says why it cannot be read, through the app it is read with, and draws nothing', () => {
     const { view } = renderScenario(usageScenario('google-not-readable'));
     const card = view.container.querySelector<HTMLElement>('[data-usage-account="antigravity"]')!;
