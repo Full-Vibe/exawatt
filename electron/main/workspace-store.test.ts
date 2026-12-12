@@ -1,11 +1,15 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
+import { JsonStoreRecoveryError } from './atomic-json-file';
 import * as os from 'os';
 import * as path from 'path';
 import {
   mergeHarnessIdentities,
   mergeSessionRoadmapAssignments,
   WorkspaceStore,
+  WorkspaceStoreTimeoutError,
+  WorkspaceSaveHealth,
+  workspaceSaveRetryDelayMs,
 } from './workspace-store';
 
 // This suite runs in Node, so importing the real `electron` package would run
@@ -164,9 +168,7 @@ describe('main-owned roadmap assignment checkpoint', () => {
         },
       ],
     };
-    const source = [
-      { durableSessionId: 'known', roadmapItemId: 'chosen' },
-    ];
+    const source = [{ durableSessionId: 'known', roadmapItemId: 'chosen' }];
     expect(mergeSessionRoadmapAssignments(state, source)).toBe(true);
     expect(state.projects[0].tabs.map(tab => tab.roadmapItemId)).toEqual([
       'chosen',
@@ -179,5 +181,104 @@ describe('main-owned roadmap assignment checkpoint', () => {
       ])
     ).toBe(true);
     expect(state.projects[0].tabs[0].roadmapItemId).toBeNull();
+  });
+});
+
+function deferred<T>() {
+  let resolve!: (result: T) => void;
+  const promise = new Promise<T>(accept => {
+    resolve = accept;
+  });
+  return { promise, resolve };
+}
+
+describe('workspace queue and save health', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('releases the queue and fences a timed-out migration before it can replace a newer save', async () => {
+    vi.useFakeTimers();
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'exawatt-queue-'));
+    roots.push(root);
+    const file = path.join(root, 'workspace.json');
+    fs.writeFileSync(file, '{"revision":0}');
+    const held = deferred<boolean>();
+    const started = deferred<void>();
+    const settled = deferred<void>();
+    const record = vi.fn((event: string) => {
+      if (event === 'workspace.queue-late-settle') settled.resolve();
+    });
+    const store = new WorkspaceStore(file, { linkTimeoutMs: 25, record });
+    const answer = expect(
+      store.load(() => {
+        started.resolve();
+        return held.promise;
+      })
+    ).rejects.toBeInstanceOf(WorkspaceStoreTimeoutError);
+    await started.promise;
+    const newer = store.save({ revision: 1 });
+    await vi.advanceTimersByTimeAsync(25);
+    await answer;
+    await newer;
+    held.resolve(true);
+    await settled.promise;
+    expect(record).toHaveBeenCalledWith('workspace.queue-timeout', {
+      operation: 'load',
+      timeoutMs: 25,
+    });
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ revision: 1 });
+    expect(JSON.parse(fs.readFileSync(file + '.last-good', 'utf8'))).toEqual({
+      revision: 0,
+    });
+  });
+
+  function saves(save: (state: unknown) => Promise<void>) {
+    const options = {
+      save,
+      record: vi.fn(),
+      onSaved: vi.fn(),
+      onChange: vi.fn(),
+      now: () => 100,
+    };
+    return { health: new WorkspaceSaveHealth(options), ...options };
+  }
+
+  it('reports and retries the most recent failed save until it reaches disk', async () => {
+    vi.useFakeTimers();
+    const failure = Object.assign(new Error(), { code: 'ENOSPC' });
+    const save = vi
+      .fn(async () => {})
+      .mockRejectedValueOnce(failure)
+      .mockRejectedValueOnce(failure);
+    const { health, record, onSaved, onChange } = saves(save);
+    await expect(health.save('old')).rejects.toBe(failure);
+    expect(health.failure()).toEqual({ since: 100, attempts: 1 });
+    expect(record).toHaveBeenCalledWith('workspace.save-failed', {
+      code: 'ENOSPC',
+      attempt: 1,
+    });
+    await expect(health.save('new')).rejects.toBe(failure);
+    expect(health.failure()?.attempts).toBe(2);
+    await vi.advanceTimersByTimeAsync(workspaceSaveRetryDelayMs(2));
+    expect(save.mock.calls).toEqual([['old'], ['new'], ['new']]);
+    expect(onSaved).toHaveBeenCalledWith('new');
+    expect(onChange).toHaveBeenCalledTimes(2);
+    expect(health.failure()).toBeNull();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('does not retry over an explicit recovery or a newer successful save', async () => {
+    vi.useFakeTimers();
+    const save = vi
+      .fn(async () => {})
+      .mockRejectedValueOnce(new Error())
+      .mockRejectedValueOnce(new JsonStoreRecoveryError('workspace.json'));
+    const { health } = saves(save);
+    await expect(health.save('old')).rejects.toThrow();
+    await expect(health.save('damaged')).rejects.toThrow();
+    expect(health.failure()).toBeNull();
+    await health.save('new');
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

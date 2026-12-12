@@ -254,7 +254,7 @@ function schemaVersionValidity(record: Record<string, unknown>): JsonValidity {
     : false;
 }
 
-function validSecretsFile(value: unknown): JsonValidity {
+export function validSecretsFile(value: unknown): JsonValidity {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
   const version = schemaVersionValidity(record);
@@ -267,7 +267,7 @@ function validSecretsFile(value: unknown): JsonValidity {
   );
 }
 
-function validSourceRegistry(value: unknown): JsonValidity {
+export function validSourceRegistry(value: unknown): JsonValidity {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
   const version = schemaVersionValidity(record);

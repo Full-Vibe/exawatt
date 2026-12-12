@@ -4,6 +4,8 @@ import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ConnectedSourceStore,
+  validSourceRegistry,
+  validSecretsFile,
   deriveConnectedSourceId,
   type ConnectedSourceStoreDependencies,
 } from './connected-source-store';
@@ -101,6 +103,17 @@ describe('ConnectedSourceStore', () => {
       credentialOwner: 'source-owned-ssh',
     });
   }
+
+  it('leaves a newer registry and credentials alone for the build that saved them', () => {
+    const newer = { schemaVersion: 42 };
+    const file = path.join(dir, 'connected-sources.json');
+    fs.writeFileSync(file, JSON.stringify(newer));
+    expect(validSourceRegistry(newer)).toBe('unsupported');
+    expect(validSecretsFile(newer)).toBe('unsupported');
+    expect(() => new ConnectedSourceStore(deps).list()).toThrow();
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual(newer);
+    expect(fs.existsSync(file + '.recovery-required')).toBe(false);
+  });
 
   it('starts empty and survives a missing file', () => {
     expect(store().list()).toEqual([]);

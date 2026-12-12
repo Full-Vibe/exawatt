@@ -54,7 +54,7 @@ interface StorageHealthOptions {
   onChange: (health: StorageHealth) => void;
 }
 
-export interface StorageHealthOwner {
+interface StorageHealthOwner {
   snapshot(): StorageHealth;
   recover(store: unknown, action: unknown): Promise<StorageHealth>;
   reveal(store: unknown): void;
@@ -68,6 +68,7 @@ export const STORAGE_STORE_LABELS: Record<StorageStoreId, string> = {
   settings: 'settings',
   'closed-sessions': 'closed Sessions',
   'connected-sources': 'connected sources',
+  'connected-agent-projection': 'coworker assignments',
   'connected-source-secrets': 'connected source credentials',
 };
 

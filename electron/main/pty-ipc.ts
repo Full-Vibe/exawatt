@@ -65,7 +65,7 @@ import {
   setWorkspaceSessionMetadataSource,
   recoverWorkspace,
   workspaceFile,
-  WorkspaceSaveHealth,
+  configureWorkspaceSaves,
 } from './workspace-store';
 import { createStorageHealth, STORAGE_STORE_LABELS } from './storage-health';
 import { sweepStoreLeftovers } from './store-sweep';
@@ -74,7 +74,13 @@ import { noticeDamagedState } from './persisted-state-file';
 import {
   CONNECTED_SOURCE_RECORDS_FILE,
   CONNECTED_SOURCE_SECRETS_FILE,
+  validSecretsFile,
+  validSourceRegistry,
 } from './connected-source-store';
+import {
+  CONNECTED_AGENT_PLAN_FILE,
+  validStoredPlan,
+} from './connected-agent-projection-plan';
 import * as os from 'os';
 import { hydrateGoalVisual, retainGoalVisual } from './goal-visual-store';
 import {
@@ -256,8 +262,7 @@ export function registerPtyIPC(
   );
   // Save health and recovery are main's (BUG-359): a layout that failed to
   // save is retried here, and every quarantined store ends here.
-  const saveHealth = new WorkspaceSaveHealth({
-    save: saveWorkspace,
+  const saveHealth = configureWorkspaceSaves({
     record: diagnostics,
     onSaved: state => broadcast('workspace:changed', state),
     onChange: () => storageHealth.refresh(),
@@ -278,6 +283,7 @@ export function registerPtyIPC(
         file: settingsFile,
         recovered: () => {
           refreshDevicePower();
+          applyFeatureSettings();
           broadcast('settings:changed', readSettings());
         },
       },
@@ -285,15 +291,25 @@ export function registerPtyIPC(
         id: 'closed-sessions',
         file: () => closedLedgerFile,
         valid: validClosedSessionLedger,
-        recovered: () => publishClosedSessionCount(),
+        recovered: () => {
+          closedLedger.invalidate();
+          publishClosedSessionCount();
+        },
       },
       {
         id: 'connected-sources',
         file: () => path.join(userData, CONNECTED_SOURCE_RECORDS_FILE),
+        valid: validSourceRegistry,
       },
       {
         id: 'connected-source-secrets',
         file: () => path.join(userData, CONNECTED_SOURCE_SECRETS_FILE),
+        valid: validSecretsFile,
+      },
+      {
+        id: 'connected-agent-projection',
+        file: () => path.join(userData, CONNECTED_AGENT_PLAN_FILE),
+        valid: validStoredPlan,
       },
     ],
     saveFailure: () => saveHealth.failure(),
@@ -309,7 +325,13 @@ export function registerPtyIPC(
       }
     },
   });
-  onJsonStoreQuarantine(() => storageHealth.refresh());
+  onJsonStoreQuarantine(file => {
+    storageHealth.refresh();
+    if (file === settingsFile()) {
+      applyFeatureSettings();
+      broadcast('settings:changed', { status: 'unreadable' });
+    } else if (file === closedLedgerFile) closedLedger.invalidate();
+  });
   storageHealth.refresh();
   void sweepStoreLeftovers({
     directories: [
@@ -389,15 +411,19 @@ export function registerPtyIPC(
   contextSummarizer.attach(ptySessions);
   // Hosted-feature switches are read once at boot and again on every change;
   // absent means the disclosed default (ENG-030 OS1.5, decision `0031`).
-  contextSummarizer.setContextLabelsEnabled(
-    loadSettings().contextLabels?.hosted !== false
-  );
-  contextSummarizer.setGoalVisualsEnabled(
-    loadSettings().goalVisuals?.enabled !== false
-  );
-  contextSummarizer.setReentryRecapEnabled(
-    loadSettings().reentryRecap?.enabled !== false
-  );
+  function applyFeatureSettings() {
+    const settings = loadSettings();
+    contextSummarizer.setContextLabelsEnabled(
+      settings.contextLabels?.hosted !== false
+    );
+    contextSummarizer.setGoalVisualsEnabled(
+      settings.goalVisuals?.enabled !== false
+    );
+    contextSummarizer.setReentryRecapEnabled(
+      settings.reentryRecap?.enabled !== false
+    );
+  }
+  applyFeatureSettings();
   // packaged-app stdout goes nowhere — the summarizer's attempts, failures,
   // and backoffs persist to userData/logs so a silent-subtitle dogfood
   // report is a file read (D28)
@@ -1077,7 +1103,7 @@ export function registerPtyIPC(
   // workspace layout persistence (renderer-owned shape)
   handleTrusted('workspace:load', () => loadWorkspace());
   handleTrusted('workspace:save', (_event, state: unknown) =>
-    saveHealth.save(state)
+    saveWorkspace(state)
   );
   handleTrusted('workspace:recovery', () => ({ previousRunInterrupted }));
   handleTrusted('storage:health', () => storageHealth.snapshot());

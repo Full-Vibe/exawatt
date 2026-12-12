@@ -35,7 +35,7 @@ class AbandonedWriteError extends Error {}
  * is long enough for a loaded disk and far short of "the app stopped
  * saving".
  */
-export const WORKSPACE_STORE_LINK_TIMEOUT_MS = 15_000;
+const WORKSPACE_STORE_LINK_TIMEOUT_MS = 15_000;
 
 interface WorkspaceStoreOptions {
   record?: DiagnosticRecorder;
@@ -56,9 +56,8 @@ interface WorkspaceStoreOptions {
  * Every operation waits its turn in one queue, and no turn is unbounded
  * (BUG-359): an operation that has not settled within the link timeout is
  * passed over, its caller gets `WorkspaceStoreTimeoutError`, and the queue
- * moves on. A passed-over write is stopped before its rename where it can
- * be; if it lands anyway, the newest saved layout is written again behind
- * it, so an old layout never ends up on disk under a newer one.
+ * moves on. A passed-over operation cannot quarantine or replace the file:
+ * its last check and the rename happen in the same turn.
  *
  * Each save keeps the layout it replaces as `workspace.json.last-good`, the
  * copy recovery restores.
@@ -67,9 +66,6 @@ export class WorkspaceStore {
   private tail: Promise<void> = Promise.resolve();
   private readonly record: DiagnosticRecorder;
   private readonly linkTimeoutMs: number;
-  /** The newest layout handed to `save`, and how many saves there have been. */
-  private newest: { snapshot: unknown; sequence: number } | null = null;
-
   constructor(
     private readonly file: string,
     options: WorkspaceStoreOptions = {}
@@ -84,7 +80,6 @@ export class WorkspaceStore {
     run: (link: { abandoned: boolean }) => Promise<T>
   ): Promise<T> {
     const link = { abandoned: false };
-    const sequence = this.newest?.sequence ?? 0;
     const previous = this.tail;
     const work = previous.then(() => run(link));
     const bounded = new Promise<T>((resolve, reject) => {
@@ -115,20 +110,11 @@ export class WorkspaceStore {
       () => undefined,
       () => undefined
     );
-    // A passed-over operation that wrote after all may have landed behind a
-    // newer save. Writing the newest layout again makes the file right
-    // whichever order the two renames took.
-    void work.then(
-      () => {
-        if (!link.abandoned) return;
-        const newest = this.newest;
+    const late = () => {
+      if (link.abandoned)
         this.record('workspace.queue-late-settle', { operation });
-        if (newest && newest.sequence > sequence) {
-          void this.write(newest.snapshot).catch(() => undefined);
-        }
-      },
-      () => undefined
-    );
+    };
+    void work.then(late, late);
     return bounded;
   }
 
@@ -159,7 +145,9 @@ export class WorkspaceStore {
     migrate?: (state: unknown) => Promise<boolean>
   ): Promise<unknown | null> {
     return this.enqueue('load', async link => {
-      const state = await readJsonDocumentAsync(this.file);
+      const state = await readJsonDocumentAsync(this.file, () => {
+        if (link.abandoned) throw new AbandonedWriteError();
+      });
       if (state === null) return null;
       if (migrate && (await migrate(state))) {
         await writeJsonFileAtomicAsync(this.file, state, {
@@ -175,7 +163,6 @@ export class WorkspaceStore {
 
   save(state: unknown): Promise<void> {
     const snapshot: unknown = JSON.parse(JSON.stringify(state));
-    this.newest = { snapshot, sequence: (this.newest?.sequence ?? 0) + 1 };
     return this.write(snapshot);
   }
 
@@ -183,9 +170,6 @@ export class WorkspaceStore {
   recover(action: JsonStoreRecoveryAction): Promise<void> {
     return this.enqueue('recover', async () => {
       recoverJsonFile(this.file, action);
-      // The layout on disk is now the operator's choice; nothing saved
-      // before it may be written back over it.
-      this.newest = null;
     });
   }
 }
@@ -308,7 +292,6 @@ export class WorkspaceSaveHealth {
     }
     this.lastCode = code;
     this.settle({ since: this.streak?.since ?? this.now(), attempts });
-    this.streak = { since: this.streak?.since ?? this.now(), attempts };
     this.timer = setTimeout(() => {
       this.timer = null;
       const waiting = this.pending;
@@ -471,7 +454,23 @@ export function loadWorkspace(): Promise<unknown | null> {
   });
 }
 
-export async function saveWorkspace(state: unknown): Promise<void> {
+// Renderer and shutdown checkpoints share the same retry owner. Otherwise
+// a pending renderer retry could overwrite main's final identity checkpoint.
+let saveHealth: WorkspaceSaveHealth | undefined;
+
+export function configureWorkspaceSaves(
+  options: Omit<WorkspaceSaveHealthOptions, 'save'>
+): WorkspaceSaveHealth {
+  saveHealth?.reset();
+  saveHealth = new WorkspaceSaveHealth({ ...options, save: writeWorkspace });
+  return saveHealth;
+}
+
+export function saveWorkspace(state: unknown): Promise<void> {
+  return saveHealth ? saveHealth.save(state) : writeWorkspace(state);
+}
+
+async function writeWorkspace(state: unknown): Promise<void> {
   mergeSessionRoadmapAssignments(state, sessionMetadata());
   await store().save(state);
   // The save path is the eviction owner: it is the only place that knows the

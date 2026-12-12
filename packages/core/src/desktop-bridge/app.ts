@@ -321,6 +321,7 @@ export const STORAGE_STORE_IDS = [
   'closed-sessions',
   'connected-sources',
   'connected-source-secrets',
+  'connected-agent-projection',
 ] as const;
 export type StorageStoreId = (typeof STORAGE_STORE_IDS)[number];
 
@@ -343,7 +344,7 @@ export interface StorageRecoveryState {
 }
 
 /** The workspace layout is not reaching disk; main keeps retrying. */
-export interface StorageSaveFailure {
+interface StorageSaveFailure {
   /** When this run of failures began (epoch ms). */
   since: number;
   /** Saves that have failed in a row, retries included. */

@@ -81,6 +81,20 @@ describe('ClosedSessionLedger (D23)', () => {
     expect(purged).toEqual([]);
   });
 
+  it('keeps a newer title kind on disk and invalidates the cached generation after recovery', () => {
+    const newer = { ...entry('a'), titleKind: 'future', closedAt: clock };
+    fs.writeFileSync(file, JSON.stringify({ v: 1, entries: [newer] }));
+    const ledger = make();
+    expect(ledger.list()[0].titleKind).toBeUndefined();
+    ledger.add(entry('b'));
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).entries).toContainEqual(
+      newer
+    );
+    fs.unlinkSync(file);
+    ledger.invalidate();
+    expect(ledger.list()).toEqual([]);
+  });
+
   it('re-closing the same durable Session replaces the older entry', () => {
     const ledger = make();
     ledger.add(entry('a'));

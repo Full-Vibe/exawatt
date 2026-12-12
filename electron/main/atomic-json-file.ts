@@ -40,7 +40,7 @@ export class JsonStoreRecoveryError extends Error {
 }
 
 /** A read or write refused because a newer build wrote the store. */
-export class JsonStoreUnsupportedError extends Error {
+class JsonStoreUnsupportedError extends Error {
   constructor(readonly file: string) {
     super(
       `${path.basename(file)} was saved by a newer version. It has been left as it is.`
@@ -108,14 +108,20 @@ function quarantine(file: string): JsonFileRead {
   fs.writeFileSync(
     markerFor(file),
     JSON.stringify({ recoveryFile: path.basename(recoveryFile) }),
-    { mode: 0o600, flag: 'wx' }
+    { mode: 0o600, flag: 'wx', flush: flushes() }
   );
-  setAsideDamagedFile(file, recoveryFile);
+  syncDirectory(file);
+  try {
+    setAsideDamagedFile(file, recoveryFile);
+    syncDirectory(file);
+  } finally {
+    // Even if the move fails, the marker is live and needs an exit.
+    quarantined(file);
+  }
   recordDiagnostic('store.recovery-required', {
     store: path.basename(file),
     recoveryFile: path.basename(recoveryFile),
   });
-  quarantined(file);
   return { status: 'corrupt', recoveryFile };
 }
 
@@ -191,7 +197,7 @@ export function isAtomicTemporaryName(name: string): boolean {
   return ATOMIC_TEMPORARY.test(name);
 }
 
-export interface AtomicReplaceOptions {
+interface AtomicReplaceOptions {
   /** Mode of the replaced file. Owner-only unless a caller says otherwise. */
   mode?: number;
   /** Mode for a directory this write has to create. */
@@ -283,23 +289,6 @@ function keepLastGood(file: string): void {
   }
 }
 
-async function keepLastGoodAsync(file: string): Promise<void> {
-  const staged = temporaryFor(lastGoodFor(file));
-  try {
-    try {
-      await fs.promises.link(file, staged);
-    } catch (error) {
-      if (missing(error)) return;
-      await fs.promises.copyFile(file, staged);
-    }
-    await fs.promises.rename(staged, lastGoodFor(file));
-  } catch (error) {
-    if (!missing(error)) reportOnce('store.last-good-failed', file, error);
-  } finally {
-    await fs.promises.rm(staged, { force: true });
-  }
-}
-
 function replace(file: string, text: string, options: ReplaceOptions): void {
   fs.mkdirSync(path.dirname(file), {
     recursive: true,
@@ -345,9 +334,16 @@ async function replaceAsync(
     } finally {
       await handle.close();
     }
-    options.beforeRename?.();
-    if (options.keepLastGood) await keepLastGoodAsync(file);
-    await fs.promises.rename(temp, file);
+    if (options.beforeRename) {
+      // The interlock, generation switch and rename form one commit point.
+      // Do not yield here: an abandoned operation could otherwise finish a
+      // late rename over a newer save, or even over an operator's recovery.
+      options.beforeRename();
+      if (options.keepLastGood) keepLastGood(file);
+      fs.renameSync(temp, file);
+    } else {
+      await fs.promises.rename(temp, file);
+    }
     await syncDirectoryAsync(file);
   } finally {
     await fs.promises.rm(temp, { force: true });
@@ -394,7 +390,7 @@ export function replaceJsonFileAtomicAsync(
   return replaceAsync(file, pretty(value), {});
 }
 
-export interface InterlockedWriteOptions {
+interface InterlockedWriteOptions {
   /**
    * Keep the document this write replaces as `<file>.last-good`, the copy
    * recovery restores. The document was read and accepted a moment earlier,
@@ -433,7 +429,8 @@ export function updateJsonFileAtomic(
 
 /** Workspace checkpoints retain asynchronous I/O and invocation-order serialization. */
 export async function readJsonDocumentAsync(
-  file: string
+  file: string,
+  beforeSettle?: () => void
 ): Promise<unknown | null> {
   try {
     await fs.promises.stat(markerFor(file));
@@ -452,6 +449,8 @@ export async function readJsonDocumentAsync(
     }
     throw error;
   }
+  // A stale read must not quarantine a newer file under the same name.
+  beforeSettle?.();
   return documentOf(file, settle(file, text, jsonObject));
 }
 
@@ -461,7 +460,7 @@ export async function writeJsonFileAtomicAsync(
   options: InterlockedWriteOptions &
     Pick<AtomicReplaceOptions, 'beforeRename'> = {}
 ): Promise<void> {
-  await readJsonDocumentAsync(file);
+  await readJsonDocumentAsync(file, options.beforeRename);
   await replaceAsync(file, pretty(value), {
     keepLastGood: options.keepLastGood,
     beforeRename: () => {
@@ -519,7 +518,7 @@ function restoreCandidate(
   return lastGood === null ? null : { source: 'last-good', text: lastGood };
 }
 
-export interface JsonStoreRecoveryState {
+interface JsonStoreRecoveryState {
   /** Writes are blocked until the operator chooses. */
   required: boolean;
   /** A saved copy exists that "restore" would bring back. */
@@ -598,6 +597,7 @@ export function recoverJsonFile(
     throw new Error('Invalid store recovery action.');
   }
   fs.unlinkSync(marker);
+  syncDirectory(file);
   recordDiagnostic('store.recovered', {
     store: path.basename(file),
     action,

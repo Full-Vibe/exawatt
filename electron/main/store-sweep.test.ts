@@ -125,20 +125,24 @@ describe('launch sweep', () => {
   });
 
   it('removes a SQLite read copy only when the process that made it is gone', async () => {
-    const dead = `${SQLITE_SNAPSHOT_PREFIX}4242-abc`;
-    const live = `${SQLITE_SNAPSHOT_PREFIX}5151-abc`;
-    const mine = `${SQLITE_SNAPSHOT_PREFIX}${process.pid}-abc`;
+    const dead = `${SQLITE_SNAPSHOT_PREFIX}4242-abc123`;
+    const live = `${SQLITE_SNAPSHOT_PREFIX}5151-abc123`;
+    const mine = `${SQLITE_SNAPSHOT_PREFIX}${process.pid}-abc123`;
     for (const name of [dead, live, mine]) {
       fs.mkdirSync(path.join(temp, name));
       fs.writeFileSync(path.join(temp, name, 'copy.sqlite'), 'rows');
     }
+    const unrelated = SQLITE_SNAPSHOT_PREFIX + 'notes';
+    aged(temp, unrelated, UNOWNED_SQLITE_COPY_AGE_MS * 10);
     aged(temp, 'someone-elses-file', UNOWNED_SQLITE_COPY_AGE_MS * 10);
     const { result } = await sweep(pid => pid === 5151);
-    expect(remaining(temp)).toEqual([live, mine, 'someone-elses-file'].sort());
+    expect(remaining(temp)).toEqual(
+      [live, mine, unrelated, 'someone-elses-file'].sort()
+    );
     expect(result.sqliteCopies).toBe(1);
   });
 
-  it('removes an older build\'s unowned read copy only once it is a day old', async () => {
+  it("removes an older build's unowned read copy only once it is a day old", async () => {
     const fresh = path.join(temp, `${SQLITE_SNAPSHOT_PREFIX}AbC123`);
     const stale = path.join(temp, `${SQLITE_SNAPSHOT_PREFIX}XyZ789`);
     for (const [directory, age] of [

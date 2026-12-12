@@ -148,6 +148,11 @@ export class ClosedSessionLedger {
     private readonly checks: ClosedSessionReapChecks = {}
   ) {}
 
+  /** A recovery may have replaced a generation we had already cached. */
+  invalidate(): void {
+    this.entries = null;
+  }
+
   private load(): ClosedSessionEntry[] {
     if (this.entries) return this.entries;
     const raw = readJsonDocument(

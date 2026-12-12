@@ -100,7 +100,7 @@ export function WorkspaceStorageRecovery({
         </p>
         {failure.required && (
           <p className="text-sm text-muted-foreground">
-            The damaged file stays on disk whichever you choose:
+            Exawatt keeps the damaged file.
           </p>
         )}
         {failure.recoveryFile && (
@@ -121,7 +121,7 @@ export function WorkspaceStorageRecovery({
               onClick={() =>
                 void recover(
                   'restore',
-                  'The saved copy could not be restored. Nothing on disk was changed.'
+                  'Couldn’t confirm the restore. Try loading your workspace again.'
                 )
               }
             >
@@ -136,14 +136,14 @@ export function WorkspaceStorageRecovery({
               onClick={() =>
                 void recover(
                   'fresh',
-                  'A fresh workspace could not be started. Nothing on disk was changed.'
+                  'Couldn’t confirm the reset. Try loading your workspace again.'
                 )
               }
             >
               Start fresh
             </Button>
           )}
-          {!failure.required && (
+          {(!failure.required || actionError) && (
             <Button
               data-workspace-recovery-action="retry"
               disabled={busy}

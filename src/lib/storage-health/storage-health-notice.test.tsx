@@ -88,6 +88,19 @@ describe('storage health notice', () => {
     await waitFor(() => expect(saveFailure()).toBeNull());
   });
 
+  it('can check again after a failed read without hiding a pending recovery', async () => {
+    const { storage } = bridge(SETTINGS_DAMAGED);
+    storage.health.mockRejectedValueOnce(new Error('unavailable'));
+    show();
+    const retry = () =>
+      document.querySelector<HTMLButtonElement>(
+        '[data-storage-health-unavailable] button'
+      );
+    await waitFor(() => expect(retry()).not.toBeNull());
+    fireEvent.click(retry()!);
+    await waitFor(() => expect(recovery('settings')).not.toBeNull());
+  });
+
   it('offers restore and fresh for a damaged settings file, and clears once main recovers it', async () => {
     const { storage } = bridge(SETTINGS_DAMAGED);
     show();

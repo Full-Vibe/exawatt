@@ -34,6 +34,11 @@ const STORES: Partial<
     paused: 'Connected sources are unavailable until you choose.',
     fresh: 'Start fresh to connect your sources again.',
   },
+  'connected-agent-projection': {
+    title: 'Your saved coworker assignments are damaged',
+    paused: 'Coworker assignments are unavailable until you choose.',
+    fresh: 'Start fresh to set up your coworker names and Projects again.',
+  },
   'connected-source-secrets': {
     title: 'Your connected source credentials are damaged',
     paused: 'Connected sources cannot sign in until you choose.',
@@ -76,7 +81,7 @@ function StoreRecoveryNotice({
       title={copy.title}
       description={
         failed
-          ? 'That did not work, and nothing on disk was changed. The damaged file is still kept.'
+          ? 'Couldn’t confirm that action. Check the saved file and try again.'
           : `${copy.paused} ${
               state.canRestore
                 ? 'Restore your last saved copy, or start fresh.'
@@ -129,6 +134,8 @@ function StoreRecoveryNotice({
  */
 export function StorageHealthNotice() {
   const [health, setHealth] = useState<StorageHealth | null>(null);
+  const [unavailable, setUnavailable] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     const storage = window.electron?.storage;
     if (!storage) return;
@@ -137,20 +144,47 @@ export function StorageHealthNotice() {
     let pushed = false;
     const off = storage.onHealthChanged(next => {
       pushed = true;
-      if (active) setHealth(next);
+      if (active) {
+        setUnavailable(false);
+        setHealth(next);
+      }
     });
     void storage.health().then(
       next => {
         if (active && !pushed) setHealth(next);
       },
-      () => undefined
+      () => {
+        if (active && !pushed) setUnavailable(true);
+      }
     );
     return () => {
       active = false;
       off();
     };
-  }, []);
+  }, [attempt]);
 
+  if (unavailable)
+    return (
+      <NoticeLaneItem lane="hint">
+        <OperationReceipt
+          data-storage-health-unavailable=""
+          state="error"
+          title="Couldn’t check saved files"
+          description="Try again to check whether your workspace and settings are saving."
+          actions={
+            <Button
+              size="sm"
+              onClick={() => {
+                setUnavailable(false);
+                setAttempt(n => n + 1);
+              }}
+            >
+              Try again
+            </Button>
+          }
+        />
+      </NoticeLaneItem>
+    );
   if (!health) return null;
   const storage = window.electron?.storage;
   const recoveries = health.recovery.filter(state => STORES[state.store]);

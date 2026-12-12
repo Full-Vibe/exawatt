@@ -101,7 +101,14 @@ export async function sweepStoreLeftovers({
     kind: Exclude<keyof SweepResult, 'failed'>
   ) => {
     try {
-      await fs.promises.rm(target, { recursive: true, force: true });
+      const entry = await fs.promises.lstat(target);
+      if (kind === 'sqliteCopies') {
+        if (!entry.isDirectory()) return;
+        await fs.promises.rm(target, { recursive: true, force: true });
+      } else {
+        if (!entry.isFile()) return;
+        await fs.promises.unlink(target);
+      }
       result[kind] += 1;
     } catch {
       result.failed += 1;
@@ -110,7 +117,8 @@ export async function sweepStoreLeftovers({
   const olderThan = async (target: string, ageMs: number) => {
     try {
       return now() - (await fs.promises.stat(target)).mtimeMs > ageMs;
-    } catch {
+    } catch (error) {
+      if (storeErrorCode(error) !== 'ENOENT') result.failed += 1;
       return false;
     }
   };
@@ -151,7 +159,13 @@ export async function sweepStoreLeftovers({
   const copies = await names(temporaryDirectory);
   if (copies === null) result.failed += 1;
   for (const name of copies ?? []) {
-    if (!name.startsWith(SQLITE_SNAPSHOT_PREFIX)) continue;
+    if (
+      !name.startsWith(SQLITE_SNAPSHOT_PREFIX) ||
+      !/^(?:[1-9]\d*-)?[A-Za-z0-9]{6}$/.test(
+        name.slice(SQLITE_SNAPSHOT_PREFIX.length)
+      )
+    )
+      continue;
     const target = path.join(temporaryDirectory, name);
     const owner = sqliteSnapshotOwner(name);
     const abandoned =

@@ -27,7 +27,7 @@ import { MAX_ID_LENGTH, isRecord, validText } from './untrusted-input';
  * between Projects is an Exawatt decision and must be invisible to the server.
  */
 
-const PLAN_FILE = 'connected-agent-projection.json';
+export const CONNECTED_AGENT_PLAN_FILE = 'connected-agent-projection.json';
 const PLAN_SCHEMA_VERSION = 1;
 /** A registry of coworkers, not a data store. */
 export const MAX_MAPPINGS = 2_000;
@@ -171,7 +171,7 @@ function normalizeMappings(
 }
 
 /** A persisted plan may normalize legacy labels, but never silently lose identities. */
-function validStoredPlan(value: unknown): boolean {
+export function validStoredPlan(value: unknown): boolean {
   if (
     !isRecord(value) ||
     (value.schemaVersion !== undefined &&
@@ -214,7 +214,7 @@ export class FileConnectedAgentProjectionPlanStore implements ConnectedAgentProj
   private readonly file: string;
 
   constructor(userDataDir: string) {
-    this.file = path.join(userDataDir, PLAN_FILE);
+    this.file = path.join(userDataDir, CONNECTED_AGENT_PLAN_FILE);
   }
 
   read(): ConnectedAgentProjectionPlan {
