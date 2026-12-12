@@ -41,13 +41,16 @@ const MAX_INCLUDE_DEPTH = 8;
 const MAX_FILES = 64;
 const MAX_TOTAL_BYTES = 4 * 1024 * 1024;
 
-function readTextFile(file: string): string | null {
+function readTextFile(file: string, primary: boolean): string | null {
   try {
     const stat = fs.statSync(file);
-    if (!stat.isFile() || stat.size > MAX_TOTAL_BYTES) return null;
+    if (!stat.isFile() || stat.size > MAX_TOTAL_BYTES)
+      throw new Error('Invalid SSH config file');
     return fs.readFileSync(file, 'utf8');
-  } catch {
-    return null;
+  } catch (error) {
+    if (!primary || (error as NodeJS.ErrnoException).code === 'ENOENT')
+      return null;
+    throw new Error('Could not read the SSH configuration.');
   }
 }
 
@@ -63,7 +66,7 @@ function collectConfigText(
   file: string,
   depth: number,
   seen: Set<string>,
-  state: { bytes: number; incomplete: boolean },
+  state: { bytes: number; incomplete: boolean; missing: boolean },
   locations: SshConfigLocations
 ): string {
   if (depth > MAX_INCLUDE_DEPTH || seen.size >= MAX_FILES) {
@@ -74,9 +77,10 @@ function collectConfigText(
   if (seen.has(resolved)) return '';
   seen.add(resolved);
 
-  const text = readTextFile(resolved);
+  const text = readTextFile(resolved, depth === 0);
   if (text === null) {
-    state.incomplete = true;
+    if (depth === 0) state.missing = true;
+    else state.incomplete = true;
     return '';
   }
   state.bytes += text.length;
@@ -92,7 +96,7 @@ function collectConfigText(
     for (const token of match[1].split(/\s+/)) {
       const cleaned = token.replace(/^["']|["']$/g, '');
       if (!cleaned) continue;
-      for (const target of expandIncludeTarget(cleaned, locations)) {
+      for (const target of expandIncludeTarget(cleaned, locations, state)) {
         parts.push(
           collectConfigText(target, depth + 1, seen, state, locations)
         );
@@ -104,7 +108,8 @@ function collectConfigText(
 
 function expandIncludeTarget(
   token: string,
-  locations: SshConfigLocations
+  locations: SshConfigLocations,
+  state: { incomplete: boolean }
 ): string[] {
   const base = token.startsWith('~')
     ? path.join(locations.homeDir, token.slice(1))
@@ -128,7 +133,11 @@ function expandIncludeTarget(
       .filter(entry => regex.test(entry))
       .sort()
       .map(entry => path.join(dir, entry));
-  } catch {
+  } catch (error) {
+    // An absent optional glob matches no files. A directory we cannot
+    // enumerate leaves the alias list incomplete.
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
+      state.incomplete = true;
     return [];
   }
 }
@@ -142,10 +151,7 @@ export function readSshAliasCandidates(
   overrides: Partial<SshConfigLocations> = {}
 ): SshAliasCandidates {
   const locations = { ...defaultLocations(), ...overrides };
-  const state = { bytes: 0, incomplete: false };
-  if (!fs.existsSync(locations.configPath)) {
-    return { aliases: [], configPresent: false, incompleteIncludes: false };
-  }
+  const state = { bytes: 0, incomplete: false, missing: false };
   const text = collectConfigText(
     locations.configPath,
     0,
@@ -156,7 +162,7 @@ export function readSshAliasCandidates(
   const parsed = parseSshHostAliases(text);
   return {
     aliases: parsed.aliases,
-    configPresent: true,
+    configPresent: !state.missing,
     incompleteIncludes: state.incomplete || parsed.truncated,
   };
 }

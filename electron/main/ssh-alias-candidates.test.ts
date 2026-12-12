@@ -35,6 +35,12 @@ describe('readSshAliasCandidates', () => {
     });
   });
 
+  it('rejects an unreadable primary config instead of claiming no config is present', () => {
+    const configPath = path.join(dir, 'loop');
+    fs.symlinkSync(configPath, configPath);
+    expect(() => readSshAliasCandidates({ configPath })).toThrow();
+  });
+
   it('returns aliases without any connection material', () => {
     const file = writeConfig(
       [
@@ -143,6 +149,17 @@ describe('readSshAliasCandidates', () => {
     });
     expect(result.aliases.map(a => a.alias)).toEqual(['present-box']);
     expect(result.incompleteIncludes).toBe(true);
+  });
+
+  it('distinguishes an unreadable Include directory from an optional missing glob', () => {
+    const configPath = writeConfig('Include config.d/*\nHost main-box\n');
+    const read = () =>
+      readSshAliasCandidates({ configPath, sshDir: dir, homeDir: dir });
+    expect(read().incompleteIncludes).toBe(false);
+    const loop = path.join(dir, 'config.d');
+    fs.symlinkSync(loop, loop);
+    expect(read().incompleteIncludes).toBe(true);
+    expect(read().aliases.map(item => item.alias)).toEqual(['main-box']);
   });
 
   it('terminates on a cyclic Include', () => {
