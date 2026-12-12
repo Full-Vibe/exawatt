@@ -833,8 +833,11 @@ Claude Code's `Stop` and `SubagentStop` carry the harness's own `background_task
 census and the adapter applies it on every boundary, so a lost start or stop
 cannot outlive the next one. A reported child is the source's claim, retired
 only by the source (ENG-023 D7 as amended 2026-10-05, BUG-258): silence is not
-evidence about a background child, so the census stands until the harness's
-next boundary census or process exit. Inference reclaims only the parent's own
+evidence about a background child. If hooks go missing, a quiet parent can
+prompt a bounded check of Claude Code's own subagent records (BUG-358).
+Only a matching completed transcript turn and a current finish mark can
+replace a missing child stop. Unknown evidence leaves the child listed and
+records `delegation.census-unverified`. Inference reclaims only the parent's own
 abandoned turn after the stale bound with no gate open, leaving a
 `delegation.turn-reclaimed` line in `logs/main.jsonl`; a ledger's default
 `ownTurn` is never read as a report (`ownTurnKnown`, BUG-257).
@@ -1323,6 +1326,11 @@ Built:
   layout directly, so no window's view rests on one read taken at mount. A
   start lands on the tab holding its durable Session, or becomes a tab of its
   own, except while that window's own launch waits for its answer
+- Session starts bound readiness, preparation and identity checkpointing.
+  All stop requests share process-group shutdown and exit accounting.
+  The history store distinguishes missing, readable and unreadable records,
+  sets damaged files aside before replacement and retries failed saves.
+  The closed-Session reap keeps tabs still in the saved layout (BUG-358).
 - `logs/harness-events.jsonl` (BUG-102) records each Session's start, provider
   identity, exit (code, signal, whether Exawatt asked for the stop) and every
   event a harness reported through either transport with the truth it left,

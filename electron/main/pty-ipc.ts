@@ -45,6 +45,8 @@ import {
 import { delegationMonitor } from './harness-events/delegation-monitor';
 import { codexDelegationObserver } from './harness-events/codex-app-server';
 import { wireReportedTurnTruth } from './harness-events/turn-truth';
+import { createChildFinishVerifier } from './harness-events/child-census-verifier';
+import { claudeProjectsRoot, harnessEnvironment } from './pty/harness-homes';
 import {
   attachHarnessEventLog,
   openHarnessEventLog,
@@ -424,6 +426,12 @@ export function registerPtyIPC(
     record: diagnostics,
     harnessOf: id =>
       ptySessions.list().find(session => session.id === id)?.harness ?? null,
+    verifyChild: createChildFinishVerifier({
+      session: id =>
+        ptySessions.list().find(session => session.id === id) ?? null,
+      claudeProjectsRoot: async () =>
+        claudeProjectsRoot(await harnessEnvironment()),
+    }),
   });
   delegationMonitor.on('delegation', (id, delegation) => {
     broadcast('pty:delegation', { id, delegation });

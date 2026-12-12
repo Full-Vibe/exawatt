@@ -1,5 +1,6 @@
 import { EventEmitter } from 'events';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import type { ChildFinishVerifier } from './child-census-verifier';
 import { AttentionMonitor } from '../pty/attention-monitor';
 import type { PtySessionManager } from '../pty/session-manager';
 import { DelegationMonitor } from './delegation-monitor';
@@ -18,7 +19,7 @@ class FakeManager extends EventEmitter {
   }
 }
 
-function rig() {
+function rig(verifyChild?: ChildFinishVerifier) {
   let clock = 100_000;
   const manager = new FakeManager();
   const delegation = new DelegationMonitor();
@@ -31,6 +32,7 @@ function rig() {
   attention.attach(manager as unknown as PtySessionManager);
   const log: Array<{ event: string; fields: Record<string, unknown> }> = [];
   wireReportedTurnTruth({
+    verifyChild,
     attention,
     delegation,
     now: () => clock,
@@ -216,5 +218,90 @@ describe('wireReportedTurnTruth', () => {
     expect(r.delegation.get('S')?.children).toHaveLength(1);
     expect(r.delegation.get('S')?.ownTurn).toBe('generating');
     expect(r.reclaims).toEqual([]);
+  });
+});
+
+describe('a quiet parent with reported children (BUG-358)', () => {
+  function team(verify: ChildFinishVerifier) {
+    const r = rig(verify);
+    r.delegation.report('S', { kind: 'turn-start' });
+    r.stream(2000);
+    r.delegation.report('S', {
+      kind: 'child-start',
+      childId: 'one',
+      agentType: null,
+      at: 1,
+    });
+    return r;
+  }
+
+  // Wait for the verifier's promises to drain, without advancing the sweep.
+  const settled = () => new Promise<void>(resolve => setImmediate(resolve));
+
+  it('delivers only when every child has its own completion evidence', async () => {
+    let secondDone = false;
+    const verify = vi.fn<ChildFinishVerifier>(async (_id, child) =>
+      child.id === 'one' || secondDone
+        ? { status: 'finished' }
+        : { status: 'unknown', reason: 'not-marked-finished' }
+    );
+    const r = team(verify);
+    r.delegation.report('S', {
+      kind: 'child-start',
+      childId: 'two',
+      agentType: null,
+      at: 2,
+    });
+    r.silence(13_000);
+    await settled();
+    expect(r.delegation.get('S')?.children.map(c => c.id)).toEqual(['two']);
+    expect(r.attention.get('S')).toBeNull();
+    expect(r.log).toContainEqual({
+      event: 'delegation.census-unverified',
+      fields: expect.objectContaining({ reason: 'not-marked-finished' }),
+    });
+    r.silence(1000);
+    expect(verify).toHaveBeenCalledTimes(2);
+    secondDone = true;
+    r.silence(60_000);
+    await settled();
+    expect(r.delegation.getLive('S')).toBeNull();
+    expect(r.attention.get('S')?.kind).toBe('turn-end');
+  });
+
+  it('checks the source even when only the child stop went missing', async () => {
+    const r = team(async () => ({ status: 'finished' }));
+    r.delegation.report('S', { kind: 'turn-end' });
+    r.silence(13_000);
+    await settled();
+    expect(r.attention.get('S')?.kind).toBe('turn-end');
+  });
+
+  it('discards a late completion after a new turn, a gate, resumed output or exit', async () => {
+    for (const action of ['turn', 'gate', 'resume', 'output', 'exit']) {
+      const verify = vi.fn<ChildFinishVerifier>(async () => ({
+        status: 'finished',
+      }));
+      const r = team(verify);
+      r.silence(13_000);
+      if (action === 'turn') r.delegation.report('S', { kind: 'turn-start' });
+      if (action === 'gate')
+        r.delegation.report('S', { kind: 'blocked', reason: 'question' });
+      if (action === 'resume')
+        r.delegation.report('S', {
+          kind: 'child-start',
+          childId: 'one',
+          agentType: null,
+          at: 113_000,
+        });
+      if (action === 'output') r.stream(1000);
+      if (action === 'exit') r.delegation.drop('S');
+      await settled();
+      expect(verify).toHaveBeenCalledOnce();
+      expect(r.attention.get('S')?.kind).not.toBe('turn-end');
+      if (action !== 'exit')
+        expect(r.delegation.get('S')?.children).toHaveLength(1);
+      else expect(r.delegation.get('S')).toBeNull();
+    }
   });
 });

@@ -228,7 +228,7 @@ const OSC_CARRY_LIMIT = 4096;
  */
 const REPORTED_TURN_STALE_FACTOR = 3;
 
-/** What the monitor announces; all but the stale report reach the renderer. */
+/** Stale turn and quiet census probes stay in main. */
 type AttentionMonitorEvents = {
   activity: [id: string, working: boolean];
   attention: [id: string, attention: PtyAttention | null];
@@ -242,6 +242,7 @@ type AttentionMonitorEvents = {
   /** A terminal bell, raised or suppressed, with why. */
   bell: [id: string, bell: AttentionBell];
   'reported-turn-stale': [id: string, evidence: StaleReportEvidence];
+  'quiet-children': [id: string, stillQuiet: () => boolean];
 };
 
 export class AttentionMonitor extends EventEmitter<AttentionMonitorEvents> {
@@ -861,9 +862,8 @@ export class AttentionMonitor extends EventEmitter<AttentionMonitorEvents> {
    * result over a team that was working, and the harness's next boundary
    * census brought the dots back — BUG-258's "finished tab that keeps
    * spinning" is that flicker. Silence is not evidence about a background
-   * child. Its coverage is the source's census on every boundary it emits
-   * (a lost stop outlives nothing past the parent's next boundary) and
-   * process exit; a reported child stays until the source retires it.
+   * child. Only a source boundary, verified transcript completion or
+   * process exit can retire it.
    *
    * An open operator gate stays exempt: its release is guaranteed, turn
    * boundaries backstop a lost one, and a question is silent for exactly as
@@ -1150,6 +1150,22 @@ export class AttentionMonitor extends EventEmitter<AttentionMonitorEvents> {
       // the tab an operator just aborted is precisely the watched one.
       const reclaimed = this.reclaimStaleReportedTurn(s.id, now - last);
       if (now - last < this.opts.quietMs) continue;
+      // A lost Stop can leave the parent reclaimed and its children still
+      // listed. Silence prompts a source check, never a child-end (BUG-358).
+      if (reclaimed || now - last >= this.reportedTurnStaleMs) {
+        const report = this.reportedTurn(s.id);
+        if (
+          report?.ownTurn === 'available' &&
+          !report.blockedOn &&
+          report.children.length
+        ) {
+          this.emit(
+            'quiet-children',
+            s.id,
+            () => this.lastDataAt.get(s.id) === last
+          );
+        }
+      }
       // Quiescence means "no bytes", which is NOT the same fact as "the turn
       // ended". A parent waiting on delegated children, and an Agent parked on
       // a question it asked the operator, are both silent and neither has

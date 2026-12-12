@@ -264,8 +264,8 @@ export class DelegationMonitor extends EventEmitter<DelegationMonitorEvents> {
    * the stale bound with no gate open, after an abort the harness never
    * reported. Closes the parent's OWN turn and nothing else. Reported children
    * stay exactly as the source last listed them: silence is not evidence
-   * about a background child (BUG-258), and only the source's next census or
-   * process exit may withdraw one. Returns what the record held so the caller
+   * about a background child (BUG-258). Only a source report, verified
+   * transcript completion or process exit may retire one. Returns what the record held so the caller
    * can leave evidence of the reclaim.
    */
   reclaimStaleTurn(sessionId: string): StaleTurnReclaim {

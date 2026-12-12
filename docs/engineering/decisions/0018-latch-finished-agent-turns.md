@@ -175,3 +175,11 @@ reclaims the parent's own abandoned `generating` turn on the same silence (the
 follows when the source retires the last of them. The evidence line is
 `delegation.turn-reclaimed`, naming the reclaimed turn, the children left
 standing and the silence that closed it.
+
+**Amended 2026-12-12 (BUG-358).** A child can finish without either stop hook
+arriving. When the parent is available and quiet, check Claude Code's own
+subagent records. Require a finish mark at least as new as the matching final
+assistant turn, which must postdate the child's start. A missing, stale,
+ambiguous or unreadable record leaves the result withheld. A later sweep
+checks again. A confirmed completion follows the ordinary child-end path.
+Silence still has no authority to end a child.

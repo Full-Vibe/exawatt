@@ -22,7 +22,8 @@
  *                         parent's own turn only. Reported children are never
  *                         withdrawn by silence (BUG-258): a background child
  *                         renders nothing in its parent's PTY, so only the
- *                         source's next census or process exit retires one.
+ *                         source can retire one. If hooks stop arriving, its
+ *                         own transcript can confirm a child's completion.
  *   evidence              a turn closed by inference rather than by the
  *                         harness's own boundary is written to the main
  *                         diagnostics log with the silence that closed it,
@@ -36,6 +37,11 @@ import {
 } from '../diagnostics-log';
 import type { DelegationMonitor } from './delegation-monitor';
 import type { HarnessEvent } from './delegation-state';
+import type { ChildFinishVerifier } from './child-census-verifier';
+import type { DelegatedChild } from '@exawatt/core/desktop-bridge';
+
+const CENSUS_RECHECK_MS = 30_000;
+const CENSUS_BATCH_SIZE = 8;
 
 /** Written to `logs/main.jsonl` when inference, not the harness, closed a
  *  reported turn. The next aborted-turn report is a file read, not a hunt. */
@@ -53,6 +59,7 @@ interface TurnTruthWiringOptions {
   record?: DiagnosticRecorder;
   /** Names the harness for the evidence line; absent reads as unknown. */
   harnessOf?: (sessionId: string) => string | null;
+  verifyChild?: ChildFinishVerifier;
 }
 
 export function wireReportedTurnTruth({
@@ -61,6 +68,7 @@ export function wireReportedTurnTruth({
   now = Date.now,
   record,
   harnessOf = () => null,
+  verifyChild,
 }: TurnTruthWiringOptions): void {
   const reclaimed = record
     ? boundDiagnosticRecorder(record, { ...TURN_RECLAIM_LOG_BOUNDS, now })
@@ -70,6 +78,76 @@ export function wireReportedTurnTruth({
   // subscribes to the record, not to a boolean, so a new reported fact
   // (D4's operator gate) corrects inference without a second wire.
   attention.setReportedTurnSource(id => delegation.get(id));
+
+  if (verifyChild) {
+    // A working child may be silent for hours. Limit the disk reads and
+    // record only changes of evidence. The ledger owns the child lifetime.
+    const checked = new WeakMap<
+      DelegatedChild,
+      { next: number; reason?: string }
+    >();
+    // A repeated start preserves the UI's original elapsed time. For source
+    // verification, an ending must postdate even a possible resume.
+    const lastStart = new WeakMap<DelegatedChild, number>();
+    delegation.on('harness-event', (id, event) => {
+      if (event.kind !== 'child-start') return;
+      const child = delegation
+        .get(id)
+        ?.children.find(c => c.id === event.childId);
+      if (!child) return;
+      lastStart.set(
+        child,
+        Math.max(lastStart.get(child) ?? child.startedAt, event.at)
+      );
+      checked.delete(child);
+    });
+    attention.on('quiet-children', async (id, stillQuiet) => {
+      if (
+        harnessOf(id) !== 'claude' ||
+        delegation.reportedOwnTurn(id) !== 'available'
+      )
+        return;
+      const snapshot = delegation.get(id);
+      if (!snapshot) return;
+      const at = now();
+      const due = snapshot.children
+        .filter(child => (checked.get(child)?.next ?? 0) <= at)
+        .slice(0, CENSUS_BATCH_SIZE);
+      if (!due.length) return;
+      const results = await Promise.all(
+        due.map(async child => {
+          const check = {
+            next: at + CENSUS_RECHECK_MS,
+            reason: checked.get(child)?.reason,
+          };
+          checked.set(child, check);
+          const result = await verifyChild(id, {
+            id: child.id,
+            startedAt: lastStart.get(child) ?? child.startedAt,
+          });
+          return { child, check, result };
+        })
+      );
+
+      // A new turn, gate, census, PTY output or exit supersedes the read.
+      // Apply confirmed ends through the ordinary source path. This keeps
+      // tombstones, background tasks and withheld results in one owner.
+      if (!stillQuiet() || delegation.get(id) !== snapshot) return;
+      for (const { child, check, result } of results) {
+        if (checked.get(child) !== check) continue;
+        if (result.status === 'finished') {
+          record?.('delegation.child-finish-verified', { sessionId: id });
+          delegation.report(id, { kind: 'child-end', childId: child.id });
+        } else if (check.reason !== result.reason) {
+          check.reason = result.reason;
+          record?.('delegation.census-unverified', {
+            sessionId: id,
+            reason: result.reason,
+          });
+        }
+      }
+    });
+  }
 
   // Snapshot adapters apply their census directly, without a harness-event.
   // Correct inference whenever published truth changes, for every source.
