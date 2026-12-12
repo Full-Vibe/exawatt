@@ -219,6 +219,11 @@ export const CONNECT_FAILURE_COPY: Readonly<
     nextStep:
       'This Gateway runs a protocol version Exawatt does not speak yet. Update it there, then try again.',
   },
+  'credential-unreadable': {
+    headline: 'Saved credential unreadable',
+    nextStep:
+      'Unlock your keychain, then try again. If it still fails, remove this server in Settings and connect it again.',
+  },
   unknown: {
     headline: 'Connection did not complete',
     nextStep: 'Try again, or describe the server yourself.',

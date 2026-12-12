@@ -387,6 +387,12 @@ export const SOURCE_FAILURE_CLASSES = [
   'auth-rejected',
   'approval-required',
   'incompatible',
+  /**
+   * The device credential Exawatt saved for this source is there and could
+   * not be read (a locked keychain, a refused decryption, a damaged file).
+   * Distinct from having none: nothing pairs a new device over it.
+   */
+  'credential-unreadable',
   'unknown',
 ] as const;
 export type SourceFailureClass = (typeof SOURCE_FAILURE_CLASSES)[number];
@@ -503,6 +509,7 @@ const FAILURE_DESCRIPTIONS: Readonly<Record<SourceFailureClass, string>> = {
   'auth-rejected': 'Sign-in rejected',
   'approval-required': 'Approval needed',
   incompatible: 'Version not supported',
+  'credential-unreadable': 'Saved credential unreadable',
   unknown: 'Unavailable',
 };
 

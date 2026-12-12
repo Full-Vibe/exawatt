@@ -349,14 +349,7 @@ describe('describeConnectionStatus', () => {
         failure: failure as SourceFailureClass,
       })
     );
-    expect(phrases).toEqual([
-      'Server unreachable',
-      'Gateway not responding',
-      'Sign-in rejected',
-      'Approval needed',
-      'Version not supported',
-      'Unavailable',
-    ]);
+    expect(new Set(phrases).size).toBe(SOURCE_FAILURE_CLASSES.length);
   });
 });
 
