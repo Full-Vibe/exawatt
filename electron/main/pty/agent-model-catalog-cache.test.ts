@@ -89,6 +89,21 @@ describe('AgentModelCatalogCache', () => {
     expect(await makeCache().read(KEY)).not.toBeNull();
   });
 
+  it('does not evict a worktree on a failed stat', async () => {
+    const cwd = path.join(directory, 'loop');
+    // A symlink loop gives stat ELOOP even on a privileged test runner.
+    await fs.promises.symlink(cwd, cwd);
+    const cache = () =>
+      new AgentModelCatalogCache(
+        () => directory,
+        () => now
+      );
+    await cache().write(KEY, cwd, catalog());
+    expect(await cache().read(KEY)).not.toBeNull();
+    await fs.promises.unlink(cwd);
+    expect(await cache().read(KEY)).toBeNull();
+  });
+
   it('returns nothing before anything is written', async () => {
     await expect(makeCache().read(KEY)).resolves.toBeNull();
   });

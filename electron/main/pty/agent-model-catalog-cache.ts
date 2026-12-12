@@ -177,7 +177,7 @@ function parseCacheFile(raw: Record<string, unknown>): CatalogCacheFile {
 export interface CatalogEvictionOptions {
   now: number;
   /** Test seam for the retired-worktree probe. */
-  directoryExists: (cwd: string) => boolean;
+  directoryExists: (cwd: string) => boolean | 'unreadable';
   maxEntries?: number;
   maxAgeMs?: number;
 }
@@ -197,7 +197,11 @@ export function evictCatalogEntries(
   let removed = 0;
   for (const [key, entry] of Object.entries(file.entries)) {
     const age = options.now - entry.cachedAt;
-    if (age > maxAgeMs || age < 0 || !options.directoryExists(entry.cwd)) {
+    if (
+      age > maxAgeMs ||
+      age < 0 ||
+      options.directoryExists(entry.cwd) === false
+    ) {
       delete file.entries[key];
       removed += 1;
     }
@@ -212,11 +216,15 @@ export function evictCatalogEntries(
   return removed;
 }
 
-function directoryExists(cwd: string): boolean {
+function directoryExists(cwd: string): boolean | 'unreadable' {
   try {
     return fs.statSync(cwd).isDirectory();
-  } catch {
-    return false;
+  } catch (error) {
+    const code = storeErrorCode(error);
+    if (code === 'ENOENT' || code === 'ENOTDIR') return false;
+    // No evidence the worktree was retired. The age and count bounds apply.
+    recordStoreDiagnostic('model-catalog.directory-unreadable', { code });
+    return 'unreadable';
   }
 }
 
@@ -235,7 +243,7 @@ export class AgentModelCatalogCache {
   constructor(
     private readonly directory: () => string,
     private readonly now: () => number = () => Date.now(),
-    private readonly exists: (cwd: string) => boolean = directoryExists
+    private readonly exists: CatalogEvictionOptions['directoryExists'] = directoryExists
   ) {}
 
   private filePath(): string {
