@@ -99,6 +99,19 @@ describe('Project opener', () => {
     installBridgeDouble(openerBridge());
   });
 
+  it('keeps open Projects available and explains an unreadable recent list', async () => {
+    const bridge = openerBridge();
+    bridge.workspace.load.mockRejectedValueOnce(new Error('read failed'));
+    installBridgeDouble(bridge);
+    renderControlledProjectOpener({
+      workspaceProjects: [{ dir: '/work', name: 'Work', color: '#123456' }],
+      onOpenProject: vi.fn(),
+      onImportProjects: vi.fn(),
+    });
+    expect(await screen.findByRole('alert')).toBeVisible();
+    expect(screen.getByText('Work')).toBeVisible();
+  });
+
   /** The desktop surfaces the opener reads. */
   function openerBridge() {
     return {

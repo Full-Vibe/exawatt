@@ -1,5 +1,7 @@
 'use client';
 
+import { callBridge } from '@/lib/bridge';
+import { isBridgeTimeout } from '@exawatt/core/desktop-bridge';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Dialog,
@@ -158,6 +160,7 @@ export function ProjectOpener({
   >([]);
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(false);
+  const [readFailed, setReadFailed] = useState(false);
   const [registry, setRegistry] = useState<RegistryPosition>('local');
   const [error, setError] = useState<string | null>(null);
   const [candidates, setCandidates] = useState<ProjectImportCandidate[] | null>(
@@ -195,12 +198,17 @@ export function ProjectOpener({
         syncFailed = true;
         return [];
       }),
-      window.electron?.workspace?.load() ?? Promise.resolve(null),
+      callBridge(
+        'workspace.load',
+        () => window.electron?.workspace?.load() ?? Promise.resolve(null)
+      ),
       projectRegistryScope().catch(() => 'unavailable' as const),
     ]).then(([projects, layout, scope]) => {
       if (cancelled) return;
       setSynced(projects);
-      setRecents(extractRecentProjects(layout));
+      setReadFailed(layout.status !== 'answered');
+      if (layout.status === 'answered')
+        setRecents(extractRecentProjects(layout.value));
       // The label is the registry's own answer. A read that failed is not
       // "signed out" and not "Community": it is not syncing, and saying
       // "Local Projects" there told the operator his Projects lived on this
@@ -299,17 +307,19 @@ export function ProjectOpener({
       return;
     }
     setError(null);
-    const dir = await projectFolderOnThisMachine({
-      registryId: project.registryId,
-      name: project.name,
-      rootPath: project.rootPath,
-    });
-    if (!dir) return;
     try {
+      const dir = await projectFolderOnThisMachine({
+        registryId: project.registryId,
+        name: project.name,
+        rootPath: project.rootPath,
+      });
+      if (!dir) return;
       if (await onOpenProject(dir, { source: 'recent' })) onOpenChange(false);
+      else
+        setError('Couldn’t open this Project. Check the folder and try again.');
     } catch (cause) {
       setError(
-        cause instanceof Error
+        !isBridgeTimeout(cause) && cause instanceof Error
           ? cause.message
           : 'The selected Project could not be opened.'
       );
@@ -321,9 +331,11 @@ export function ProjectOpener({
     if (!dir) return;
     try {
       if (await onOpenProject(dir, { source: 'browse' })) onOpenChange(false);
+      else
+        setError('Couldn’t open this Project. Check the folder and try again.');
     } catch (cause) {
       setError(
-        cause instanceof Error
+        !isBridgeTimeout(cause) && cause instanceof Error
           ? cause.message
           : 'The selected Project could not be opened.'
       );
@@ -340,8 +352,14 @@ export function ProjectOpener({
     setLoading(true);
     setError(null);
     try {
-      const result = await window.electron?.projects?.scanDirectory(directory);
-      if (!result) return;
+      const scan = await callBridge('projects.scanDirectory', () =>
+        window.electron!.projects.scanDirectory(directory)
+      );
+      if (scan.status !== 'answered') {
+        setError('Couldn’t check that folder. Try again.');
+        return;
+      }
+      const result = scan.value;
       if (!result.ok) {
         setError(result.error);
         return;
@@ -357,7 +375,7 @@ export function ProjectOpener({
       );
     } catch (cause) {
       setError(
-        cause instanceof Error
+        !isBridgeTimeout(cause) && cause instanceof Error
           ? cause.message
           : 'Projects could not be discovered in that folder.'
       );
@@ -377,6 +395,10 @@ export function ProjectOpener({
   const finishImport = async () => {
     if (selected.size === 0) return;
     if (await onImportProjects([...selected])) onOpenChange(false);
+    else
+      setError(
+        'Couldn’t import these Projects. Check their folders and try again.'
+      );
   };
 
   return (
@@ -574,7 +596,9 @@ export function ProjectOpener({
                 ) : projects.length === 0 ? (
                   // Suggestions above are the Projects there are to open;
                   // "No Projects yet" under them would contradict the rows.
-                  suggestionsListed > 0 ? null : (
+                  suggestionsListed > 0 ||
+                  readFailed ||
+                  registry === 'unavailable' ? null : (
                     <p
                       className="py-12 text-center font-mono text-sm"
                       style={{ color: HUD.textDim }}
@@ -606,6 +630,15 @@ export function ProjectOpener({
                       />
                     ))}
                   </div>
+                )}
+                {readFailed && !loading && (
+                  <p
+                    role="alert"
+                    className="mt-3 text-chrome-label text-destructive"
+                  >
+                    Couldn’t load recent Projects. Browse for a folder or reopen
+                    this window.
+                  </p>
                 )}
                 {error && (
                   <p

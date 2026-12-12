@@ -180,3 +180,18 @@ describe('PausedAgentRecord', () => {
     expect(await screen.findByText('No task recorded')).toBeVisible();
   });
 });
+
+it('keeps transcript access when the metadata read fails', async () => {
+  const api = bridge({
+    retainedHistoryMeta: vi.fn().mockRejectedValue(new Error('read failed')),
+  });
+  render(<PausedAgentRecord tab={tab()} bridge={api} />);
+  await screen.findByRole('alert');
+  const open = screen.getByRole('button');
+  expect(open).toBeEnabled();
+  fireEvent.click(open);
+  await waitFor(() =>
+    expect(document.querySelector('[data-paused-transcript]')).toBeTruthy()
+  );
+  expect(screen.queryByRole('alert')).toBeNull();
+});

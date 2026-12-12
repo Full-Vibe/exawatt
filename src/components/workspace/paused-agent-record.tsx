@@ -24,6 +24,7 @@
  * (ENG-015 S6.4) and adds what only it knows: the task, the summary, and
  * how much output was saved.
  */
+import { callBridge, usePendingAction } from '@/lib/bridge';
 import { useCallback, useEffect, useState } from 'react';
 import { FileText, Loader2 } from 'lucide-react';
 import { sessionLifecyclePresentation } from '@exawatt/ui-model';
@@ -86,12 +87,14 @@ export function PausedAgentRecord({
   const [meta, setMeta] = useState<HistoryMeta | null>(null);
   const [lines, setLines] = useState<string[] | null>(null);
   const [truncated, setTruncated] = useState(0);
-  const [loading, setLoading] = useState(false);
+  const [metaFailed, setMetaFailed] = useState(false);
+  const { pending: loading, run } = usePendingAction();
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
     setMeta(null);
+    setMetaFailed(false);
     setLines(null);
     setTruncated(0);
     setFailed(false);
@@ -102,14 +105,13 @@ export function PausedAgentRecord({
       setMeta({ bytes: 0, updatedAt: 0, exists: false });
       return;
     }
-    void api
-      .retainedHistoryMeta(tab.durableSessionId)
-      .then(next => {
-        if (!cancelled) setMeta(next);
-      })
-      .catch(() => {
-        if (!cancelled) setMeta({ bytes: 0, updatedAt: 0, exists: false });
-      });
+    void callBridge('pty.retainedHistoryMeta', () =>
+      api.retainedHistoryMeta(tab.durableSessionId)
+    ).then(outcome => {
+      if (cancelled) return;
+      if (outcome.status === 'answered') setMeta(outcome.value);
+      else setMetaFailed(true);
+    });
     return () => {
       cancelled = true;
     };
@@ -118,24 +120,22 @@ export function PausedAgentRecord({
   const showTranscript = useCallback(async () => {
     const api = bridge ?? window.electron?.pty;
     if (!api?.retainedTranscript) return;
-    setLoading(true);
     setFailed(false);
-    try {
-      const result = await api.retainedTranscript(tab.durableSessionId);
-      if (result.corrupt) setFailed(true);
-      // An unreadable transcript must SAY so rather than swap in an empty
-      // pane: showing nothing where output was promised reads as a second
-      // bug, not as an explanation.
-      if (result.lines.length > 0 || !result.corrupt) {
-        setLines(result.lines);
-        setTruncated(result.truncated);
-      }
-    } catch {
+    const outcome = await run('pty.retainedTranscript', () =>
+      api.retainedTranscript(tab.durableSessionId)
+    );
+    if (outcome.status === 'busy') return;
+    if (outcome.status !== 'answered') {
       setFailed(true);
-    } finally {
-      setLoading(false);
+      return;
     }
-  }, [bridge, tab.durableSessionId]);
+    const result = outcome.value;
+    if (result.corrupt) setFailed(true);
+    if (result.lines.length > 0 || !result.corrupt) {
+      setLines(result.lines);
+      setTruncated(result.truncated);
+    }
+  }, [bridge, tab.durableSessionId, run]);
 
   const goal = tab.draftTask?.trim() || tab.initialTask?.trim() || null;
   const context = summary?.trim() || null;
@@ -180,7 +180,12 @@ export function PausedAgentRecord({
           className="flex flex-col gap-2 border-t pt-3 text-chrome-meta"
           style={{ borderColor: HUD.strokeFaint, color: HUD.textDim }}
         >
-          {(!meta || meta.exists) && (
+          {metaFailed && lines === null && (
+            <p role="alert">
+              Couldn’t check saved output. Try opening the transcript.
+            </p>
+          )}
+          {(!meta ? !metaFailed && lines === null : meta.exists) && (
             <p data-paused-history-meta>
               {!meta
                 ? 'Reading saved history…'
