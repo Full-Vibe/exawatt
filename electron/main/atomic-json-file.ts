@@ -493,29 +493,39 @@ function recoveryEvidence(file: string): string {
 
 type RestoreSource = 'repaired' | 'last-good';
 
-/** Reads a candidate without side effects: a bad candidate is just not one. */
-function acceptable(candidate: string, valid: JsonValidator): string | null {
+type Candidate =
+  | { status: 'ok'; text: string; value: unknown }
+  | { status: 'absent' | 'damaged' | 'unreadable' | 'unsupported' };
+
+/** Inspection is read-only. Only absence or known damage permits fallback. */
+function inspectCandidate(candidate: string, valid: JsonValidator): Candidate {
+  let text: string;
   try {
-    const text = fs.readFileSync(candidate, 'utf8');
-    return valid(JSON.parse(text)) === true ? text : null;
-  } catch {
-    return null;
+    text = fs.readFileSync(candidate, 'utf8');
+  } catch (error) {
+    return { status: missing(error) ? 'absent' : 'unreadable' };
   }
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return { status: 'damaged' };
+  }
+  const validity = valid(value);
+  return validity === true
+    ? { status: 'ok', text, value }
+    : { status: validity === 'unsupported' ? 'unsupported' : 'damaged' };
 }
 
-/**
- * What "restore" would bring back: a document the operator put back at the
- * store's own path wins, since they placed it there; otherwise the last
- * generation this app saved before the damage.
- */
 function restoreCandidate(
   file: string,
   valid: JsonValidator
-): { source: RestoreSource; text: string } | null {
-  const repaired = acceptable(file, valid);
-  if (repaired !== null) return { source: 'repaired', text: repaired };
-  const lastGood = acceptable(lastGoodFor(file), valid);
-  return lastGood === null ? null : { source: 'last-good', text: lastGood };
+): { source: RestoreSource; text: string; value: unknown } | null {
+  const active = inspectCandidate(file, valid);
+  if (active.status === 'ok') return { source: 'repaired', ...active };
+  if (active.status !== 'absent' && active.status !== 'damaged') return null;
+  const saved = inspectCandidate(lastGoodFor(file), valid);
+  return saved.status === 'ok' ? { source: 'last-good', ...saved } : null;
 }
 
 interface JsonStoreRecoveryState {
@@ -586,11 +596,19 @@ export function recoverJsonFile(
     source = candidate.source;
     // The marker outlives this write: a crash in between leaves the store
     // blocked with a valid document in place, and restore can run again.
-    if (source === 'last-good') replace(file, candidate.text, {});
+    if (source === 'last-good') {
+      // A crash between marker creation and quarantine, or a repair that
+      // still fails validation, leaves bytes at the active path.
+      setAside(file, 'corrupt');
+      replace(file, candidate.text, {});
+    }
   } else if (action === 'fresh') {
     // A repair attempted since quarantine and the last saved generation are
     // the operator's copies too. Later saves would replace both, so they
     // move aside before the store is allowed to look absent.
+    const active = inspectCandidate(file, valid);
+    if (active.status === 'unreadable' || active.status === 'unsupported')
+      throw new JsonStoreRecoveryError(file);
     setAside(file, 'before-reset');
     setAside(lastGoodFor(file), 'before-reset');
   } else {

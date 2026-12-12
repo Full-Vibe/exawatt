@@ -24,6 +24,7 @@ const disk = vi.hoisted(() => ({
   fsync: [] as number[],
   failLink: false,
   failRename: false,
+  failRead: '',
 }));
 vi.mock('node:fs', async importOriginal => {
   const actual = await importOriginal<typeof import('node:fs')>();
@@ -31,6 +32,10 @@ vi.mock('node:fs', async importOriginal => {
     Object.assign(new Error(code), { code }) as NodeJS.ErrnoException;
   const mocked = {
     ...actual,
+    readFileSync: (file: fs.PathOrFileDescriptor, ...args: []) => {
+      if (disk.failRead === file) throw errno('EIO');
+      return actual.readFileSync(file, ...args);
+    },
     fsyncSync: (handle: number) => {
       disk.fsync.push(handle);
       return actual.fsyncSync(handle);
@@ -56,6 +61,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   disk.fsync.length = 0;
+  disk.failRead = '';
   disk.failLink = false;
   disk.failRename = false;
   onJsonStoreQuarantine(() => {});
@@ -295,6 +301,47 @@ describe('the last good generation', () => {
     writeJsonFileAtomic(file, { generation: 3 }, undefined, keep);
   });
 
+  it('preserves damaged active bytes left by an interrupted quarantine', () => {
+    writeJsonFileAtomic(file, { generation: 1 }, undefined, keep);
+    writeJsonFileAtomic(file, { generation: 2 }, undefined, keep);
+    fs.writeFileSync(file, '{torn');
+    disk.failRename = true;
+    expect(() => readJsonFile(file)).toThrow('EIO');
+    disk.failRename = false;
+    recoverJsonFile(file, 'restore');
+    expect(readJsonDocument(file)).toEqual({ generation: 1 });
+    expect(
+      named('.corrupt-').map(name =>
+        fs.readFileSync(path.join(dir, name), 'utf8')
+      )
+    ).toEqual(['{torn']);
+  });
+
+  it.each(['unreadable', 'unsupported'])(
+    'protects an %s repair even with a valid backup',
+    failure => {
+      writeJsonFileAtomic(file, { generation: 1 }, undefined, keep);
+      writeJsonFileAtomic(file, { generation: 2 }, undefined, keep);
+      fs.writeFileSync(file, '{torn');
+      readJsonFile(file);
+      fs.writeFileSync(file, '{"generation":3}');
+      const valid: JsonValidator = value =>
+        failure === 'unsupported' &&
+        (value as { generation: number }).generation === 3
+          ? 'unsupported'
+          : true;
+      if (failure === 'unreadable') disk.failRead = file;
+      expect(jsonStoreRecoveryState(file, valid).canRestore).toBe(false);
+      for (const action of ['restore', 'fresh'] as const)
+        expect(() => recoverJsonFile(file, action, valid)).toThrow(
+          /needs recovery/
+        );
+      disk.failRead = '';
+      expect(fs.readFileSync(file, 'utf8')).toBe('{"generation":3}');
+      expect(jsonStoreRecoveryState(file).required).toBe(true);
+    }
+  );
+
   it('prefers a document the operator put back by hand', () => {
     writeJsonFileAtomic(file, { generation: 1 }, undefined, keep);
     writeJsonFileAtomic(file, { generation: 2 }, undefined, keep);
@@ -305,7 +352,7 @@ describe('the last good generation', () => {
     expect(readJsonDocument(file)).toEqual({ repairedByHand: true });
   });
 
-  it('is not offered when it would not pass the store\'s own validation', () => {
+  it("is not offered when it would not pass the store's own validation", () => {
     const strict: JsonValidator = value =>
       (value as { generation?: unknown } | null)?.generation === 2;
     writeJsonFileAtomic(file, { generation: 1 }, undefined, keep);
