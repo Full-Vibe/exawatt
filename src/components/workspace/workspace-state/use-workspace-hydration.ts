@@ -157,7 +157,6 @@ function recordHydrationFailure(cause: unknown): void {
 export function useWorkspaceHydration({
   stateRef,
   observedIdentitiesRef,
-  startsInFlightRef,
   operations,
   recents,
   setProjects,
@@ -181,7 +180,6 @@ export function useWorkspaceHydration({
   observedIdentitiesRef: Latest<Map<string, string>>;
   /** durable Sessions this window is starting: the answer to its own ask
    *  places the tab, so their start push must not place a second one */
-  startsInFlightRef: Latest<ReadonlySet<string>>;
   operations: SessionOperations;
   recents: RecentProjects;
   setProjects: Setter<Project[]>;
@@ -243,6 +241,9 @@ export function useWorkspaceHydration({
     const stop = async (status: 'failed' | 'unanswered') => {
       const storage = await callBridge('storage.health', readWorkspaceLoadFailure);
       if (!hydration.current) return;
+      // A failed attempt has no future restore to consume the buffer.
+      // The retry subscribes afresh and takes its own snapshot.
+      runtimeBeforeRestore = [];
       settle({
         status,
         failure: (storage?.status === 'answered' ? storage.value : null) ?? {
@@ -499,17 +500,25 @@ export function useWorkspaceHydration({
     });
 
     const offStart = api.onStart?.(session => {
+      if (
+        hydrationRef.current.status === 'failed' ||
+        hydrationRef.current.status === 'unanswered'
+      )
+        return;
       if (runtimeBeforeRestore) {
         runtimeBeforeRestore.push({ kind: 'start', session });
         return;
       }
-      const placeUnclaimed = !startsInFlightRef.current.has(
-        session.durableSessionId
-      );
+      const placeUnclaimed = !operations.recordStart(session);
       setProjects(prev => adoptStartedSession(prev, session, placeUnclaimed));
     });
     const offExit = api.onExit(exit => {
       operations.recordExit(stateRef.current.projects, exit);
+      if (
+        hydrationRef.current.status === 'failed' ||
+        hydrationRef.current.status === 'unanswered'
+      )
+        return;
       if (runtimeBeforeRestore) {
         runtimeBeforeRestore.push({ kind: 'exit', exit });
         return;

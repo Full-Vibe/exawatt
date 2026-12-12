@@ -127,3 +127,15 @@ it('keeps Apply disabled until the running effort is one the catalog declares, n
     expect(apply).toHaveBeenCalledWith({ model: model.id, effort: chosen.id })
   );
 });
+
+it('lets Escape dismiss the model menu while apply is pending', async () => {
+  const apply = vi.fn(() => new Promise<void>(() => {}));
+  render(<SessionModelControl loadCatalog={demoModelCatalog} apply={apply} />);
+  fireEvent.click(document.querySelector('[data-session-model]')!);
+  fireEvent.click((await screen.findAllByRole('option'))[0]);
+  const button = document.querySelector('[data-session-model-apply]')!;
+  fireEvent.click(button);
+  expect(apply).toHaveBeenCalledOnce();
+  fireEvent.keyDown(button, { key: 'Escape' });
+  await waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
+});

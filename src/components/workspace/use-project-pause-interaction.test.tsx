@@ -96,3 +96,27 @@ describe('Project pause interaction', () => {
     expect(result.current.confirmation).toBeNull();
   });
 });
+
+it('isolates pending pauses and keeps both confirmation snapshots', async () => {
+  const pause = vi.fn(async (dir: string) => ({
+    kind: 'needs-confirmation' as const,
+    sessionIds: [dir],
+    activeSessionIds: [dir],
+  }));
+  const { result } = renderHook(() =>
+    useProjectPauseInteraction(
+      [...projects, { ...projects[0], dir: '/other' }],
+      pause,
+      vi.fn()
+    )
+  );
+  await act(async () => {
+    await Promise.all([
+      result.current.requestPause('/work'),
+      result.current.requestPause('/other'),
+    ]);
+  });
+  expect(result.current.confirmation?.sessionIds).toEqual(['/work']);
+  act(() => result.current.cancelPause());
+  expect(result.current.confirmation?.sessionIds).toEqual(['/other']);
+});

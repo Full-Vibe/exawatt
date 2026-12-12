@@ -129,9 +129,7 @@ export function SessionModelControl({
       }}
       closeOnSelect={false}
       open={open}
-      onOpenChange={next => {
-        if (!pending) setOpen(next);
-      }}
+      onOpenChange={setOpen}
       className="h-7 max-w-64 shrink-0 px-2"
       contentClassName="max-h-[min(32rem,var(--radix-popover-content-available-height,32rem))]"
       footer={
@@ -197,13 +195,8 @@ export function SessionModelControl({
             </p>
           )}
           <div className="flex justify-end gap-2">
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={pending}
-              onClick={() => setOpen(false)}
-            >
-              Cancel
+            <Button variant="ghost" size="sm" onClick={() => setOpen(false)}>
+              {pending ? 'Close' : 'Cancel'}
             </Button>
             <Button
               size="sm"

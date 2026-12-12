@@ -9,6 +9,7 @@
  * and order to the registry. A registry failure (offline, not signed in)
  * never stops a verb: every sync runs detached and swallows its own errors.
  */
+import { callBridge } from '@/lib/bridge';
 import { useCallback, useRef, type Dispatch, type SetStateAction } from 'react';
 import {
   operatorPosition,
@@ -50,6 +51,19 @@ import type { RecentProjects } from './recent-projects';
 
 /** Import's own reason, for a folder the caller gave no other one. */
 const IMPORTED: ProjectOpenedContext = { source: 'import' };
+
+// The Start screen, chooser, bulk import and palette all use this door.
+async function resolveProject(directory: string) {
+  const outcome = await callBridge('projects.resolve', () =>
+    window.electron!.projects.resolve(directory)
+  );
+  return outcome.status === 'answered'
+    ? outcome.value
+    : {
+        ok: false as const,
+        error: 'Couldn’t open this Project. Check the folder and try again.',
+      };
+}
 
 export function useWorkspaceProjects({
   stateRef,
@@ -153,8 +167,7 @@ export function useWorkspaceProjects({
       opened: ProjectOpenedContext
     ): Promise<string | null> => {
       const claim = operatorPosition.claimHere();
-      const result = await window.electron?.projects?.resolve(dir);
-      if (!result) return null;
+      const result = await resolveProject(dir);
       if (!result.ok) {
         setError(result.error);
         return null;
@@ -314,9 +327,7 @@ export function useWorkspaceProjects({
       const unique = [...new Set(directories)];
       if (unique.length === 0) return null;
       const claim = operatorPosition.claimHere();
-      const resolved = await Promise.all(
-        unique.map(directory => window.electron?.projects?.resolve(directory))
-      );
+      const resolved = await Promise.all(unique.map(resolveProject));
       const failedIndex = resolved.findIndex(result => !result || !result.ok);
       if (failedIndex >= 0) {
         const failed = resolved[failedIndex];

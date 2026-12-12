@@ -211,9 +211,6 @@ export function useWorkspaceState(options: WorkspaceStateOptions = {}) {
   /** Identity can arrive before React has committed a newly launched/restored
    * tab. Retain that event by durable Session id instead of dropping it. */
   const observedIdentitiesRef = useSessionScopedMap<string>(sessionScope);
-  /** Durable Sessions this window is launching: main pushes their start
-   *  ahead of the answer, and the answer places the tab (BUG-305). */
-  const startsInFlightRef = useSessionScopedIdSet(sessionScope);
   const { closedSessionCount, beginPendingClose } =
     useClosedSessionCount(ready);
   // Agent names (ENG-029 C4): main names every launch; this asks it to name
@@ -393,7 +390,6 @@ export function useWorkspaceState(options: WorkspaceStateOptions = {}) {
   const { retryWorkspaceLoad } = useWorkspaceHydration({
     stateRef,
     observedIdentitiesRef,
-    startsInFlightRef,
     operations,
     recents,
     setProjects,
@@ -449,7 +445,7 @@ export function useWorkspaceState(options: WorkspaceStateOptions = {}) {
       summariesRef,
       engagedRef,
       observedIdentitiesRef,
-      startsInFlightRef,
+      operations,
       addSession,
       moveOperator,
       syncProjectIdentity,
@@ -460,6 +456,7 @@ export function useWorkspaceState(options: WorkspaceStateOptions = {}) {
   const {
     draftDiscards,
     closeTab,
+    closeBlocked,
     reopenClosedSession,
     reopenLastClosedSession,
     listClosedSessions,
@@ -476,6 +473,8 @@ export function useWorkspaceState(options: WorkspaceStateOptions = {}) {
     setProjects,
     setPinnedTabId,
     setSummaries,
+    setActiveDir,
+    setEngaged,
     setError,
   });
   const {
@@ -640,6 +639,7 @@ export function useWorkspaceState(options: WorkspaceStateOptions = {}) {
     importProjectsAt,
     closeProject,
     closeTab,
+    closeBlocked,
     createDraftTab,
     updateDraft,
     attachRoadmapItem,

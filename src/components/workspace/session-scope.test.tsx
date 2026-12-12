@@ -27,7 +27,10 @@ import type {
   PtySessionInfo,
   SessionDelegation,
 } from '@exawatt/core/desktop-bridge';
-import { installBridgeDouble } from '@/test-support/desktop-bridge-double';
+import {
+  installBridgeDouble,
+  unansweredBridgeCall,
+} from '@/test-support/desktop-bridge-double';
 
 // @scans src/components/workspace/use-workspace-state.ts src/components/workspace/workspace-state/**
 
@@ -119,6 +122,7 @@ function electronStub(sessions: PtySessionInfo[]) {
     closedSessions: vi.fn(() => Promise.resolve([])),
     reopenSession: vi.fn(() => Promise.resolve(null)),
     focus: vi.fn(() => Promise.resolve()),
+    onStart: channel<PtySessionInfo>('start'),
     onExit: channel<PtyExitEvent>('exit'),
     onIdentity: channel<{
       id: string;
@@ -527,4 +531,269 @@ describe('Session-keyed renderer state is declared through one owner', () => {
   it('binds the owner to the layout exactly once', () => {
     expect(body.match(/useSessionScopeRelease\(/g)).toHaveLength(1);
   });
+});
+
+describe('recovering workspace operations (BUG-361)', () => {
+  it.each([false, true])(
+    'put a still-running Session back after a refused close (engaged %s)',
+    async engaged => {
+      const { view, pty } = await mountedWorkspace([
+        liveSession(DURABLE, PTY, { engaged }),
+      ]);
+      const tabId = view.result.current.activeTab!.id;
+      let reject!: (cause: Error) => void;
+      pty.closeSession.mockImplementationOnce(
+        () =>
+          new Promise((_, fail) => {
+            reject = fail;
+          })
+      );
+      let closing!: ReturnType<typeof view.result.current.closeTab>;
+      act(() => {
+        closing = view.result.current.closeTab(tabId, { force: true });
+      });
+      expect(view.result.current.activeTab).toBeNull();
+      await act(async () => {
+        reject(new Error('stop not confirmed'));
+        expect(await closing).toMatchObject({
+          kind: 'noop',
+          reason: expect.any(String),
+        });
+      });
+      expect(view.result.current.activeTab).toMatchObject({
+        id: tabId,
+        sessionId: PTY,
+      });
+      expect(pty.archiveSession).not.toHaveBeenCalled();
+      if (engaged)
+        expect((await view.result.current.closeTab(tabId)).kind).toBe(
+          'needs-confirm'
+        );
+    }
+  );
+
+  it('keeps the tab recoverable if neither stop nor the follow-up list is confirmed', async () => {
+    const { view, pty } = await mountedWorkspace([liveSession(DURABLE, PTY)]);
+    const tabId = view.result.current.activeTab!.id;
+    pty.closeSession.mockRejectedValueOnce(new Error('stop not confirmed'));
+    pty.list.mockRejectedValueOnce(new Error('offline'));
+    await act(async () => {
+      await view.result.current.closeTab(tabId);
+    });
+    expect(view.result.current.activeTab).toMatchObject({
+      id: tabId,
+      unconfirmedClose: true,
+    });
+    expect(view.result.current.closeBlocked(tabId)).toBeNull();
+    expect(pty.archiveSession).not.toHaveBeenCalled();
+  });
+
+  it('rolls an archive failure back to a stopped tab, never a running one', async () => {
+    const { view, pty } = await mountedWorkspace([
+      liveSession(DURABLE, PTY, { engaged: true }),
+    ]);
+    const tabId = view.result.current.activeTab!.id;
+    pty.archiveSession.mockRejectedValueOnce(new Error('disk unavailable'));
+    await act(async () => {
+      await view.result.current.closeTab(tabId, { force: true });
+    });
+    expect(view.result.current.activeTab).toMatchObject({
+      id: tabId,
+      sessionId: null,
+    });
+    expect(view.result.current.closeBlocked(tabId)).toBeNull();
+  });
+
+  it('admits the next reopen after a ledger timeout', async () => {
+    const { view, pty } = await mountedWorkspace([liveSession(DURABLE, PTY)]);
+    vi.useFakeTimers();
+    try {
+      pty.closedSessions
+        .mockClear()
+        .mockImplementationOnce(
+          unansweredBridgeCall('pty:closed-sessions', 50)
+        );
+      await act(async () => {
+        expect(view.result.current.reopenLastClosedSession()).toBe(true);
+        expect(view.result.current.reopenLastClosedSession()).toBe(true);
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      expect(pty.closedSessions).toHaveBeenCalledTimes(2);
+      expect(view.result.current.error).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reconciles a lost start reply without duplicating the Agent', async () => {
+    const { view, pty } = await mountedWorkspace([liveSession(DURABLE, PTY)]);
+    vi.useFakeTimers();
+    try {
+      pty.create.mockImplementationOnce(unansweredBridgeCall('pty:create', 50));
+      pty.list.mockImplementationOnce(async () => [
+        liveSession(pty.create.mock.calls[0][0].durableSessionId, 'new'),
+      ]);
+      await act(async () => {
+        const result = view.result.current.launch({
+          harness: 'claude',
+          dir: REPO,
+        });
+        await vi.advanceTimersByTimeAsync(50);
+        expect(await result).toBe(true);
+      });
+      expect(view.result.current.projects[0].tabs).toHaveLength(2);
+      expect(pty.create).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['launch', 'resume'] as const)(
+    'keeps a single durable identity across an unanswered %s and retry',
+    async mode => {
+      const { view, pty, emit } = await mountedWorkspace([
+        liveSession(DURABLE, PTY, { harnessSessionId: 'conversation' }),
+      ]);
+      const tabId = view.result.current.activeTab!.id;
+      if (mode === 'resume')
+        act(() =>
+          emit('exit', {
+            id: PTY,
+            durableSessionId: DURABLE,
+            exitCode: 0,
+            exitSignal: null,
+          })
+        );
+      vi.useFakeTimers();
+      try {
+        pty.create
+          .mockImplementationOnce(unansweredBridgeCall('pty:create', 50))
+          .mockImplementationOnce(async options => ({
+            ok: true,
+            session: liveSession(options.durableSessionId, 'new'),
+          }));
+        pty.list.mockResolvedValueOnce([]);
+        const ask = () =>
+          mode === 'launch'
+            ? view.result.current.launch({ harness: 'claude', dir: REPO })
+            : view.result.current.resumeTab(tabId);
+        await act(async () => {
+          const result = ask();
+          await vi.advanceTimersByTimeAsync(50);
+          expect(await result).toBe(false);
+        });
+        expect(view.result.current.error).not.toContain('bridge-timeout');
+        const id = pty.create.mock.calls[0][0].durableSessionId;
+        expect(
+          view.result.current.projects[0].tabs.find(
+            tab => tab.kind === 'session' && tab.durableSessionId === id
+          )
+        ).toMatchObject({
+          durableSessionId: id,
+          unconfirmedStart: { kind: mode },
+        });
+        await act(async () => {
+          expect(await ask()).toBe(true);
+        });
+        expect(pty.create.mock.calls[1][0].durableSessionId).toBe(id);
+        expect(
+          view.result.current.projects[0].tabs.find(
+            tab => tab.kind === 'session' && tab.durableSessionId === id
+          )
+        ).toMatchObject({
+          sessionId: 'new',
+          durableSessionId: id,
+        });
+        expect(view.result.current.projects[0].tabs).toHaveLength(
+          mode === 'launch' ? 2 : 1
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  );
+
+  it('lets a late broadcast claim an unanswered start', async () => {
+    const { view, pty, emit } = await mountedWorkspace([
+      liveSession(DURABLE, PTY),
+    ]);
+    vi.useFakeTimers();
+    try {
+      pty.create.mockImplementationOnce(unansweredBridgeCall('pty:create', 50));
+      await act(async () => {
+        const result = view.result.current.launch({
+          harness: 'shell',
+          dir: REPO,
+        });
+        await vi.advanceTimersByTimeAsync(50);
+        await result;
+      });
+      const id = pty.create.mock.calls[0][0].durableSessionId;
+      act(() => emit('start', liveSession(id, 'new')));
+      expect(view.result.current.projects[0].tabs).toHaveLength(2);
+      expect(
+        view.result.current.projects[0].tabs.find(
+          tab => tab.kind === 'session' && tab.durableSessionId === id
+        )
+      ).toMatchObject({
+        sessionId: 'new',
+        unconfirmedStart: undefined,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['change', 'pause'])(
+    'explains busy closes and releases the hold after an unanswered %s',
+    async which => {
+      const { view, pty } = await mountedWorkspace([
+        liveSession(DURABLE, PTY, { harnessSessionId: 'conversation' }),
+      ]);
+      const tabId = view.result.current.activeTab!.id;
+      vi.useFakeTimers();
+      try {
+        pty.changeModel.mockImplementationOnce(
+          unansweredBridgeCall('pty:change-model', 50)
+        );
+        pty.pauseSessions.mockImplementationOnce(
+          unansweredBridgeCall('pty:pause-sessions', 50)
+        );
+        await act(async () => {
+          const result =
+            which === 'change'
+              ? view.result.current.changeSessionModel(tabId, {
+                  model: 'other',
+                })
+              : view.result.current.pauseProject(REPO);
+          const failure = expect(result).rejects.toThrow();
+          expect(view.result.current.closeBlocked(tabId)).toBeTruthy();
+          expect(await view.result.current.closeTab(tabId)).toMatchObject({
+            kind: 'noop',
+            reason: expect.any(String),
+          });
+          await vi.advanceTimersByTimeAsync(50);
+          await failure;
+        });
+        expect(view.result.current.closeBlocked(tabId)).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  );
+});
+
+it('reports a failed Project resolution without claiming an open', async () => {
+  const { view } = await mountedWorkspace([liveSession(DURABLE, PTY)]);
+  const before = view.result.current.projects;
+  Object.assign(window.electron!, {
+    projects: { resolve: vi.fn().mockRejectedValue(new Error('offline')) },
+  });
+  await act(async () => {
+    expect(
+      await view.result.current.openProject('/p', { source: 'recent' })
+    ).toBe(false);
+  });
+  expect(view.result.current.projects).toBe(before);
+  expect(view.result.current.error).toBeTruthy();
 });

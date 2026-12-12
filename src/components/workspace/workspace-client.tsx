@@ -17,7 +17,8 @@ import { observeSettings } from '@/lib/settings/settings-read';
  * same session system (see docs/product/operator-workflow.md).
  */
 import { sessionTabSource } from './harnesses';
-import { WorkspacePaneBoundary } from './workspace-pane-boundary';
+import { callBridge } from '@/lib/bridge';
+import { WorkspacePaneBoundary, PaneRetry } from './workspace-pane-boundary';
 import { WorkspaceStorageRecovery } from './workspace-storage-recovery';
 import { WorkspaceLoading, workspaceStageSurface } from './workspace-stage';
 import { sessionDelegationBusy } from './session-status';
@@ -463,6 +464,7 @@ export function WorkspaceClient() {
     importProjectsAt,
     closeProject,
     closeTab,
+    closeBlocked,
     createDraftTab,
     updateDraft,
     attachRoadmapItem,
@@ -917,18 +919,16 @@ export function WorkspaceClient() {
   );
 
   const toggleNotifications = () => {
-    void window.electron?.settings
-      ?.setAttentionNotifications(!notificationsEnabled)
-      .then(settings =>
-        setNotificationsEnabled(settings.notifications?.attention ?? false)
-      )
-      .catch(reason =>
-        setError(
-          reason instanceof Error
-            ? reason.message
-            : 'Could not update notifications'
-        )
-      );
+    const api = window.electron?.settings;
+    if (!api) return;
+    void callBridge('settings.setAttentionNotifications', () =>
+      api.setAttentionNotifications(!notificationsEnabled)
+    ).then(result => {
+      if (result.status === 'answered')
+        setNotificationsEnabled(result.value.notifications?.attention ?? false);
+      else
+        setError('Couldn’t confirm the change. Check notification settings.');
+    });
   };
 
   // roadmap home (ENG-017 S12): the lens lives in Team's dock — Terminal
@@ -1502,6 +1502,10 @@ export function WorkspaceClient() {
   const requestClose = useCallback(
     async (tabId: string, force = false) => {
       const outcome = await closeTab(tabId, { force });
+      if (outcome.kind === 'noop') {
+        setError(outcome.reason);
+        return;
+      }
       if (outcome.kind === 'needs-confirm') {
         const project = projects.find(g => g.tabs.some(t => t.id === tabId));
         const tab = project?.tabs.find(t => t.id === tabId);
@@ -1524,7 +1528,7 @@ export function WorkspaceClient() {
         closeToastTimer.current = setTimeout(() => setCloseToast(null), 6000);
       }
     },
-    [closeTab, projects, summaries]
+    [closeTab, projects, summaries, setError]
   );
   const [projectCloseConfirm, setProjectCloseConfirm] = useState<{
     dir: string;
@@ -1579,9 +1583,17 @@ export function WorkspaceClient() {
    * own working directory (a worktree is not its Project root) and falling
    * back to the Project when no Session is selected.
    */
-  const revealPath = useCallback((path: string) => {
-    void window.electron?.pty?.openPath(path, path);
-  }, []);
+  const revealPath = useCallback(
+    (path: string) => {
+      void callBridge('pty.openPath', () =>
+        window.electron!.pty.openPath(path, path)
+      ).then(outcome => {
+        if (outcome.status !== 'answered')
+          setError('Couldn’t confirm the folder opened. Check Finder.');
+      });
+    },
+    [setError]
+  );
   const revealActivePath = useCallback((): boolean => {
     // A coworker's working directory is on another machine; Finder has
     // nothing to open, so the verb falls back to the Project it sits in.
@@ -1776,11 +1788,25 @@ export function WorkspaceClient() {
     );
     setProjectCloseConfirm(null);
     if (!project) return;
+    for (const tab of project.tabs) {
+      const reason = closeBlocked(tab.id);
+      if (reason) {
+        setError(reason);
+        return;
+      }
+    }
     // Mark the group first: once the optimistic tab removals make it empty,
     // the Project exits immediately instead of entering the auto-close grace.
     requestProjectExit(project.dir);
     for (const tab of project.tabs) void requestClose(tab.id, true);
-  }, [projectCloseConfirm, projects, requestClose, requestProjectExit]);
+  }, [
+    projectCloseConfirm,
+    projects,
+    requestClose,
+    requestProjectExit,
+    closeBlocked,
+    setError,
+  ]);
   const cancelProjectClose = useCallback(
     () => setProjectCloseConfirm(null),
     []
@@ -2513,7 +2539,11 @@ export function WorkspaceClient() {
                         );
                       }
                       const incarnation =
-                        tab.sessionId ?? shownIncarnation.get(tab.id) ?? null;
+                        tab.unconfirmedStart || tab.unconfirmedClose
+                          ? null
+                          : (tab.sessionId ??
+                            shownIncarnation.get(tab.id) ??
+                            null);
                       if (incarnation) {
                         // The terminal a Session died in stays on screen
                         // (decision 0042): same key, same position, so React
@@ -2578,7 +2608,25 @@ export function WorkspaceClient() {
                                 : undefined
                             }
                           >
-                            {tab.resumeState === 'resuming' ? (
+                            {tab.unconfirmedClose ? (
+                              <PaneRetry
+                                message="Couldn’t confirm the stop."
+                                retry={() => void requestClose(tab.id)}
+                              />
+                            ) : tab.unconfirmedStart ? (
+                              <PaneRetry
+                                message={
+                                  tab.unconfirmedStart.kind === 'launch'
+                                    ? 'Still starting. Check this Session again.'
+                                    : 'Still resuming. Check this Session again.'
+                                }
+                                retry={() => {
+                                  if (tab.unconfirmedStart?.kind === 'launch')
+                                    void launch(tab.unconfirmedStart.request);
+                                  else void resumeTab(tab.id);
+                                }}
+                              />
+                            ) : tab.resumeState === 'resuming' ? (
                               <p
                                 className="absolute inset-0 flex items-center justify-center text-sm"
                                 style={{ color: HUD.textDim }}

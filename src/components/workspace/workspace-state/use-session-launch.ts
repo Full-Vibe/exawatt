@@ -22,6 +22,9 @@ import {
   type PtyHarness,
 } from '@exawatt/core';
 import type { PtySessionRecord } from '@exawatt/core/desktop-bridge';
+import { callBridge } from '@/lib/bridge';
+import { isBridgeTimeout } from '@exawatt/core/desktop-bridge';
+import type { SessionOperations } from './session-operations';
 import { HARNESS_META } from '../harnesses';
 import {
   isAgentSourceId,
@@ -46,10 +49,17 @@ import {
   tabFromPtySession,
   type Latest,
   type Project,
+  type SessionTab,
   type WorkspaceDraftPatch,
   type WorkspaceLayout,
 } from './workspace-model';
-import { appendTab, patchDraft, replaceTab, reseedDraft } from './project-list';
+import {
+  appendTab,
+  placeTab,
+  patchDraft,
+  replaceTab,
+  reseedDraft,
+} from './project-list';
 
 export interface LaunchOptions {
   /** Preserve the initiating gesture's focus authority across preparation. */
@@ -97,7 +107,7 @@ export function useSessionLaunch({
   summariesRef,
   engagedRef,
   observedIdentitiesRef,
-  startsInFlightRef,
+  operations,
   addSession,
   moveOperator,
   syncProjectIdentity,
@@ -112,10 +122,7 @@ export function useSessionLaunch({
   summariesRef: Latest<Record<string, string>>;
   engagedRef: Latest<Record<string, boolean>>;
   observedIdentitiesRef: Latest<ReadonlyMap<string, string>>;
-  /** Durable Sessions this window is starting. Main pushes every start to
-   *  every window ahead of the answer; while a launch is here, that answer
-   *  places its tab and the push places none (BUG-305). */
-  startsInFlightRef: { readonly current: Set<string> };
+  operations: SessionOperations;
   addSession: (
     session: PtySessionRecord,
     tabId?: string,
@@ -165,11 +172,56 @@ export function useSessionLaunch({
               opts.reuseTabId
             )
           : operatorPosition.claimHere());
-      let starting: string | null = null;
+      const owner = stateRef.current.projects.find(project =>
+        opts.reuseTabId
+          ? project.tabs.some(tab => tab.id === opts.reuseTabId)
+          : project.dir === dir
+      );
+      const retained = owner?.tabs.filter(isSessionTab).find(tab => {
+        if (opts.reuseTabId) return tab.id === opts.reuseTabId;
+        const held = tab.unconfirmedStart;
+        return (
+          held?.kind === 'launch' &&
+          held.request.harness === opts.harness &&
+          held.request.initialPrompt === opts.initialPrompt &&
+          held.request.resumeSessionId === opts.resumeSessionId &&
+          held.request.restoreSessionId === opts.restoreSessionId &&
+          held.request.shellCommand === opts.shellCommand &&
+          held.request.worktreeBranch === opts.worktreeBranch &&
+          held.request.permissionMode === opts.permissionMode &&
+          held.request.model === opts.model &&
+          held.request.effort === opts.effort &&
+          held.request.roadmapItemId === opts.roadmapItemId
+        );
+      });
+      const retry =
+        retained?.unconfirmedStart?.kind === 'launch' ? retained : null;
+      if (retry && operations.isStarting(retry.durableSessionId)) return false;
+      if (retry?.unconfirmedStart?.kind === 'launch')
+        opts = retry.unconfirmedStart.request;
+      if (
+        opts.reuseTabId &&
+        retained &&
+        !retry &&
+        retained.lifecycle !== 'draft'
+      )
+        return false;
       try {
-        let cwd = dir;
-        if (opts.worktreeBranch) {
-          const wt = await api.createWorktree(dir, opts.worktreeBranch.trim());
+        let cwd = retry?.cwd ?? dir;
+        if (!retry && opts.worktreeBranch) {
+          const branch = opts.worktreeBranch.trim();
+          const created = await callBridge('pty.createWorktree', () =>
+            api.createWorktree(dir, branch)
+          );
+          if (created.status !== 'answered') {
+            setError(
+              created.status === 'failed'
+                ? created.message
+                : 'Check whether the worktree exists before starting again.'
+            );
+            return false;
+          }
+          const wt = created.value;
           if (!wt.ok) {
             setError(wt.error);
             return false;
@@ -178,11 +230,16 @@ export function useSessionLaunch({
         }
         const size = sizeRef.current?.() ?? null;
         const tabId = opts.reuseTabId ?? newTabId();
-        const restoredEntry = opts.restoreSessionId
-          ? (await api.closedSessions()).find(
-              entry => entry.durableSessionId === opts.restoreSessionId
-            )
-          : undefined;
+        const closed = opts.restoreSessionId
+          ? await callBridge('pty.closedSessions', () => api.closedSessions())
+          : null;
+        if (closed && closed.status !== 'answered') {
+          setError('Couldn’t check Recently closed. Try again.');
+          return false;
+        }
+        const restoredEntry = closed?.value.find(
+          entry => entry.durableSessionId === opts.restoreSessionId
+        );
         if (
           restoredEntry &&
           (restoredEntry.harness !== opts.harness ||
@@ -195,9 +252,11 @@ export function useSessionLaunch({
           return false;
         }
         const durableSessionId =
-          restoredEntry?.durableSessionId ?? newDurableSessionId();
-        startsInFlightRef.current.add(durableSessionId);
-        starting = durableSessionId;
+          retry?.durableSessionId ??
+          restoredEntry?.durableSessionId ??
+          retained?.durableSessionId ??
+          newDurableSessionId();
+        if (operations.isStarting(durableSessionId)) return false;
         const statedTask =
           restoredEntry?.initialTask ?? opts.statedTask?.trim() ?? null;
         const restoredSubtitle =
@@ -210,7 +269,7 @@ export function useSessionLaunch({
               group.tabs.some(tab => tab.id === opts.reuseTabId)
             )?.dir
           : undefined;
-        const res = await api.create({
+        const res = await operations.start(api, {
           harness: opts.harness,
           cwd,
           title: HARNESS_META[opts.harness].label,
@@ -232,14 +291,60 @@ export function useSessionLaunch({
           ...(restoredSubtitle ? { restoredSubtitle } : {}),
           ...(size ?? {}),
         });
+        if (res === 'unanswered') {
+          if (opts.reuseTabId && !tabStillOpen(stateRef, opts.reuseTabId)) {
+            const stopped = await callBridge('pty.closeSession', () =>
+              api.closeSession(durableSessionId, !restoredEntry)
+            );
+            if (stopped.status !== 'answered' || !stopped.value) {
+              setError(
+                'Couldn’t confirm the closed tab stopped. Check running Agents.'
+              );
+            }
+            return false;
+          }
+          const pending: SessionTab = {
+            kind: 'session',
+            id: tabId,
+            durableSessionId,
+            cwd,
+            harness: opts.harness,
+            title: HARNESS_META[opts.harness].label,
+            titleKind: 'default',
+            sessionId: null,
+            harnessSessionId: opts.resumeSessionId ?? null,
+            initialTask: statedTask ?? opts.initialPrompt ?? null,
+            roadmapItemId: opts.roadmapItemId ?? null,
+            launchModel: opts.model,
+            launchEffort: opts.effort,
+            exitCode: null,
+            lifecycle: 'resuming',
+            resumeState: 'resuming',
+            unconfirmedStart: {
+              kind: 'launch',
+              request: { ...opts, focusClaim: undefined, reuseTabId: tabId },
+            },
+          };
+          const target = owner ?? { dir, name: dir.split('/').pop() || dir };
+          setProjects(prev => {
+            const existing = prev
+              .flatMap(group => group.tabs)
+              .find(tab => tab.id === tabId);
+            if (existing && isSessionTab(existing) && existing.sessionId)
+              return prev;
+            return existing
+              ? replaceTab(prev, tabId, pending)
+              : placeTab(prev, target, pending);
+          });
+          if (claim.stillCurrent()) moveOperator(target.dir, tabId);
+          setError(
+            'Still waiting for the start to be confirmed. Retry from the same tab.'
+          );
+          return false;
+        }
         if (!res.ok) {
           setError(res.error);
           return false;
-        }
-        if (opts.harness === 'shell' && opts.shellCommand?.trim()) {
-          // The login shell reads this once its prompt is up, exactly as a
-          // line typed ahead in any terminal.
-          void api.write(res.session.id, `${opts.shellCommand.trim()}\r`);
         }
         // ⌘W on a starting tab cancels the start. The operator closed the
         // one place the Agent could appear, and the provider may already be
@@ -250,17 +355,32 @@ export function useSessionLaunch({
         const startCancelled = () =>
           !!opts.reuseTabId && !tabStillOpen(stateRef, opts.reuseTabId);
         const cancelStart = async (ledgerConsumed: boolean) => {
-          try {
-            await api.closeSession(
-              res.session.durableSessionId,
-              !restoredEntry
-            );
-            if (restoredEntry && ledgerConsumed) {
-              const { closedAt: _closedAt, ...entry } = restoredEntry;
-              await api.archiveSession(entry);
+          const stopped = await callBridge('pty.closeSession', () =>
+            api.closeSession(res.session.durableSessionId, !restoredEntry)
+          );
+          if (stopped.status !== 'answered' || !stopped.value) {
+            const listed = await callBridge('pty.list', () => api.list());
+            const current =
+              listed.status === 'answered'
+                ? listed.value.find(
+                    row =>
+                      row.durableSessionId === res.session.durableSessionId &&
+                      !row.exited
+                  )
+                : res.session;
+            if (current) {
+              addSession(current);
+              setError('Couldn’t confirm the stop. Check the restored tab.');
+              return false;
             }
-          } catch {
-            setError(`Could not stop the ${launchLabel} from the closed tab.`);
+          }
+          if (restoredEntry && ledgerConsumed) {
+            const { closedAt: _closedAt, ...entry } = restoredEntry;
+            const saved = await callBridge('pty.archiveSession', () =>
+              api.archiveSession(entry)
+            );
+            if (saved.status !== 'answered')
+              setError('Couldn’t confirm the archive. Check Recently closed.');
           }
           return false;
         };
@@ -275,16 +395,19 @@ export function useSessionLaunch({
         if (restoredEntry) {
           // Commit the soft-close migration only after the provider process is
           // live. A failed create leaves the recoverable ledger entry intact.
-          try {
-            await api.reopenSession(restoredEntry.durableSessionId);
-          } catch (cause) {
-            console.warn(
-              'Could not consume migrated Session ledger entry',
-              cause
-            );
-          }
+          await callBridge('pty.reopenSession', () =>
+            api.reopenSession(restoredEntry.durableSessionId)
+          );
         }
         if (startCancelled()) return cancelStart(true);
+        if (opts.harness === 'shell' && opts.shellCommand?.trim()) {
+          // The login shell reads this once its prompt is up, exactly as a
+          // line typed ahead in any terminal.
+          const input = opts.shellCommand.trim();
+          void callBridge('pty.write', () =>
+            api.write(res.session.id, `${input}\r`)
+          );
+        }
         setError(null);
         setLastUsedDir(dir);
         // Promoting the tab to live ALWAYS happens; going there happens only
@@ -344,11 +467,11 @@ export function useSessionLaunch({
         return true;
       } catch (cause) {
         const detail =
-          cause instanceof Error && cause.message ? `: ${cause.message}` : '.';
+          !isBridgeTimeout(cause) && cause instanceof Error && cause.message
+            ? `: ${cause.message}`
+            : '.';
         setError(`Could not start the ${launchLabel}${detail}`);
         return false;
-      } finally {
-        if (starting) startsInFlightRef.current.delete(starting);
       }
     },
     [
@@ -359,7 +482,7 @@ export function useSessionLaunch({
       setLastUsedDir,
       setProjects,
       sizeRef,
-      startsInFlightRef,
+      operations,
       stateRef,
       syncProjectIdentity,
     ]
@@ -403,25 +526,14 @@ export function useSessionLaunch({
       }
 
       const focusClaim = operatorPosition.claimTab(project.dir, tabId);
-      let currentContext: Awaited<
-        ReturnType<
-          NonNullable<
-            NonNullable<typeof window.electron>['pty']
-          >['cloneContext']
-        >
-      >;
-      try {
-        currentContext = await window.electron!.pty!.cloneContext(
-          tab.durableSessionId
-        );
-      } catch (error) {
-        setError(
-          error instanceof Error
-            ? error.message
-            : 'Current Session context could not be read.'
-        );
+      const context = await callBridge('pty.cloneContext', () =>
+        window.electron!.pty.cloneContext(tab.durableSessionId)
+      );
+      if (context.status !== 'answered') {
+        setError('Couldn’t read the current Session. Try again.');
         return false;
       }
+      const currentContext = context.value;
       const [preferenceLoad, registryLoad, modelCatalog] = await Promise.all([
         loadAgentSourcePreferences(),
         loadAgentSourceRegistry('launch', true),
@@ -500,7 +612,9 @@ export function useSessionLaunch({
         return await cloneSessionOnce(tabId, target);
       } catch (error) {
         setError(
-          error instanceof Error ? error.message : 'Clone could not be started.'
+          error instanceof Error && !isBridgeTimeout(error)
+            ? error.message
+            : 'Clone could not be started. Try again.'
         );
         return false;
       } finally {

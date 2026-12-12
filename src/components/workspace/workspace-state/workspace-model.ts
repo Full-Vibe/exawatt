@@ -30,6 +30,13 @@ import type {
  * rather than these fields with empty values in them.
  */
 export interface SessionTab {
+  /** Stop and reconciliation both failed. Recheck before attaching. */
+  unconfirmedClose?: boolean;
+  /** A create whose reply and reconciliation did not establish an answer.
+   * Renderer-only. The layout persists the durable id, never a command. */
+  unconfirmedStart?:
+    | { kind: 'launch'; request: import('./use-session-launch').LaunchOptions }
+    | { kind: 'resume' };
   /** Eligible for explicit restart recovery; never proof of a live process. */
   resumeAfterRestart?: boolean;
   launchModel?: string;
@@ -254,7 +261,7 @@ export interface ResumeBatchProgress {
 
 /** what a close attempt did (D27) — the UI narrates each differently */
 export type CloseOutcome =
-  | { kind: 'noop' }
+  | { kind: 'noop'; reason: string }
   /** A started live agent needs the in-app confirm; re-call with force. The
    *  turn state rides along so the dialog can name the actual consequence —
    *  an interrupted turn and a discarded question are not the same loss. */
@@ -519,6 +526,8 @@ export function runtimeAdoptionPatch(
 ): Partial<SessionTab> {
   const exited = session.exited || observedExit !== undefined;
   return {
+    unconfirmedStart: undefined,
+    unconfirmedClose: undefined,
     resumeAfterRestart: false,
     sessionId: exited ? null : session.id,
     harnessSessionId: session.harnessSessionId ?? tab.harnessSessionId,

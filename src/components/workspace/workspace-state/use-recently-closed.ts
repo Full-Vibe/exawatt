@@ -17,6 +17,7 @@ import {
   type SetStateAction,
 } from 'react';
 import { safeSourceExtensions } from '@exawatt/core/desktop-bridge';
+import { callBridge } from '@/lib/bridge';
 import { operatorPosition } from '@/components/nav/operator-position';
 import type {
   ClosedSessionEntry,
@@ -29,6 +30,9 @@ import {
 } from '../session-status';
 import {
   isRemoteAgentTab,
+  isSessionTab,
+  runtimeAdoptionPatch,
+  type SessionTab,
   newTabId,
   tabFromClosedEntry,
   tabIsLive,
@@ -53,6 +57,8 @@ export function useRecentlyClosed({
   setProjects,
   setPinnedTabId,
   setSummaries,
+  setActiveDir,
+  setEngaged,
   setError,
 }: {
   stateRef: Latest<WorkspaceLayout>;
@@ -68,6 +74,8 @@ export function useRecentlyClosed({
   setProjects: Dispatch<SetStateAction<Project[]>>;
   setPinnedTabId: Dispatch<SetStateAction<string | null>>;
   setSummaries: Dispatch<SetStateAction<Record<string, string>>>;
+  setActiveDir: Dispatch<SetStateAction<string | null>>;
+  setEngaged: Dispatch<SetStateAction<Record<string, boolean>>>;
   setError: Dispatch<SetStateAction<string | null>>;
 }) {
   /**
@@ -105,6 +113,27 @@ export function useRecentlyClosed({
     [setPinnedTabId, setProjects]
   );
 
+  // One preflight for a tab and a whole Project. A busy member must
+  // refuse the entire Project before any sibling vanishes.
+  const closeBlocked = useCallback(
+    (tabId: string): string | null => {
+      const tab = stateRef.current.projects
+        .flatMap(group => group.tabs)
+        .find(item => item.id === tabId);
+      if (!tab) return 'This tab is already closed.';
+      if (isRemoteAgentTab(tab)) return null;
+      if (!window.electron?.pty)
+        return 'Reconnect to the desktop app before closing this tab.';
+      if (
+        operations.isBusy(tabId) ||
+        (tab.resumeState === 'resuming' && !tab.unconfirmedStart)
+      )
+        return 'A Session is still changing. Try closing it again when it finishes.';
+      return null;
+    },
+    [operations, stateRef]
+  );
+
   /** Close grammar (D27): ⌘W CLOSES, like Chrome. A started live agent
    *  gets ONE in-app confirm (the caller renders it and re-calls with
    *  force); drafts, unstarted tabs, and stopped tabs close instantly.
@@ -117,7 +146,12 @@ export function useRecentlyClosed({
         const { projects: gs } = stateRef.current;
         const g = gs.find(x => x.tabs.some(t => t.id === tabId));
         const tab = g?.tabs.find(t => t.id === tabId);
-        if (!g || !tab) return { kind: 'noop' };
+        const blocked = closeBlocked(tabId);
+        if (blocked || !g || !tab)
+          return {
+            kind: 'noop',
+            reason: blocked ?? 'This tab is already closed.',
+          };
         if (isRemoteAgentTab(tab)) {
           // ⌘W on a coworker closes the VIEW (doc: "closing its tab closes
           // the Exawatt view, not the remote worker"). No confirm, because
@@ -128,11 +162,7 @@ export function useRecentlyClosed({
         }
         // Everything past here stops or archives a local process, so it needs
         // the PTY bridge; closing a coworker's view never did.
-        const api = window.electron?.pty;
-        if (!api) return { kind: 'noop' };
-        if (tab.resumeState === 'resuming' || operations.isBusy(tabId)) {
-          return { kind: 'noop' };
-        }
+        const api = window.electron!.pty;
         if (tab.lifecycle === 'draft') {
           // ⌘T ⌘W is a friction-free no-op — nothing exists yet
           removeTabFromLayout(tabId);
@@ -142,16 +172,16 @@ export function useRecentlyClosed({
           return { kind: 'discarded' };
         }
         const goal = summariesRef.current[tab.durableSessionId] ?? null;
-        const live = tabIsLive(tab);
-        if (live) {
-          const started =
-            !!(tab.sessionId && engagedRef.current[tab.sessionId]) || !!goal;
-          if (!started) {
-            // never given work: gone at once, banner history shed behind
-            removeTabFromLayout(tabId);
-            void api.closeSession(tab.durableSessionId, true).catch(() => {});
-            return { kind: 'discarded' };
-          }
+        const live =
+          tabIsLive(tab) || !!tab.unconfirmedStart || !!tab.unconfirmedClose;
+        const engaged = !!(tab.sessionId && engagedRef.current[tab.sessionId]);
+        const discard =
+          live &&
+          !engaged &&
+          !goal &&
+          !tab.unconfirmedStart &&
+          !tab.unconfirmedClose;
+        if (live && !discard) {
           if (!opts.force) {
             const sessionDelegation = tab.sessionId
               ? delegationRef.current[tab.sessionId]
@@ -166,7 +196,7 @@ export function useRecentlyClosed({
                   tab.sessionId && activityRef.current[tab.sessionId]
                 ),
                 agent: tab.harness !== 'shell',
-                started,
+                started: true,
                 delegatedBusy: sessionDelegationBusy(sessionDelegation),
                 blocked: sessionReportedBlocked(sessionDelegation),
                 ownTurn: sessionDelegation?.ownTurn,
@@ -174,12 +204,13 @@ export function useRecentlyClosed({
             };
           }
         }
+        operations.begin(tabId);
         // one clean transition, then stop + archive behind the strip
         removeTabFromLayout(tabId);
         // Recovery availability follows the same optimistic boundary as the
         // disappearing tab. Main remains authoritative for the durable count;
         // this pending overlay covers immediate ⌘W → ⌘⇧T.
-        const settlePendingClose = beginPendingClose();
+        const settlePendingClose = discard ? null : beginPendingClose();
         const entryData = {
           durableSessionId: tab.durableSessionId,
           title: tab.title,
@@ -195,17 +226,115 @@ export function useRecentlyClosed({
             tab.sourceRecordExtensions
           ),
         };
+        // The tab may already have left the strip, or even its Project.
+        // Roll it back once, without taking focus from a later gesture.
+        const restore = (
+          recovered: SessionTab,
+          reason: string
+        ): CloseOutcome => {
+          setProjects(prev => {
+            if (
+              prev.some(group =>
+                group.tabs.some(
+                  item =>
+                    isSessionTab(item) &&
+                    item.durableSessionId === recovered.durableSessionId
+                )
+              )
+            )
+              return prev;
+            const index = g.tabs.indexOf(tab);
+            const group = prev.find(item => item.dir === g.dir);
+            if (!group)
+              return [
+                ...prev,
+                { ...g, tabs: [recovered], activeTabId: recovered.id },
+              ];
+            const tabs = [...group.tabs];
+            tabs.splice(index, 0, recovered);
+            return prev.map(item =>
+              item === group
+                ? {
+                    ...group,
+                    tabs,
+                    activeTabId: group.activeTabId ?? recovered.id,
+                  }
+                : item
+            );
+          });
+          setActiveDir(current => current ?? g.dir);
+          if (goal)
+            setSummaries(prev => ({ ...prev, [tab.durableSessionId]: goal }));
+          if (engaged && recovered.sessionId) {
+            const id = recovered.sessionId;
+            setEngaged(prev => ({ ...prev, [id]: true }));
+          }
+          return { kind: 'noop', reason };
+        };
+        const stopped: SessionTab = live
+          ? {
+              ...tab,
+              sessionId: null,
+              lifecycle: 'stopped-clean',
+              resumeState: tab.harnessSessionId
+                ? 'ended-resumable'
+                : 'identity-missing',
+              unconfirmedStart: undefined,
+              unconfirmedClose: undefined,
+            }
+          : tab;
         try {
-          if (live) await api.closeSession(tab.durableSessionId);
-          const entry = await api.archiveSession(entryData);
-          return { kind: 'closed', entry };
-        } catch {
-          setError(
-            `Could not archive ${tab.title}. Its conversation is still recoverable from its source.`
+          if (live) {
+            const stop = await callBridge('pty.closeSession', () =>
+              api.closeSession(tab.durableSessionId, discard)
+            );
+            if (stop.status !== 'answered' || !stop.value) {
+              const list = await callBridge('pty.list', () => api.list());
+              if (list.status !== 'answered')
+                return restore(
+                  { ...tab, unconfirmedClose: true },
+                  'Couldn’t confirm the stop. Check this tab again.'
+                );
+              const current = list.value.find(
+                item =>
+                  item.durableSessionId === tab.durableSessionId && !item.exited
+              );
+              if (current)
+                return restore(
+                  { ...tab, ...runtimeAdoptionPatch(tab, current, undefined) },
+                  'The Session is still running. Try closing it again.'
+                );
+              if (tab.unconfirmedStart)
+                return restore(
+                  tab,
+                  'Couldn’t confirm the start was cancelled. Check this tab again.'
+                );
+            }
+            if (discard) return { kind: 'discarded' };
+          }
+          const archive = await callBridge('pty.archiveSession', () =>
+            api.archiveSession(entryData)
           );
-          return { kind: 'noop' };
+          if (archive.status === 'answered')
+            return { kind: 'closed', entry: archive.value };
+          if (archive.status === 'unanswered') {
+            const ledger = await callBridge('pty.closedSessions', () =>
+              api.closedSessions()
+            );
+            const entry =
+              ledger.status === 'answered' &&
+              ledger.value.find(
+                item => item.durableSessionId === tab.durableSessionId
+              );
+            if (entry) return { kind: 'closed', entry };
+          }
+          return restore(
+            stopped,
+            'Couldn’t confirm the archive. Check Recently closed before trying again.'
+          );
         } finally {
-          settlePendingClose();
+          operations.end(tabId, tab.durableSessionId);
+          settlePendingClose?.();
         }
       })();
       closeInFlightRef.current.add(operation);
@@ -218,11 +347,15 @@ export function useRecentlyClosed({
     [
       activityRef,
       beginPendingClose,
+      closeBlocked,
+      setActiveDir,
+      setEngaged,
+      setProjects,
+      setSummaries,
       delegationRef,
       engagedRef,
       operations,
       removeTabFromLayout,
-      setError,
       stateRef,
       summariesRef,
     ]
@@ -247,7 +380,15 @@ export function useRecentlyClosed({
       let entry: ClosedSessionEntry | null;
       let tab: ReturnType<typeof tabFromClosedEntry>;
       try {
-        entry = await api.reopenSession(durableSessionId);
+        const outcome = await callBridge('pty.reopenSession', () =>
+          api.reopenSession(durableSessionId)
+        );
+        if (outcome.status === 'unanswered') {
+          setError('Couldn’t confirm the reopen. Check Recently closed.');
+          return false;
+        }
+        if (outcome.status === 'failed') throw new Error(outcome.message);
+        entry = outcome.value;
         if (!entry) {
           setError('This Session is no longer in Recently closed.');
           return false;
@@ -279,11 +420,16 @@ export function useRecentlyClosed({
     [moveOperator, setError, setProjects, setSummaries, stateRef]
   );
 
-  const listClosedSessions = useCallback(
-    async (): Promise<ClosedSessionEntry[]> =>
-      (await window.electron?.pty?.closedSessions?.()) ?? [],
-    []
-  );
+  const listClosedSessions = useCallback(async (): Promise<
+    ClosedSessionEntry[]
+  > => {
+    const outcome = await callBridge('pty.closedSessions', () =>
+      window.electron!.pty.closedSessions()
+    );
+    if (outcome.status !== 'answered')
+      throw new Error('Couldn’t read Recently closed.');
+    return outcome.value;
+  }, []);
 
   /** Browser-style reopen (D39): each request runs after any earlier request
    * and after all close operations already in flight, then takes the ledger's
@@ -293,9 +439,18 @@ export function useRecentlyClosed({
     if (!readyRef.current || !api?.closedSessions || !api.reopenSession) {
       return false;
     }
+    // Capture only prior closes. Each stage awaits a finite set of
+    // preload-bounded bridge calls. A dropped close must never reopen
+    // an unrelated, older entry.
+    const closing = [...closeInFlightRef.current];
     const run = reopenLastClosedQueueRef.current.then(async () => {
-      const closing = [...closeInFlightRef.current];
-      if (closing.length > 0) await Promise.allSettled(closing);
+      const outcomes = await Promise.all(closing);
+      if (outcomes.some(outcome => outcome.kind === 'noop')) {
+        setError(
+          'A tab couldn’t close. Check Recently closed before reopening.'
+        );
+        return;
+      }
       const [latest] = await listClosedSessions();
       if (!latest) return;
       await reopenClosedSession(latest.durableSessionId);
@@ -309,6 +464,7 @@ export function useRecentlyClosed({
   return {
     draftDiscards,
     closeTab,
+    closeBlocked,
     reopenClosedSession,
     reopenLastClosedSession,
     listClosedSessions,

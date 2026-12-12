@@ -17,31 +17,42 @@ export function useProjectPauseInteraction(
   announce: (message: string) => void,
   reportFailure: (message: string) => void = announce
 ) {
-  const [confirmation, setConfirmation] = useState<{
-    dir: string;
-    name: string;
-    color: string;
-    activeCount: number;
-    sessionIds: string[];
-  } | null>(null);
-  const pending = useRef(false);
+  const [confirmations, setConfirmations] = useState<
+    Array<{
+      dir: string;
+      name: string;
+      color: string;
+      activeCount: number;
+      sessionIds: string[];
+    }>
+  >([]);
+  const confirmation = confirmations[0] ?? null;
+  const pending = useRef(new Set<string>());
   const requestPause = useCallback(
     async (dir: string, confirmedIds?: string[]) => {
-      if (pending.current) return;
+      if (pending.current.has(dir)) {
+        reportFailure(
+          'This Project is already pausing. Check its Agents before trying again.'
+        );
+        return;
+      }
       const project = projects.find(item => item.dir === dir);
       if (!project) return;
-      pending.current = true;
-      setConfirmation(null);
+      pending.current.add(dir);
+      setConfirmations(previous => previous.filter(item => item.dir !== dir));
       try {
         const result = await pause(dir, confirmedIds);
         if (result.kind === 'needs-confirmation') {
-          setConfirmation({
-            dir,
-            name: project.name,
-            color: project.color,
-            activeCount: result.activeSessionIds.length,
-            sessionIds: result.sessionIds,
-          });
+          setConfirmations(previous => [
+            ...previous,
+            {
+              dir,
+              name: project.name,
+              color: project.color,
+              activeCount: result.activeSessionIds.length,
+              sessionIds: result.sessionIds,
+            },
+          ]);
         } else {
           const failures = result.results.filter(
             item => item.status === 'failed' || item.status === 'unsupported'
@@ -64,7 +75,7 @@ export function useProjectPauseInteraction(
             : 'Could not pause this Project.'
         );
       } finally {
-        pending.current = false;
+        pending.current.delete(dir);
       }
     },
     [projects, pause, announce, reportFailure]
@@ -72,7 +83,7 @@ export function useProjectPauseInteraction(
   return {
     confirmation,
     requestPause,
-    cancelPause: () => setConfirmation(null),
+    cancelPause: () => setConfirmations(previous => previous.slice(1)),
     confirmPause: () => {
       if (confirmation)
         void requestPause(confirmation.dir, confirmation.sessionIds);

@@ -12,6 +12,7 @@
 import {
   useCallback,
   useState,
+  useRef,
   type Dispatch,
   type SetStateAction,
 } from 'react';
@@ -20,6 +21,7 @@ import type {
   PtyAttention,
   SessionModelChange,
 } from '@exawatt/core/desktop-bridge';
+import { callBridge } from '@/lib/bridge';
 import { DEFAULT_AGENT_PERMISSION_MODE } from '@exawatt/core';
 import { sessionTabSource } from '../harnesses';
 import {
@@ -60,6 +62,7 @@ export function useSessionRuntime({
   updateTab: (tabId: string, patch: Partial<SessionTab>) => void;
   setError: Dispatch<SetStateAction<string | null>>;
 }) {
+  const batchInFlight = useRef(false);
   const [resumeBatchProgress, setResumeBatchProgress] =
     useState<ResumeBatchProgress | null>(null);
   /** A replacement belongs to the retained Session, never to whichever tab
@@ -74,7 +77,9 @@ export function useSessionRuntime({
         !isSessionTab(retained) ||
         retained.durableSessionId !== tab.durableSessionId
       ) {
-        await window.electron?.pty?.closeSession(session.durableSessionId);
+        await callBridge('pty.closeSession', () =>
+          window.electron!.pty.closeSession(session.durableSessionId)
+        );
         return false;
       }
       const observedExit = operations.observedExit(
@@ -98,7 +103,8 @@ export function useSessionRuntime({
       if (
         !tab ||
         tabIsLive(tab) ||
-        tab.resumeState === 'resuming' ||
+        (tab.resumeState === 'resuming' &&
+          tab.unconfirmedStart?.kind !== 'resume') ||
         operations.isBusy(tabId)
       )
         return false;
@@ -160,7 +166,7 @@ export function useSessionRuntime({
         const projectKey = stateRef.current.projects.find(project =>
           project.tabs.some(candidate => candidate.id === tabId)
         )?.dir;
-        const result = await api.create({
+        const result = await operations.start(api, {
           harness,
           cwd: tab.cwd,
           title: tab.title,
@@ -178,6 +184,16 @@ export function useSessionRuntime({
           ...(restoredSubtitle ? { restoredSubtitle } : {}),
           ...(sizeRef.current?.() ?? {}),
         });
+        if (result === 'unanswered') {
+          updateTab(tabId, {
+            unconfirmedStart: { kind: 'resume' },
+            harnessSessionId: exactId ?? null,
+          });
+          setError(
+            'Still waiting for the resume to be confirmed. Retry from the same tab.'
+          );
+          return false;
+        }
         if (!result.ok) throw new Error(result.error);
         const adopted = await adoptSessionRuntime(
           { ...tab, harnessSessionId: exactId ?? null },
@@ -187,6 +203,7 @@ export function useSessionRuntime({
         return adopted;
       } catch (cause) {
         updateTab(tabId, {
+          unconfirmedStart: undefined,
           resumeState: 'failed',
           lifecycle: 'failed',
           exitCode: REVIVE_FAILED,
@@ -225,14 +242,25 @@ export function useSessionRuntime({
         throw new Error('A Session operation is already in progress.');
       operations.begin(tabId);
       try {
-        const result = await api.changeModel(tab.sessionId, choice);
+        const sessionId = tab.sessionId;
+        const changed = await callBridge('pty.changeModel', () =>
+          api.changeModel(sessionId, choice)
+        );
+        if (changed.status === 'unanswered') {
+          const message =
+            'Couldn’t confirm the model change. Check the Agent before trying again.';
+          setError(message);
+          throw new Error(message);
+        }
+        if (changed.status === 'failed') throw new Error(changed.message);
+        const result = changed.value;
         if (!result.ok) throw new Error(result.error);
         await adoptSessionRuntime(tab, result.session);
       } finally {
         operations.end(tabId, tab.durableSessionId);
       }
     },
-    [adoptSessionRuntime, operations, stateRef]
+    [adoptSessionRuntime, operations, stateRef, setError]
   );
 
   const pauseProject = useCallback(
@@ -258,10 +286,15 @@ export function useSessionRuntime({
       try {
         // A paused tab ends through `pty:exit`, which main confirms before
         // this reply and records as its own clean stop.
-        const result = await api.pauseSessions(
-          sessionIds,
-          confirmedSessionIds !== undefined
+        const outcome = await callBridge('pty.pauseSessions', () =>
+          api.pauseSessions(sessionIds, confirmedSessionIds !== undefined)
         );
+        if (outcome.status === 'unanswered')
+          throw new Error(
+            'Couldn’t confirm the pause. Check which Agents are running before trying again.'
+          );
+        if (outcome.status === 'failed') throw new Error(outcome.message);
+        const result = outcome.value;
         if (result.kind === 'completed') {
           for (const paused of result.results) {
             if (
@@ -285,8 +318,15 @@ export function useSessionRuntime({
 
   const resumeTabs = useCallback(
     async (tabs: WorkspaceTab[]) => {
+      if (batchInFlight.current) {
+        setError(
+          'A group of Agents is already resuming. Wait for it to finish.'
+        );
+        return;
+      }
       const eligible = tabs.filter(tabCanResumeAsAgent);
       if (eligible.length === 0) return;
+      batchInFlight.current = true;
       setResumeBatchProgress({ completed: 0, total: eligible.length });
       let resumed = 0;
       try {
@@ -298,6 +338,7 @@ export function useSessionRuntime({
           });
         }
       } finally {
+        batchInFlight.current = false;
         setResumeBatchProgress(null);
       }
       const failed = eligible.length - resumed;

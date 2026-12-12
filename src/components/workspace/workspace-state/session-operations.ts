@@ -10,12 +10,71 @@
  * The exits live in a Session-scoped map the workspace declares through its
  * one owner (BUG-037), so a Session the layout forgets is released here too.
  */
+import { callBridge } from '@/lib/bridge';
+import type {
+  PtyCreateOptions,
+  PtyCreateResult,
+  PtySessionRecord,
+} from '@exawatt/core/desktop-bridge';
 import type { ObservedExit, Project } from './workspace-model';
 import { isSessionTab } from './workspace-model';
 
 export class SessionOperations {
   /** tab ids with an operation in flight */
   private readonly busy = new Set<string>();
+
+  // These are bounded requests, including launches whose tab doesn't
+  // exist yet. A start push can beat a lost reply AND an unanswered list.
+  private readonly starts = new Map<string, PtySessionRecord | null>();
+
+  recordStart(session: PtySessionRecord): boolean {
+    if (!this.starts.has(session.durableSessionId)) return false;
+    this.starts.set(session.durableSessionId, session);
+    return true;
+  }
+
+  /** Never mint a replacement id on silence. The only retry is explicit,
+   * against the same durable Session (main's ensureRunning joins it). */
+  async start(
+    api: NonNullable<typeof window.electron>['pty'],
+    options: PtyCreateOptions & { durableSessionId: string }
+  ): Promise<PtyCreateResult | 'unanswered'> {
+    const id = options.durableSessionId;
+    if (this.starts.has(id)) return 'unanswered';
+    this.starts.set(id, null);
+    try {
+      const result = await callBridge('pty.create', () => api.create(options));
+      if (result.status === 'answered') {
+        const observed = this.starts.get(id);
+        if (
+          result.value.ok &&
+          observed?.exited &&
+          observed.id === result.value.session.id
+        ) {
+          return { ok: true, session: observed };
+        }
+        return result.value;
+      }
+      if (result.status === 'failed')
+        return { ok: false, error: result.message };
+      const list = await callBridge('pty.list', () => api.list());
+      const observed = this.starts.get(id);
+      // An earlier, stopped incarnation can still be in main's list. Only
+      // a live row or a start observed during this request identifies it.
+      const session =
+        observed ??
+        (list.status === 'answered'
+          ? list.value.find(row => row.durableSessionId === id && !row.exited)
+          : null);
+      return session ? { ok: true, session } : 'unanswered';
+    } finally {
+      this.starts.delete(id);
+    }
+  }
+
+  isStarting(id: string) {
+    return this.starts.has(id);
+  }
 
   constructor(
     /** exits by durable Session, then by PTY incarnation id */
@@ -50,6 +109,14 @@ export class SessionOperations {
     }
   ): void {
     const { id, durableSessionId, exitCode, exitSignal } = event;
+    const start = this.starts.get(durableSessionId);
+    if (start?.id === id)
+      this.starts.set(durableSessionId, {
+        ...start,
+        exited: true,
+        exitCode,
+        exitSignal,
+      });
     if (
       projects.some(project =>
         project.tabs.some(

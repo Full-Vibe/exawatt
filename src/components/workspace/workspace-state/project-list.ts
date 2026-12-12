@@ -157,6 +157,7 @@ export function markPtyExited(
         ? {
             ...t,
             sessionId: null,
+            unconfirmedClose: undefined,
             exitCode,
             exitSignal,
             resumeState: t.harnessSessionId
