@@ -28,7 +28,12 @@ export class SessionOperations {
   private readonly starts = new Map<string, PtySessionRecord | null>();
 
   recordStart(session: PtySessionRecord): boolean {
-    if (!this.starts.has(session.durableSessionId)) return false;
+    if (!this.starts.has(session.durableSessionId)) {
+      // The reply and the follow-up list may both have timed out before
+      // this push. Consume the pending launch before the tab goes live.
+      void this.takeLaunch(session.durableSessionId)?.(session);
+      return false;
+    }
     this.starts.set(session.durableSessionId, session);
     return true;
   }
@@ -44,14 +49,16 @@ export class SessionOperations {
     this.starts.set(id, null);
     try {
       const result = await callBridge('pty.create', () => api.create(options));
+      const pushed = this.starts.get(id);
+      if (pushed && (result.status !== 'answered' || !result.value.ok))
+        return { ok: true, session: pushed };
       if (result.status === 'answered') {
-        const observed = this.starts.get(id);
         if (
           result.value.ok &&
-          observed?.exited &&
-          observed.id === result.value.session.id
+          pushed?.exited &&
+          pushed.id === result.value.session.id
         ) {
-          return { ok: true, session: observed };
+          return { ok: true, session: pushed };
         }
         return result.value;
       }
@@ -76,10 +83,35 @@ export class SessionOperations {
     return this.starts.has(id);
   }
 
+  /** A pending tab owns its launch effects until one answer claims them.
+   * A retry and a late broadcast compete for the same completion. */
+  deferLaunch(
+    id: string,
+    finish: (session: PtySessionRecord) => Promise<void>
+  ) {
+    this.pending.current.set(id, finish);
+  }
+
+  hasPendingLaunch(id: string) {
+    return this.pending.current.has(id);
+  }
+
+  takeLaunch(id: string) {
+    const finish = this.pending.current.get(id);
+    this.pending.current.delete(id);
+    return finish;
+  }
+
   constructor(
     /** exits by durable Session, then by PTY incarnation id */
     private readonly exits: {
       readonly current: Map<string, Record<string, ObservedExit>>;
+    },
+    private readonly pending: {
+      readonly current: Map<
+        string,
+        (session: PtySessionRecord) => Promise<void>
+      >;
     }
   ) {}
 

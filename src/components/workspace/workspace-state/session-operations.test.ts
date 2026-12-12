@@ -31,7 +31,10 @@ const layout: Project[] = [
 
 function ledger() {
   const exits = { current: new Map<string, Record<string, ObservedExit>>() };
-  return { operations: new SessionOperations(exits), exits };
+  return {
+    operations: new SessionOperations(exits, { current: new Map() }),
+    exits,
+  };
 }
 
 const exit = (id: string, durableSessionId: string, exitCode = 0) => ({

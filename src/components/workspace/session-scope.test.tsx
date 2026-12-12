@@ -119,8 +119,9 @@ function electronStub(sessions: PtySessionInfo[]) {
       ): Promise<ClosedSessionEntry> =>
         Promise.resolve({ ...entry, closedAt: 1 })
     ),
-    closedSessions: vi.fn(() => Promise.resolve([])),
-    reopenSession: vi.fn(() => Promise.resolve(null)),
+    closedSessions: vi.fn(async (): Promise<ClosedSessionEntry[]> => []),
+    write: vi.fn(async () => undefined),
+    reopenSession: vi.fn(async (): Promise<ClosedSessionEntry | null> => null),
     focus: vi.fn(() => Promise.resolve()),
     onStart: channel<PtySessionInfo>('start'),
     onExit: channel<PtyExitEvent>('exit'),
@@ -303,6 +304,20 @@ describe('a forgotten Session leaves nothing behind in the renderer', () => {
   it('reports a refused reopen without creating a tab or swallowing the source reason', async () => {
     const { view, pty } = await mountedWorkspace([liveSession(DURABLE, PTY)]);
     const before = view.result.current.projects;
+    pty.closedSessions.mockResolvedValue([
+      {
+        durableSessionId: 'unsupported',
+        title: 'unsupported',
+        goal: null,
+        harness: 'future-source',
+        cwd: REPO,
+        projectDir: REPO,
+        projectName: 'repo',
+        harnessSessionId: null,
+        initialTask: null,
+        closedAt: 1,
+      },
+    ]);
     pty.reopenSession.mockRejectedValue(
       new Error('Unsupported source: future-source')
     );
@@ -333,6 +348,7 @@ describe('a forgotten Session leaves nothing behind in the renderer', () => {
     // The ledger entry carries the goal, which is what ⌘⇧T restores from.
     expect(archived!.goal).toBe('Ship the renderer mirror');
 
+    pty.closedSessions.mockResolvedValue([archived!]);
     pty.reopenSession.mockResolvedValue(archived);
     await act(async () => {
       await view.result.current.reopenClosedSession(DURABLE);
@@ -602,6 +618,203 @@ describe('recovering workspace operations (BUG-361)', () => {
       sessionId: null,
     });
     expect(view.result.current.closeBlocked(tabId)).toBeNull();
+  });
+
+  const closed: ClosedSessionEntry = {
+    durableSessionId: 'recent',
+    title: 'Parser',
+    goal: 'Check the parser',
+    harness: 'claude',
+    cwd: REPO,
+    projectDir: REPO,
+    projectName: 'repo',
+    harnessSessionId: 'conversation',
+    initialTask: null,
+    closedAt: 1,
+  };
+
+  it.each(['shortcut', 'direct'] as const)(
+    'retains the selected entry when a successful %s reopen loses its reply',
+    async path => {
+      const { view, pty } = await mountedWorkspace([liveSession(DURABLE, PTY)]);
+      let ledger = [closed];
+      pty.closedSessions.mockImplementation(async () => ledger);
+      pty.reopenSession.mockImplementationOnce(() => {
+        ledger = [];
+        return unansweredBridgeCall('pty:reopen-session', 50)();
+      });
+      vi.useFakeTimers();
+      try {
+        await act(async () => {
+          const result =
+            path === 'shortcut'
+              ? view.result.current.reopenLastClosedSession()
+              : view.result.current.reopenClosedSession(
+                  closed.durableSessionId
+                );
+          await vi.advanceTimersByTimeAsync(50);
+          expect(await result).toBe(true);
+        });
+        expect(ledger).toHaveLength(0);
+        const recovered = view.result.current.projects
+          .flatMap(group => group.tabs)
+          .filter(
+            tab =>
+              tab.kind === 'session' &&
+              tab.durableSessionId === closed.durableSessionId
+          );
+        expect(recovered).toHaveLength(1);
+        expect(recovered[0]).toMatchObject({
+          harnessSessionId: closed.harnessSessionId,
+        });
+        expect(view.result.current.summaries[closed.durableSessionId]).toBe(
+          closed.goal
+        );
+        expect(pty.create).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  );
+
+  it('keeps an untaken entry in Recently closed after an unanswered reopen', async () => {
+    const { view, pty } = await mountedWorkspace([liveSession(DURABLE, PTY)]);
+    pty.closedSessions.mockResolvedValue([closed]);
+    pty.reopenSession.mockImplementationOnce(
+      unansweredBridgeCall('pty:reopen-session', 50)
+    );
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        const result = view.result.current.reopenClosedSession(
+          closed.durableSessionId
+        );
+        await vi.advanceTimersByTimeAsync(50);
+        expect(await result).toBe(false);
+      });
+      expect(view.result.current.projects[0].tabs).toHaveLength(1);
+      expect(view.result.current.error).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ['restore', false],
+    ['restore', true],
+    ['shell', false],
+    ['shell', true],
+  ] as const)(
+    'completes a late %s start once (concurrent retry %s)',
+    async (kind, retry) => {
+      const { view, pty, emit } = await mountedWorkspace([
+        liveSession(DURABLE, PTY),
+      ]);
+      const ask = () =>
+        view.result.current.launch(
+          kind === 'restore'
+            ? {
+                harness: 'claude',
+                dir: REPO,
+                restoreSessionId: closed.durableSessionId,
+                resumeSessionId: 'conversation',
+              }
+            : { harness: 'shell', dir: REPO, shellCommand: 'sign-in' }
+        );
+      pty.closedSessions.mockResolvedValue([closed]);
+      pty.reopenSession.mockResolvedValue(closed);
+      pty.create.mockImplementationOnce(unansweredBridgeCall('pty:create', 50));
+      pty.list.mockRejectedValueOnce(new Error('unavailable'));
+      vi.useFakeTimers();
+      try {
+        await act(async () => {
+          const result = ask();
+          await vi.advanceTimersByTimeAsync(50);
+          expect(await result).toBe(false);
+        });
+        const id = pty.create.mock.calls[0][0].durableSessionId;
+        const started = liveSession(id, 'new', {
+          harness: kind === 'restore' ? 'claude' : 'shell',
+        });
+        pty.create.mockImplementationOnce(async () => {
+          emit('start', started);
+          return { ok: true, session: started };
+        });
+        await act(async () => {
+          if (retry) expect(await ask()).toBe(true);
+          emit('start', started);
+          emit('start', started);
+        });
+        expect(view.result.current.projects[0].tabs).toHaveLength(2);
+        const tab = view.result.current.projects[0].tabs[1];
+        expect(tab).toMatchObject({ sessionId: started.id });
+        expect(tab.kind === 'session' && tab.unconfirmedStart).toBeUndefined();
+        if (kind === 'restore') {
+          expect(pty.reopenSession).toHaveBeenCalledExactlyOnceWith(id);
+        } else {
+          expect(pty.write).toHaveBeenCalledExactlyOnceWith(
+            started.id,
+            'sign-in\r'
+          );
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  );
+
+  it('restores a recoverable tab when a draft closes during an unanswered start and stop is refused', async () => {
+    const { view, pty } = await mountedWorkspace([liveSession(DURABLE, PTY)]);
+    let tabId = '';
+    act(() => {
+      tabId = view.result.current.createDraftTab()!;
+    });
+    pty.create.mockImplementationOnce(unansweredBridgeCall('pty:create', 50));
+    pty.list.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
+    pty.closeSession.mockRejectedValueOnce(new Error('start in progress'));
+    vi.useFakeTimers();
+    try {
+      let launched!: Promise<boolean>;
+      act(() => {
+        launched = view.result.current.launch({
+          harness: 'claude',
+          dir: REPO,
+          reuseTabId: tabId,
+        });
+      });
+      const id = pty.create.mock.calls[0][0].durableSessionId;
+      await act(async () => {
+        await view.result.current.closeTab(tabId);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(50);
+        expect(await launched).toBe(false);
+      });
+      const tab = view.result.current.projects[0].tabs.find(
+        tab => tab.id === tabId
+      );
+      expect(tab).toMatchObject({
+        durableSessionId: id,
+        unconfirmedStart: { kind: 'launch' },
+      });
+      if (tab?.kind !== 'session' || tab.unconfirmedStart?.kind !== 'launch')
+        throw new Error('missing retry');
+      const { request } = tab.unconfirmedStart;
+      pty.create.mockResolvedValueOnce({
+        ok: true,
+        session: liveSession(id, 'recovered'),
+      });
+      await act(async () => {
+        expect(await view.result.current.launch(request)).toBe(true);
+      });
+      expect(pty.create.mock.calls[1][0].durableSessionId).toBe(id);
+      expect(view.result.current.projects[0].tabs).toHaveLength(2);
+      expect(view.result.current.projects[0].tabs[1]).toMatchObject({
+        sessionId: 'recovered',
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('admits the next reopen after a ledger timeout', async () => {

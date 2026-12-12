@@ -205,6 +205,9 @@ export function useRecentlyClosed({
           }
         }
         operations.begin(tabId);
+        // Optimistic removal releases Session-scoped data on commit. Keep
+        // a pending launch here so a refused close can restore its effects.
+        const pendingLaunch = operations.takeLaunch(tab.durableSessionId);
         // one clean transition, then stop + archive behind the strip
         removeTabFromLayout(tabId);
         // Recovery availability follows the same optimistic boundary as the
@@ -232,6 +235,8 @@ export function useRecentlyClosed({
           recovered: SessionTab,
           reason: string
         ): CloseOutcome => {
+          if (pendingLaunch && recovered.unconfirmedStart)
+            operations.deferLaunch(recovered.durableSessionId, pendingLaunch);
           setProjects(prev => {
             if (
               prev.some(group =>
@@ -299,11 +304,13 @@ export function useRecentlyClosed({
                 item =>
                   item.durableSessionId === tab.durableSessionId && !item.exited
               );
-              if (current)
+              if (current) {
+                void pendingLaunch?.(current);
                 return restore(
                   { ...tab, ...runtimeAdoptionPatch(tab, current, undefined) },
                   'The Session is still running. Try closing it again.'
                 );
+              }
               if (tab.unconfirmedStart)
                 return restore(
                   tab,
@@ -361,10 +368,24 @@ export function useRecentlyClosed({
     ]
   );
 
+  const listClosedSessions = useCallback(async (): Promise<
+    ClosedSessionEntry[]
+  > => {
+    const outcome = await callBridge('pty.closedSessions', () =>
+      window.electron!.pty.closedSessions()
+    );
+    if (outcome.status !== 'answered')
+      throw new Error('Couldn’t read Recently closed.');
+    return outcome.value;
+  }, []);
+
   /** resurrect a soft-closed Session whole: tab, goal, provider identity,
    *  retained history — the ledger's other half (D23) */
   const reopenClosedSession = useCallback(
-    async (durableSessionId: string, reuseTabId?: string): Promise<boolean> => {
+    async (
+      selected: string | ClosedSessionEntry,
+      reuseTabId?: string
+    ): Promise<boolean> => {
       const api = window.electron?.pty;
       if (!api?.reopenSession) return false;
       // The ledger read is a main-process round trip; ⌘⇧T must not land on
@@ -380,15 +401,46 @@ export function useRecentlyClosed({
       let entry: ClosedSessionEntry | null;
       let tab: ReturnType<typeof tabFromClosedEntry>;
       try {
+        // Main takes the entry before sending its reply. Keep the actual
+        // selection until we know which side now owns it.
+        const saved =
+          typeof selected === 'string'
+            ? (await listClosedSessions()).find(
+                item => item.durableSessionId === selected
+              )
+            : selected;
+        if (!saved) {
+          setError('This Session is no longer in Recently closed.');
+          return false;
+        }
+        const { durableSessionId } = saved;
         const outcome = await callBridge('pty.reopenSession', () =>
           api.reopenSession(durableSessionId)
         );
-        if (outcome.status === 'unanswered') {
-          setError('Couldn’t confirm the reopen. Check Recently closed.');
-          return false;
-        }
         if (outcome.status === 'failed') throw new Error(outcome.message);
-        entry = outcome.value;
+        if (outcome.status === 'unanswered') {
+          const ledger = await callBridge('pty.closedSessions', () =>
+            api.closedSessions()
+          );
+          if (
+            ledger.status === 'answered' &&
+            ledger.value.some(
+              item => item.durableSessionId === durableSessionId
+            )
+          ) {
+            setError('Couldn’t confirm the reopen. Check Recently closed.');
+            return false;
+          }
+          // If both replies were lost keep a stopped tab. It can be
+          // reconciled by durable id without launching a process.
+          if (ledger.status !== 'answered')
+            setError(
+              'The tab was restored. Check Recently closed before reopening it again.'
+            );
+          entry = saved;
+        } else {
+          entry = outcome.value;
+        }
         if (!entry) {
           setError('This Session is no longer in Recently closed.');
           return false;
@@ -406,30 +458,36 @@ export function useRecentlyClosed({
         }));
       }
       const mayMove = claim.stillCurrent();
-      setProjects(prev =>
-        placeTab(
-          prev,
-          { dir: entry.projectDir, name: entry.projectName },
-          tab,
-          reuseTabId
-        )
+      const matches = (candidate: Project['tabs'][number]) =>
+        isSessionTab(candidate) &&
+        candidate.durableSessionId === entry.durableSessionId;
+      const existing = stateRef.current.projects.find(project =>
+        project.tabs.some(matches)
       );
-      if (mayMove) moveOperator(entry.projectDir, tab.id);
+      const target = existing?.tabs.find(matches);
+      setProjects(prev =>
+        prev.some(project => project.tabs.some(matches))
+          ? prev
+          : placeTab(
+              prev,
+              { dir: entry.projectDir, name: entry.projectName },
+              tab,
+              reuseTabId
+            )
+      );
+      if (mayMove)
+        moveOperator(existing?.dir ?? entry.projectDir, target?.id ?? tab.id);
       return true;
     },
-    [moveOperator, setError, setProjects, setSummaries, stateRef]
+    [
+      listClosedSessions,
+      moveOperator,
+      setError,
+      setProjects,
+      setSummaries,
+      stateRef,
+    ]
   );
-
-  const listClosedSessions = useCallback(async (): Promise<
-    ClosedSessionEntry[]
-  > => {
-    const outcome = await callBridge('pty.closedSessions', () =>
-      window.electron!.pty.closedSessions()
-    );
-    if (outcome.status !== 'answered')
-      throw new Error('Couldn’t read Recently closed.');
-    return outcome.value;
-  }, []);
 
   /** Browser-style reopen (D39): each request runs after any earlier request
    * and after all close operations already in flight, then takes the ledger's
@@ -453,7 +511,7 @@ export function useRecentlyClosed({
       }
       const [latest] = await listClosedSessions();
       if (!latest) return;
-      await reopenClosedSession(latest.durableSessionId);
+      await reopenClosedSession(latest);
     });
     reopenLastClosedQueueRef.current = run.catch(() => {
       setError('Could not reopen the last closed tab.');

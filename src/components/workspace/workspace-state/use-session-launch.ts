@@ -54,6 +54,7 @@ import {
   type WorkspaceLayout,
 } from './workspace-model';
 import {
+  adoptStartedSession,
   appendTab,
   placeTab,
   patchDraft,
@@ -257,6 +258,10 @@ export function useSessionLaunch({
           retained?.durableSessionId ??
           newDurableSessionId();
         if (operations.isStarting(durableSessionId)) return false;
+        // The earlier launch may have been confirmed by a push while the
+        // retry was reading Recently closed.
+        if (retry && !operations.hasPendingLaunch(durableSessionId))
+          return true;
         const statedTask =
           restoredEntry?.initialTask ?? opts.statedTask?.trim() ?? null;
         const restoredSubtitle =
@@ -291,18 +296,81 @@ export function useSessionLaunch({
           ...(restoredSubtitle ? { restoredSubtitle } : {}),
           ...(size ?? {}),
         });
-        if (res === 'unanswered') {
-          if (opts.reuseTabId && !tabStillOpen(stateRef, opts.reuseTabId)) {
-            const stopped = await callBridge('pty.closeSession', () =>
-              api.closeSession(durableSessionId, !restoredEntry)
+        if (res !== 'unanswered' && !res.ok) {
+          setError(res.error);
+          return false;
+        }
+        // Both a reply and a late start push finish the same request. Keep
+        // these effects off the React updater (which can run twice).
+        const waiting =
+          'Still waiting for the start to be confirmed. Retry from the same tab.';
+        const cancelled =
+          !!opts.reuseTabId && !tabStillOpen(stateRef, opts.reuseTabId);
+        const finish = async (session: PtySessionRecord) => {
+          setError(previous => (previous === waiting ? null : previous));
+          if (restoredEntry) {
+            // Only a live process can take its entry from Recently closed.
+            const taken = await callBridge('pty.reopenSession', () =>
+              api.reopenSession(restoredEntry.durableSessionId)
             );
-            if (stopped.status !== 'answered' || !stopped.value) {
-              setError(
-                'Couldn’t confirm the closed tab stopped. Check running Agents.'
+            if (taken.status !== 'answered') {
+              const ledger = await callBridge('pty.closedSessions', () =>
+                api.closedSessions()
               );
+              if (
+                ledger.status !== 'answered' ||
+                ledger.value.some(
+                  item => item.durableSessionId === durableSessionId
+                )
+              )
+                setError(
+                  'The Session started. Check Recently closed before reopening it.'
+                );
             }
+          }
+          if (
+            !cancelled &&
+            !session.exited &&
+            opts.harness === 'shell' &&
+            opts.shellCommand?.trim()
+          ) {
+            const input = opts.shellCommand.trim();
+            void callBridge('pty.write', () =>
+              api.write(session.id, input + '\r')
+            ).then(outcome => {
+              if (outcome.status !== 'answered')
+                setError('Check the Shell before starting sign-in again.');
+            });
+          }
+        };
+        // ⌘W on a draft cancels either kind of start. An unanswered
+        // start can still be in flight in main, so an empty list alone
+        // is not evidence of a stop. Retain its durable retry below.
+        if (cancelled) {
+          const stopped = await callBridge('pty.closeSession', () =>
+            api.closeSession(durableSessionId, !restoredEntry)
+          );
+          if (stopped.status === 'answered' && stopped.value) return false;
+          const list = await callBridge('pty.list', () => api.list());
+          const live =
+            list.status === 'answered'
+              ? list.value.find(
+                  row =>
+                    row.durableSessionId === durableSessionId && !row.exited
+                )
+              : res === 'unanswered'
+                ? undefined
+                : res.session;
+          if (live) {
+            setProjects(prev => adoptStartedSession(prev, live, true));
+            void finish(live);
+            setError('Couldn’t confirm the stop. Check the restored tab.');
             return false;
           }
+          if (res !== 'unanswered') return false;
+        }
+        if (res === 'unanswered') {
+          operations.deferLaunch(durableSessionId, finish);
           const pending: SessionTab = {
             kind: 'session',
             id: tabId,
@@ -330,61 +398,30 @@ export function useSessionLaunch({
             const existing = prev
               .flatMap(group => group.tabs)
               .find(tab => tab.id === tabId);
-            if (existing && isSessionTab(existing) && existing.sessionId)
+            if (
+              prev.some(group =>
+                group.tabs.some(
+                  tab =>
+                    isSessionTab(tab) &&
+                    tab.durableSessionId === durableSessionId &&
+                    tab.sessionId
+                )
+              )
+            )
               return prev;
             return existing
               ? replaceTab(prev, tabId, pending)
               : placeTab(prev, target, pending);
           });
-          if (claim.stillCurrent()) moveOperator(target.dir, tabId);
+          if (!cancelled && claim.stillCurrent())
+            moveOperator(target.dir, tabId);
           setError(
-            'Still waiting for the start to be confirmed. Retry from the same tab.'
+            cancelled
+              ? 'Couldn’t confirm the stop. Check the restored tab.'
+              : waiting
           );
           return false;
         }
-        if (!res.ok) {
-          setError(res.error);
-          return false;
-        }
-        // ⌘W on a starting tab cancels the start. The operator closed the
-        // one place the Agent could appear, and the provider may already be
-        // working the prompt he just threw away: stop it rather than leave an
-        // Agent running with no tab, or put back a tab he closed. A fresh
-        // Session is discarded whole; a restored one goes back to Recently
-        // closed with its history, as it was before he asked.
-        const startCancelled = () =>
-          !!opts.reuseTabId && !tabStillOpen(stateRef, opts.reuseTabId);
-        const cancelStart = async (ledgerConsumed: boolean) => {
-          const stopped = await callBridge('pty.closeSession', () =>
-            api.closeSession(res.session.durableSessionId, !restoredEntry)
-          );
-          if (stopped.status !== 'answered' || !stopped.value) {
-            const listed = await callBridge('pty.list', () => api.list());
-            const current =
-              listed.status === 'answered'
-                ? listed.value.find(
-                    row =>
-                      row.durableSessionId === res.session.durableSessionId &&
-                      !row.exited
-                  )
-                : res.session;
-            if (current) {
-              addSession(current);
-              setError('Couldn’t confirm the stop. Check the restored tab.');
-              return false;
-            }
-          }
-          if (restoredEntry && ledgerConsumed) {
-            const { closedAt: _closedAt, ...entry } = restoredEntry;
-            const saved = await callBridge('pty.archiveSession', () =>
-              api.archiveSession(entry)
-            );
-            if (saved.status !== 'answered')
-              setError('Couldn’t confirm the archive. Check Recently closed.');
-          }
-          return false;
-        };
-        if (startCancelled()) return cancelStart(false);
         const observedIdentity =
           observedIdentitiesRef.current.get(res.session.durableSessionId) ??
           null;
@@ -392,23 +429,11 @@ export function useSessionLaunch({
           observedIdentity && !res.session.harnessSessionId
             ? { ...res.session, harnessSessionId: observedIdentity }
             : res.session;
-        if (restoredEntry) {
-          // Commit the soft-close migration only after the provider process is
-          // live. A failed create leaves the recoverable ledger entry intact.
-          await callBridge('pty.reopenSession', () =>
-            api.reopenSession(restoredEntry.durableSessionId)
-          );
-        }
-        if (startCancelled()) return cancelStart(true);
-        if (opts.harness === 'shell' && opts.shellCommand?.trim()) {
-          // The login shell reads this once its prompt is up, exactly as a
-          // line typed ahead in any terminal.
-          const input = opts.shellCommand.trim();
-          void callBridge('pty.write', () =>
-            api.write(res.session.id, `${input}\r`)
-          );
-        }
         setError(null);
+        const complete = operations.takeLaunch(durableSessionId) ?? finish;
+        // Promote in this turn. A push during ledger transfer must find
+        // the live tab, never place a second one.
+        void complete(launchedSession);
         setLastUsedDir(dir);
         // Promoting the tab to live ALWAYS happens; going there happens only
         // while the ask is still current. Conflating the two is what let a

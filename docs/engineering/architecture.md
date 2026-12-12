@@ -1369,9 +1369,12 @@ Built:
   saved labels and visual references until their restores answer, and offers
   retry on load failure. `SessionOperations` reconciles unanswered starts
   against pushes and `pty:list`. A retry asks for the same durable identity.
+  A pending tab keeps its launch actions until one reply or push claims
+  them, including the ledger transfer and guided Shell sign-in.
   An optimistic close restores the tab if the process is still running or
-  the stop or archive cannot be confirmed. Reopen and paste preserve input
-  order through the preload deadlines. Each pane isolates render failures.
+  the stop or archive cannot be confirmed. Reopen retains the selected
+  entry across a lost reply and reconciles against Recently closed. Each
+  pane isolates render failures. Keys and pastes queue behind replay.
   Terminal replay keeps one subscription through bounded retries, caps
   pending output, and takes a fresh snapshot if catch-up left a gap. WebGL
   loss falls back to the DOM renderer and retries acceleration when visible

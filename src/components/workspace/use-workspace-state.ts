@@ -243,7 +243,13 @@ export function useWorkspaceState(options: WorkspaceStateOptions = {}) {
   const [recents] = useState(() => new RecentProjects());
   /** resume, model change, and Project pause in flight, with the exits that
    *  raced their replies */
-  const [operations] = useState(() => new SessionOperations(operationExitsRef));
+  const pendingLaunches =
+    useSessionScopedMap<(session: PtySessionRecord) => Promise<void>>(
+      sessionScope
+    );
+  const [operations] = useState(
+    () => new SessionOperations(operationExitsRef, pendingLaunches)
+  );
 
   /**
    * The ONE door selection goes through (BUG-018).
