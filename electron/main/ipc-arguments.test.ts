@@ -1,5 +1,6 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
+import type { DesktopBridgeArgs } from '@exawatt/core/desktop-bridge';
 import { describe, expect, it, vi } from 'vitest';
 
 // @scans electron/main/**/*.ts
@@ -24,11 +25,12 @@ const read = (channel: Channel, ...args: unknown[]) =>
   ARGUMENT_BOUNDARIES[channel].read(args);
 
 /** What preload actually sends, per bounded channel: every one must pass. */
-const WELL_FORMED: { [C in Channel]: unknown[] } = {
+const WELL_FORMED = {
   'agent-sources:list': ['launch', true],
   'agent-sources:remembered': ['all'],
   'agent-sources:act': ['claude', 'install-guide'],
   'consumption:snapshot': [{ sinceMs: 5 }],
+  'consumption:use-reset': ['antigravity'],
   'pty:create': [
     {
       harness: 'claude',
@@ -70,6 +72,9 @@ const WELL_FORMED: { [C in Channel]: unknown[] } = {
   'permissions:open-settings': ['notifications'],
   'settings:set-attention-notifications': [true],
   'settings:set-dock-badge': [false],
+  'settings:set-usage-alerts': [true],
+  'settings:set-usage-alert-lead': [60],
+  'settings:set-safety-control': ['processKillGuard', true],
   'settings:set-keep-awake': ['ac-only'],
   'settings:set-hosted-context-labels': [true],
   'settings:set-hosted-conversation-summaries': [false],
@@ -77,9 +82,13 @@ const WELL_FORMED: { [C in Channel]: unknown[] } = {
   'settings:set-reentry-recap': [false],
   'settings:set-operator-auto-publish': [true],
   'settings:set-claude-plan-windows': [true],
+  'settings:set-codex-plan-windows': [true],
+  'settings:set-google-plan-windows': [true],
   'settings:record-operator-profile-state': [
     { startedAt: '2026-09-01T00:00:00.000Z', profileEnabled: true },
   ],
+  'bus:list': ['/work/app'],
+  'bus:thread': ['/work/app', 'session-1', 'session-2'],
   'bus:send': [
     {
       projectId: '/work/app',
@@ -88,7 +97,7 @@ const WELL_FORMED: { [C in Channel]: unknown[] } = {
       kind: 'operator',
     },
   ],
-};
+} satisfies { [C in Channel]: DesktopBridgeArgs<C> };
 
 describe('argument boundaries', () => {
   it('accepts only explicit device power choices', () => {
@@ -223,8 +232,10 @@ describe('argument boundaries', () => {
   });
 
   it('reads a bus send as one message to a bounded list of recipients', () => {
-    const request = WELL_FORMED['bus:send'][0] as { to: string[] };
-    expect(read('bus:send', request)[0].to).toEqual(request.to);
+    const request = WELL_FORMED['bus:send'][0];
+    expect(ARGUMENT_BOUNDARIES['bus:send'].read([request])[0].to).toEqual(
+      request.to
+    );
     for (const to of [
       '@claude-4',
       [],
@@ -289,7 +300,7 @@ describe('a bounded channel', () => {
   });
 
   it('hands the handler the arguments the reader returned', async () => {
-    const snapshot = vi.fn(() => 'ok');
+    const snapshot = vi.fn();
     handleBounded('consumption:snapshot', (_event, request) => {
       snapshot(request);
       return Promise.resolve({} as never);

@@ -16,41 +16,17 @@
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "noEmit": true,
-    // The runner, not the build, decides what these files may use: vitest runs
-    // them on the same Node the app ships, and resolves `@/` the way the app
-    // does. The build config is deliberately narrower because its output has
-    // to run inside Electron's main process.
-    "lib": ["ES2023"],
+    // Vitest loads ES modules (including top-level await), renderer and
+    // workspace sources, and JavaScript helpers outside the Electron build.
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "rootDir": "..",
+    "allowJs": true,
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
     "types": ["node", "vitest/globals"],
     "baseUrl": "..",
     "paths": { "@/*": ["src/*"] }
   },
-  /*
-   * Scoped to the connected-source subsystem on purpose.
-   *
-   * Widening it to every Electron test surfaces a backlog this change did not
-   * create and cannot honestly fix in passing. A check that runs on a real
-   * subsystem today is worth more than a comprehensive one that stays
-   * unwired, so this covers the files whose refactor exposed the gap, and
-   * grows by deleting lines from `include` as other areas are cleared.
-   */
-  "include": [
-    "main/connected-*.ts",
-    "main/device-power*.ts",
-    "main/host-power*.ts",
-    "main/ssh-*.ts",
-    "main/gateway-bootstrap*.ts",
-    "main/atomic-json-file*.ts",
-    "main/store-integrity.test.ts",
-    "main/workspace-store*.ts",
-    "main/settings-store*.ts",
-    "main/pty/closed-session-ledger*.ts",
-    "main/pty/harness-power-*.ts",
-    "main/pty/session-power-control.test.ts",
-    "main/untrusted-input.ts",
-    "main/gateway-identity.ts",
-    "main/bus/**/*.test.ts",
-    "main/pty/session-launch-environment.test.ts"
-  ],
+  "include": ["**/*.test.ts", "**/*.spec.ts", "**/*.test-support.ts"],
   "exclude": ["node_modules"]
 }

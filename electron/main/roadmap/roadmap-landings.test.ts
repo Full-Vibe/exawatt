@@ -40,7 +40,7 @@ async function stateRoot(): Promise<string> {
   return root;
 }
 
-async function writeTicket(root: string, ticket: { id: string }) {
+async function writeTicket<T extends { id: string }>(root: string, ticket: T) {
   await fs.promises.writeFile(
     path.join(root, 'queue', `${ticket.id}.json`),
     `${JSON.stringify(ticket, null, 2)}\n`

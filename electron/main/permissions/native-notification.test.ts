@@ -17,7 +17,7 @@ function harness(allowed: boolean | Promise<boolean> = true, supported = true) {
   const require = vi.fn(() => Promise.resolve(allowed));
   const handles: Array<NotificationHandle & { fire: (event: string) => void }> =
     [];
-  const create = vi.fn(() => {
+  const create = vi.fn((): NotificationHandle => {
     const listeners = new Map<string, () => void>();
     const handle = {
       on: (event: string, listener: () => void) => {

@@ -40,7 +40,10 @@ function harness() {
   });
   const latest = () => flatten(installed[installed.length - 1] ?? []);
   const item = (id: string) => latest().find(entry => entry.id === id);
-  const call = (channel: string, ...args: unknown[]) =>
+  const call = (
+    channel: keyof typeof controller.channels,
+    ...args: unknown[]
+  ) =>
     (controller.channels[channel] as (...a: unknown[]) => unknown)(
       EVENT,
       ...args

@@ -349,6 +349,7 @@ const session: PtySessionRecord = {
   startedAt: 1,
   exited: false,
   exitCode: null,
+  exitSignal: null,
   lastDataAt: 1,
   harnessSessionId: ROOT,
 };

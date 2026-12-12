@@ -25,12 +25,36 @@ const {
   registerMainChannels,
   SCREENSHOT_CAPTURE_DEADLINE_MS,
 } = await import('./app-ipc');
-const { COMMUNITY_DISTRIBUTION } = await import('@exawatt/core');
+const { COMMUNITY_DISTRIBUTION, COMMUNITY_IDENTITY } =
+  await import('@exawatt/core/distribution');
+const { distributionIpcCapabilities } = await import('./distribution');
+const buildInfo = {
+  sha: 'abc',
+  branch: 'master',
+  delivery: 'dogfood' as const,
+  builtAt: '2026-09-23T00:00:00.000Z',
+  distributionDigest: 'digest',
+  rendererCompositionDigest: null,
+};
+const getBuildInfo = () => ({
+  ...buildInfo,
+  version: '0.1.13',
+  distribution: {
+    contract: COMMUNITY_DISTRIBUTION,
+    digest: buildInfo.distributionDigest,
+    identity: COMMUNITY_IDENTITY,
+    capabilities: distributionIpcCapabilities(COMMUNITY_DISTRIBUTION),
+  },
+});
 
 const sender = { id: 3 } as unknown as WebContents;
 const EVENT = { sender } as IpcMainInvokeEvent;
 
-function call(table: TrustedChannels, channel: string, ...args: unknown[]) {
+function call(
+  table: TrustedChannels,
+  channel: keyof TrustedChannels,
+  ...args: unknown[]
+) {
   return (table[channel] as (...a: unknown[]) => unknown)(EVENT, ...args);
 }
 
@@ -224,7 +248,7 @@ describe('appChannels', () => {
   ) {
     const recorded: Array<{ event: string; fields?: unknown }> = [];
     const table = appChannels({
-      buildInfo: () => ({ sha: 'abc' }),
+      buildInfo: getBuildInfo,
       reports: {
         collect: signedIn => ({ signedIn }) as never,
         save: async signedIn => ({ ok: signedIn, filePath: null }),
@@ -525,9 +549,9 @@ describe('appChannels', () => {
         isDestroyed: () => false,
         capturePage: () => new Promise(() => undefined),
       });
-      const outcome = call(table, 'feedback:capture-screenshot').catch(
-        (cause: unknown) => cause
-      );
+      const outcome = Promise.resolve(
+        table['feedback:capture-screenshot']!(EVENT)
+      ).catch((cause: unknown) => cause);
       await vi.advanceTimersByTimeAsync(SCREENSHOT_CAPTURE_DEADLINE_MS);
       expect(await outcome).toBeInstanceOf(Error);
       expect(recorded).toEqual([
@@ -551,9 +575,9 @@ describe('appChannels', () => {
           throw new Error('compositor gone');
         },
       });
-      await expect(
-        call(table, 'feedback:capture-screenshot')
-      ).rejects.toThrow('compositor gone');
+      await expect(call(table, 'feedback:capture-screenshot')).rejects.toThrow(
+        'compositor gone'
+      );
       expect(recorded.map(entry => entry.event)).toEqual([
         'feedback.capture-failed',
       ]);
@@ -688,19 +712,19 @@ describe('registerMainChannels', () => {
           on: () => {},
         },
         systemPreferences: {},
-        ipcMain: { on: channel => sync.push(channel) },
+        ipcMain: { on: (channel: string) => sync.push(channel) },
       } as never,
       handle: channel => trusted.push(channel),
       channelActivity: () => null,
       assertTrustedSender: () => {},
       build: {
-        buildInfo: { sha: 'abc', branch: 'master', delivery: 'dogfood' },
+        buildInfo,
         distribution: {
           contract: COMMUNITY_DISTRIBUTION,
           canonical: '{}',
           digest: 'digest',
         },
-        identity: { productName: 'Exawatt Community' },
+        identity: COMMUNITY_IDENTITY,
       },
       runtime: {
         authCoordinator: null,
@@ -710,7 +734,15 @@ describe('registerMainChannels', () => {
         liveSessionCount: () => 0,
       },
       env: {},
-      appearance: { 'app:appearance': () => ({}) },
+      appearance: {
+        'app:appearance': () => ({
+          dark: false,
+          highContrast: false,
+          invertedColors: false,
+          systemAccent: null,
+          safeTheme: false,
+        }),
+      },
       nativeDialogs: {
         openDirectory: async () => ({ status: 'cancelled' }),
         messageBox: async () => ({
@@ -781,7 +813,7 @@ describe('registerMainChannels', () => {
   });
 
   it('refuses a handed-in table that claims one of main’s channels', () => {
-    expect(() => register([{ 'app:get-build-info': () => {} }])).toThrow(
+    expect(() => register([{ 'app:get-build-info': getBuildInfo }])).toThrow(
       'IPC channel app:get-build-info is registered twice'
     );
   });

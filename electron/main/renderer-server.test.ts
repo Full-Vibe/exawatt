@@ -984,7 +984,11 @@ require('http').createServer((req, res) => res.end(String(process.pid)))
       record: () => {},
       childEnvironment: () => ({ PATH: process.env.PATH }),
       forwardStdout: false,
-      ports: { allocate: async () => port, serving: async () => {} },
+      ports: {
+        allocate: async () => port,
+        serving: async () => {},
+        sweepDeadOrigins: async () => {},
+      },
       writeStderr: () => {},
       onUnexpectedExit: details => exits.push(details),
     });
@@ -1076,7 +1080,11 @@ if (step === 'hang') {
         record: () => {},
         childEnvironment: () => ({ PATH: process.env.PATH }),
         forwardStdout: false,
-        ports: { allocate: async () => port, serving: async () => {} },
+        ports: {
+          allocate: async () => port,
+          serving: async () => {},
+          sweepDeadOrigins: async () => {},
+        },
         // The readiness deadline passes the moment a hung server has said it
         // is up, never on the host's clock: a slow host only waits longer.
         clock: {

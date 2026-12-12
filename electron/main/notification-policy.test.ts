@@ -70,6 +70,7 @@ describe('native notification policy', () => {
   it('names the exact harness and project', () => {
     const copy = nativeNotificationCopy({
       id: 'pty-1',
+      durableSessionId: 'durable-1',
       harness: 'codex',
       title: 'Review auth',
       cwd: '/tmp/project',
@@ -80,6 +81,7 @@ describe('native notification policy', () => {
       startedAt: 1,
       exited: false,
       exitCode: null,
+      exitSignal: null,
       lastDataAt: 1,
       harnessSessionId: 'session-1',
     });

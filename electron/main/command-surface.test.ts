@@ -228,6 +228,7 @@ function dependencies(
     shutdownSequence: {
       coordinatorDependencies: () => ({}) as never,
       promptWindowManagementRestart: async () => {},
+      registerSync: vi.fn(),
       channels: {},
     },
     rebuildMenu: () => world.log.push('menu:rebuild'),
@@ -337,9 +338,9 @@ describe('bootstrapCommandSurface', () => {
     const community = dependencies();
     await bootstrapCommandSurface(community.deps);
     expect(world.log.some(entry => entry.startsWith('updater:'))).toBe(false);
-    await expect(community.runtime.installProductUpdate()).rejects.toThrow(
-      'Product updates are not ready.'
-    );
+    await expect(
+      community.runtime.installProductUpdate(new AbortController().signal)
+    ).rejects.toThrow('Product updates are not ready.');
     expect(community.runtime.currentUpdateStatus()).toBeNull();
 
     world.log.length = 0;
@@ -409,10 +410,10 @@ describe('bootstrapCommandSurface', () => {
     );
     expect(runtime.startup.failed).toBe('permissions');
     expect(launch.registerAppearance).toHaveBeenCalledBefore(
-      launch.ensureWindow
+      vi.mocked(launch.ensureWindow)
     );
     expect(launch.ensureWindow).toHaveBeenCalledBefore(
-      launch.installPermissions
+      vi.mocked(launch.installPermissions)
     );
     expect(launch.installServices).not.toHaveBeenCalled();
     expect(runtime.startupComplete).toBe(false);
