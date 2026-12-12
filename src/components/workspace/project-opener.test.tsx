@@ -389,6 +389,29 @@ describe('Project opener', () => {
     );
   });
 
+  it('excludes unreadable children when preselecting unmarked folders', async () => {
+    vi.mocked(window.electron!.projects!.scanDirectory).mockResolvedValue({
+      ok: true,
+      candidates: [
+        { projectDir: '/Work/Notes', projectName: 'Notes', suggested: false },
+        { projectDir: '/Work/Private', projectName: 'Private', suggested: false, unreadable: true },
+      ],
+    });
+    const onImportProjects = vi.fn(async () => true);
+    renderControlledProjectOpener({
+      initialRoute: 'import',
+      importDirectory: '/Work',
+      workspaceProjects: [],
+      onOpenProject: vi.fn(async () => true),
+      onImportProjects,
+    });
+    const blocked = await screen.findByRole('checkbox', { checked: false });
+    expect(blocked.hasAttribute('disabled')).toBe(true);
+    fireEvent.click(blocked);
+    fireEvent.click(document.querySelector('[data-project-import-confirm]')!);
+    await waitFor(() => expect(onImportProjects).toHaveBeenCalledWith(['/Work/Notes']));
+  });
+
   it('keeps the selected folders and shows a failed import in the review', async () => {
     vi.mocked(window.electron!.dialog!.openDirectory).mockResolvedValue({
       status: 'picked',

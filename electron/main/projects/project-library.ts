@@ -61,11 +61,20 @@ export async function scanProjectDirectory(
   for (let index = 0; index < children.length; index += 8) {
     const batch = children.slice(index, index + 8);
     const discovered = await Promise.all(
-      batch.map(async entry => {
+      batch.map(async (entry): Promise<ProjectImportCandidate> => {
         const child = path.join(root, entry.name);
+        let childNames: Set<string>;
+        try {
+          childNames = new Set(await fs.promises.readdir(child));
+        } catch {
+          return {
+            projectDir: child,
+            projectName: entry.name,
+            suggested: false,
+            unreadable: true,
+          };
+        }
         const project = await resolveProject(child);
-        const childEntries = await fs.promises.readdir(child).catch(() => []);
-        const childNames = new Set(childEntries);
         return {
           projectDir: project.projectDir,
           projectName: project.projectName,
@@ -80,7 +89,7 @@ export async function scanProjectDirectory(
   const deduped = new Map<string, ProjectImportCandidate>();
   for (const candidate of candidates) {
     const previous = deduped.get(candidate.projectDir);
-    if (!previous || candidate.suggested) {
+    if (!previous || previous.unreadable || candidate.suggested) {
       deduped.set(candidate.projectDir, candidate);
     }
   }

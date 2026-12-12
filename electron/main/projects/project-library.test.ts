@@ -1,7 +1,8 @@
+import { promises, type Dirent } from 'fs';
 import { mkdtemp, mkdir, rm, symlink, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   resolveProjectDirectory,
   scanProjectDirectory,
@@ -34,6 +35,31 @@ describe('Project directory discovery', () => {
         suggested: false,
       },
     ]);
+  });
+
+  it('keeps an unreadable child distinct from a readable unmarked folder', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'exawatt-projects-'));
+    roots.push(root);
+    await mkdir(join(root, 'blocked'));
+    await mkdir(join(root, 'plain'));
+    const entries = await promises.readdir(root, { withFileTypes: true });
+    const listing: {
+      readdir(
+        directory: string,
+        options: { withFileTypes: true }
+      ): Promise<Dirent[]>;
+    } = promises;
+    const read = vi
+      .spyOn(listing, 'readdir')
+      .mockResolvedValueOnce(entries)
+      .mockRejectedValueOnce(Object.assign(new Error(), { code: 'EACCES' }));
+    try {
+      const [blocked, plain] = await scanProjectDirectory(root);
+      expect(blocked).toMatchObject({ suggested: false, unreadable: true });
+      expect(plain.unreadable).toBeUndefined();
+    } finally {
+      read.mockRestore();
+    }
   });
 
   it('does not report an inaccessible directory as missing', async () => {

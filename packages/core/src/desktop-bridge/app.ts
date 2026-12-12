@@ -430,6 +430,8 @@ export interface ProjectImportCandidate {
   projectDir: string;
   projectName: string;
   suggested: boolean;
+  /** Folder listed by the parent, but unavailable for inspection or import. */
+  unreadable?: true;
 }
 
 export type ProjectScanResult =

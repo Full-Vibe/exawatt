@@ -365,10 +365,11 @@ export function ProjectOpener({
         return;
       }
       setCandidates(result.candidates);
-      const suggested = result.candidates.filter(item => item.suggested);
+      const readable = result.candidates.filter(item => !item.unreadable);
+      const suggested = readable.filter(item => item.suggested);
       setSelected(
         new Set(
-          (suggested.length > 0 ? suggested : result.candidates).map(
+          (suggested.length > 0 ? suggested : readable).map(
             item => item.projectDir
           )
         )
@@ -478,6 +479,7 @@ export function ProjectOpener({
                           type="button"
                           role="checkbox"
                           aria-checked={checked}
+                          disabled={candidate.unreadable}
                           onClick={() =>
                             setSelected(current => {
                               const next = new Set(current);
@@ -510,6 +512,15 @@ export function ProjectOpener({
                             >
                               {candidate.projectDir}
                             </span>
+                            {candidate.unreadable && (
+                              <span
+                                className="block text-xs"
+                                style={{ color: HUD.amber }}
+                              >
+                                Couldn’t read this folder. Check access and try
+                                again.
+                              </span>
+                            )}
                           </span>
                         </button>
                       );
