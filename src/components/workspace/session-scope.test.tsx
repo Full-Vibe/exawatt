@@ -763,6 +763,81 @@ describe('recovering workspace operations (BUG-361)', () => {
     }
   );
 
+  it.each([
+    ['draft', 'push'],
+    ['draft', 'retry'],
+    ['pending', 'push'],
+    ['pending', 'retry'],
+    ['pending', 'list'],
+  ] as const)(
+    'revokes sign-in when closing the %s until explicit retry (%s)',
+    async (phase, answer) => {
+      const { view, pty, emit } = await mountedWorkspace([
+        liveSession(DURABLE, PTY),
+      ]);
+      let tabId = '';
+      act(() => {
+        tabId = view.result.current.createDraftTab()!;
+      });
+      pty.create.mockImplementationOnce(unansweredBridgeCall('pty:create', 50));
+      pty.closeSession.mockRejectedValueOnce(new Error('start in progress'));
+      vi.useFakeTimers();
+      try {
+        let launched!: Promise<boolean>;
+        act(() => {
+          launched = view.result.current.launch({
+            harness: 'shell',
+            shellCommand: 'sign-in',
+            dir: REPO,
+            reuseTabId: tabId,
+          });
+        });
+        const id = pty.create.mock.calls[0][0].durableSessionId;
+        const started = liveSession(id, 'shell-pty', { harness: 'shell' });
+        pty.list
+          .mockResolvedValueOnce([])
+          .mockResolvedValueOnce(answer === 'list' ? [started] : []);
+        const close = () =>
+          act(async () => {
+            await view.result.current.closeTab(tabId, { force: true });
+          });
+        if (phase === 'draft') await close();
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(50);
+          expect(await launched).toBe(false);
+        });
+        if (phase === 'pending') await close();
+        expect(pty.write).not.toHaveBeenCalled();
+        if (answer === 'retry') {
+          const tab = view.result.current.projects[0].tabs.find(
+            tab => tab.id === tabId
+          );
+          if (
+            tab?.kind !== 'session' ||
+            tab.unconfirmedStart?.kind !== 'launch'
+          )
+            throw new Error('missing retry');
+          const { request } = tab.unconfirmedStart;
+          pty.create.mockImplementationOnce(async () => {
+            emit('start', started);
+            return { ok: true, session: started };
+          });
+          await act(async () => {
+            expect(await view.result.current.launch(request)).toBe(true);
+          });
+        }
+        act(() => emit('start', started));
+        expect(pty.write).toHaveBeenCalledTimes(answer === 'retry' ? 1 : 0);
+        expect(view.result.current.projects[0].tabs).toHaveLength(2);
+        expect(view.result.current.projects[0].tabs[1]).toMatchObject({
+          sessionId: started.id,
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  );
+
   it('restores a recoverable tab when a draft closes during an unanswered start and stop is refused', async () => {
     const { view, pty } = await mountedWorkspace([liveSession(DURABLE, PTY)]);
     let tabId = '';

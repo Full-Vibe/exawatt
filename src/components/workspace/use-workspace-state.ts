@@ -54,7 +54,10 @@ import {
 } from './workspace-state/workspace-model';
 import { patchSessionTab, placeTab } from './workspace-state/project-list';
 import { RecentProjects } from './workspace-state/recent-projects';
-import { SessionOperations } from './workspace-state/session-operations';
+import {
+  SessionOperations,
+  type PendingLaunch,
+} from './workspace-state/session-operations';
 import { useWorkspaceProjects } from './workspace-state/use-workspace-projects';
 import {
   useWorkspaceHydration,
@@ -243,10 +246,7 @@ export function useWorkspaceState(options: WorkspaceStateOptions = {}) {
   const [recents] = useState(() => new RecentProjects());
   /** resume, model change, and Project pause in flight, with the exits that
    *  raced their replies */
-  const pendingLaunches =
-    useSessionScopedMap<(session: PtySessionRecord) => Promise<void>>(
-      sessionScope
-    );
+  const pendingLaunches = useSessionScopedMap<PendingLaunch>(sessionScope);
   const [operations] = useState(
     () => new SessionOperations(operationExitsRef, pendingLaunches)
   );

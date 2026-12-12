@@ -207,7 +207,7 @@ export function useRecentlyClosed({
         operations.begin(tabId);
         // Optimistic removal releases Session-scoped data on commit. Keep
         // a pending launch here so a refused close can restore its effects.
-        const pendingLaunch = operations.takeLaunch(tab.durableSessionId);
+        const pendingLaunch = operations.cancelLaunch(tab.durableSessionId);
         // one clean transition, then stop + archive behind the strip
         removeTabFromLayout(tabId);
         // Recovery availability follows the same optimistic boundary as the
@@ -305,7 +305,7 @@ export function useRecentlyClosed({
                   item.durableSessionId === tab.durableSessionId && !item.exited
               );
               if (current) {
-                void pendingLaunch?.(current);
+                void pendingLaunch?.transfer();
                 return restore(
                   { ...tab, ...runtimeAdoptionPatch(tab, current, undefined) },
                   'The Session is still running. Try closing it again.'

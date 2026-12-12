@@ -306,7 +306,7 @@ export function useSessionLaunch({
           'Still waiting for the start to be confirmed. Retry from the same tab.';
         const cancelled =
           !!opts.reuseTabId && !tabStillOpen(stateRef, opts.reuseTabId);
-        const finish = async (session: PtySessionRecord) => {
+        const transfer = async () => {
           setError(previous => (previous === waiting ? null : previous));
           if (restoredEntry) {
             // Only a live process can take its entry from Recently closed.
@@ -328,21 +328,23 @@ export function useSessionLaunch({
                 );
             }
           }
-          if (
-            !cancelled &&
-            !session.exited &&
-            opts.harness === 'shell' &&
-            opts.shellCommand?.trim()
-          ) {
-            const input = opts.shellCommand.trim();
-            void callBridge('pty.write', () =>
-              api.write(session.id, input + '\r')
-            ).then(outcome => {
-              if (outcome.status !== 'answered')
-                setError('Check the Shell before starting sign-in again.');
-            });
-          }
         };
+        const input =
+          opts.harness === 'shell' ? opts.shellCommand?.trim() : null;
+        // A close revokes input independently of restoring a running tab.
+        // A new explicit retry grants it again for that request alone.
+        const sendInput =
+          input && !cancelled
+            ? (id: string) => {
+                void callBridge('pty.write', () =>
+                  api.write(id, input + '\r')
+                ).then(outcome => {
+                  if (outcome.status !== 'answered')
+                    setError('Check the Shell before starting sign-in again.');
+                });
+              }
+            : undefined;
+        const effects = { transfer, sendInput };
         // ⌘W on a draft cancels either kind of start. An unanswered
         // start can still be in flight in main, so an empty list alone
         // is not evidence of a stop. Retain its durable retry below.
@@ -363,14 +365,14 @@ export function useSessionLaunch({
                 : res.session;
           if (live) {
             setProjects(prev => adoptStartedSession(prev, live, true));
-            void finish(live);
+            operations.completeLaunch(live, effects);
             setError('Couldn’t confirm the stop. Check the restored tab.');
             return false;
           }
           if (res !== 'unanswered') return false;
         }
         if (res === 'unanswered') {
-          operations.deferLaunch(durableSessionId, finish);
+          operations.deferLaunch(durableSessionId, effects);
           const pending: SessionTab = {
             kind: 'session',
             id: tabId,
@@ -430,10 +432,9 @@ export function useSessionLaunch({
             ? { ...res.session, harnessSessionId: observedIdentity }
             : res.session;
         setError(null);
-        const complete = operations.takeLaunch(durableSessionId) ?? finish;
         // Promote in this turn. A push during ledger transfer must find
         // the live tab, never place a second one.
-        void complete(launchedSession);
+        operations.completeLaunch(launchedSession, effects);
         setLastUsedDir(dir);
         // Promoting the tab to live ALWAYS happens; going there happens only
         // while the ask is still current. Conflating the two is what let a

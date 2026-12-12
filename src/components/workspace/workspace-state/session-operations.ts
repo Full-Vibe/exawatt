@@ -19,6 +19,13 @@ import type {
 import type { ObservedExit, Project } from './workspace-model';
 import { isSessionTab } from './workspace-model';
 
+/** Closing cancels Shell input even if the process proves impossible to
+ * stop. Its ledger still has to reflect that the Session is running. */
+export interface PendingLaunch {
+  transfer: () => Promise<void>;
+  sendInput?: (id: string) => void;
+}
+
 export class SessionOperations {
   /** tab ids with an operation in flight */
   private readonly busy = new Set<string>();
@@ -31,7 +38,7 @@ export class SessionOperations {
     if (!this.starts.has(session.durableSessionId)) {
       // The reply and the follow-up list may both have timed out before
       // this push. Consume the pending launch before the tab goes live.
-      void this.takeLaunch(session.durableSessionId)?.(session);
+      this.completeLaunch(session);
       return false;
     }
     this.starts.set(session.durableSessionId, session);
@@ -85,21 +92,28 @@ export class SessionOperations {
 
   /** A pending tab owns its launch effects until one answer claims them.
    * A retry and a late broadcast compete for the same completion. */
-  deferLaunch(
-    id: string,
-    finish: (session: PtySessionRecord) => Promise<void>
-  ) {
-    this.pending.current.set(id, finish);
+  deferLaunch(id: string, launch: PendingLaunch) {
+    this.pending.current.set(id, launch);
   }
 
   hasPendingLaunch(id: string) {
     return this.pending.current.has(id);
   }
 
-  takeLaunch(id: string) {
-    const finish = this.pending.current.get(id);
+  /** Only an explicit launch or retry supplies fresh input authority. */
+  completeLaunch(session: PtySessionRecord, request?: PendingLaunch) {
+    const id = session.durableSessionId;
+    const effects = request ?? this.pending.current.get(id);
     this.pending.current.delete(id);
-    return finish;
+    if (!effects) return;
+    void effects.transfer();
+    if (!session.exited) effects.sendInput?.(session.id);
+  }
+
+  cancelLaunch(id: string): PendingLaunch | undefined {
+    const pending = this.pending.current.get(id);
+    this.pending.current.delete(id);
+    if (pending) return { transfer: pending.transfer };
   }
 
   constructor(
@@ -108,10 +122,7 @@ export class SessionOperations {
       readonly current: Map<string, Record<string, ObservedExit>>;
     },
     private readonly pending: {
-      readonly current: Map<
-        string,
-        (session: PtySessionRecord) => Promise<void>
-      >;
+      readonly current: Map<string, PendingLaunch>;
     }
   ) {}
 
