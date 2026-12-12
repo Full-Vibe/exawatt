@@ -41,8 +41,8 @@ import type {
  *   delivery (a 20 s source command: `bus/source-command.ts`).
  * - `long` 300 s: a Gateway connect at its ceilings (120 s tunnel, 120 s
  *   command: `ssh-tunnel.ts`, `gateway-bootstrap.ts`), a Gateway or hosted
- *   call main does not bound itself, and a model change (a stop, a catalog
- *   probe and a start, about 82 s).
+ *   call main does not bound itself, a model change (a stop, a catalog
+ *   probe and a start, about 82 s), or batches of Project lookups.
  * - `operator` waits on the person and has no deadline.
  */
 export const BRIDGE_CLASS_DEADLINE_MS = {
@@ -168,10 +168,11 @@ export const BRIDGE_CHANNEL_CLASS = {
   'permissions:open-settings': 'write',
 
   'projects:resolve': 'probe',
-  // `resolve` and `scan-directory` run git with 5 s timeouts per
-  // repository; `suggestions` reads the harness stores from disk.
-  'projects:scan-directory': 'probe',
-  'projects:suggestions': 'probe',
+  // scanProjectDirectory checks up to 200 children in batches of eight.
+  // At 5 s per Git probe that is 125 s before filesystem work. Suggestions
+  // also join folders eight at a time after reading the harness stores.
+  'projects:scan-directory': 'long',
+  'projects:suggestions': 'long',
 
   'pty:create': 'process',
   'pty:pause-sessions': 'process',

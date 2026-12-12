@@ -132,6 +132,40 @@ describe("preload's deadline", () => {
     expect(reports()).toEqual([]);
   });
 
+  it('waits for a slow Project scan across batches of Git probes', async () => {
+    const { bridge } = await loadPreload();
+    // A library of 200 directories at eight probes per batch can spend
+    // 125 s in Git alone. Suggestions can join as many folders too.
+    const scanMs = Math.ceil(200 / 8) * 5_000;
+    let finish!: () => void;
+    const scanned = new Promise<void>(resolve => {
+      finish = resolve;
+    });
+    const scan = { ok: true, candidates: [] };
+    const suggestions = {
+      ok: true,
+      suggestions: [],
+      stores: [],
+      readAt: Date.now(),
+    };
+    main({
+      'projects:scan-directory': () => scanned.then(() => scan),
+      'projects:suggestions': () => scanned.then(() => suggestions),
+    });
+    const results = Promise.allSettled([
+      bridge.projects.scanDirectory('/work'),
+      bridge.projects.suggestions(),
+    ]);
+    await vi.advanceTimersByTimeAsync(scanMs);
+    finish();
+    await expect(results).resolves.toEqual([
+      { status: 'fulfilled', value: scan },
+      { status: 'fulfilled', value: suggestions },
+    ]);
+    expect(reports()).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("rejects with main's own failure, which is not a timeout", async () => {
     const { bridge } = await loadPreload();
     const failure = new Error(
