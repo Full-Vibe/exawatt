@@ -28,8 +28,10 @@ vi.mock('electron', () => ({
 
 import {
   checkpointWorkspaceHarnessIdentities,
+  configureWorkspaceSaves,
   loadWorkspace,
   saveWorkspace,
+  recoverWorkspace,
 } from './workspace-store';
 import { hydrateGoalVisual, setGoalVisualStore } from './goal-visual-store';
 
@@ -302,5 +304,110 @@ describe('the migration cannot be interleaved with a save', () => {
       expect(hydrated?.state).toBe('ready');
       expect(hydrated?.dataUrl).toMatch(/^data:image\/jpeg;base64,/);
     }
+  });
+});
+
+describe('main owns the last handed-off workspace even after unmount', () => {
+  function layout(title: string) {
+    const tab = {
+      id: 't',
+      durableSessionId: 'd',
+      harness: 'codex',
+      cwd: '/a',
+      title,
+    };
+    return { v: 7, projects: [{ dir: '/a', tabs: [tab] }] };
+  }
+
+  it.each([true, false])(
+    'flushes the latest failed save on quit (identity changed: %s)',
+    async changed => {
+      vi.useFakeTimers();
+      const health = configureWorkspaceSaves({
+        record: vi.fn(),
+        onChange: vi.fn(),
+        onSaved: vi.fn(),
+      });
+      try {
+        // A directory at the store path makes the next save fail before
+        // replacement. Restore A without advancing the retry timer.
+        fs.mkdirSync(layoutFile());
+        await expect(saveWorkspace(layout('B'))).rejects.toThrow();
+        fs.rmdirSync(layoutFile());
+        fs.writeFileSync(layoutFile(), JSON.stringify(layout('A')));
+        expect(health.failure()).not.toBeNull();
+        expect(await loadWorkspace()).toEqual(layout('B'));
+        const live = new Map<string, string>();
+        if (changed) live.set('d', 'harness-new');
+        await checkpointWorkspaceHarnessIdentities(live);
+        const expected = layout('B');
+        if (changed)
+          Object.assign(expected.projects[0].tabs[0], {
+            harnessSessionId: 'harness-new',
+          });
+        expect(JSON.parse(fs.readFileSync(layoutFile(), 'utf8'))).toEqual(
+          expected
+        );
+        expect(health.failure()).toBeNull();
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        health.reset();
+        vi.useRealTimers();
+      }
+    }
+  );
+
+  it('a cancelled identity checkpoint cannot poison the next retry', async () => {
+    vi.useFakeTimers();
+    const health = configureWorkspaceSaves({
+      record: vi.fn(),
+      onChange: vi.fn(),
+      onSaved: vi.fn(),
+    });
+    try {
+      fs.mkdirSync(layoutFile());
+      await expect(saveWorkspace(layout('B'))).rejects.toThrow();
+      fs.rmdirSync(layoutFile());
+      fs.writeFileSync(layoutFile(), JSON.stringify(layout('A')));
+      const controller = new AbortController();
+      const saving = checkpointWorkspaceHarnessIdentities(
+        new Map([['d', 'cancelled']]),
+        controller.signal
+      );
+      controller.abort();
+      await expect(saving).rejects.toThrow();
+      expect(JSON.parse(fs.readFileSync(layoutFile(), 'utf8'))).toEqual(
+        layout('A')
+      );
+      expect(await loadWorkspace()).toEqual(layout('B'));
+      await checkpointWorkspaceHarnessIdentities(new Map());
+      expect(JSON.parse(fs.readFileSync(layoutFile(), 'utf8'))).toEqual(
+        layout('B')
+      );
+    } finally {
+      health.reset();
+      vi.useRealTimers();
+    }
+  });
+
+  it('can reopen and recover after a save discovers damage in an already hydrated workspace', async () => {
+    const health = configureWorkspaceSaves({
+      record: vi.fn(),
+      onChange: vi.fn(),
+      onSaved: vi.fn(),
+    });
+    fs.writeFileSync(layoutFile(), JSON.stringify(layout('A')));
+    expect(await loadWorkspace()).toEqual(layout('A'));
+    await saveWorkspace(layout('B'));
+    fs.writeFileSync(layoutFile(), '{broken');
+    await expect(saveWorkspace(layout('C'))).rejects.toThrow(/needs recovery/);
+    expect(health.failure()).not.toBeNull();
+    await expect(loadWorkspace()).rejects.toThrow(/needs recovery/);
+    await recoverWorkspace('restore');
+    health.reset();
+    expect(await loadWorkspace()).toEqual(layout('A'));
+    await saveWorkspace(layout('D'));
+    expect(await loadWorkspace()).toEqual(layout('D'));
+    expect(health.failure()).toBeNull();
   });
 });

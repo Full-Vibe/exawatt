@@ -152,12 +152,13 @@ export class WorkspaceStore {
     return bounded;
   }
 
-  private write(snapshot: unknown): Promise<void> {
+  private write(snapshot: unknown, signal?: AbortSignal): Promise<void> {
     return this.enqueue('save', link =>
       writeJsonFileAtomicAsync(this.file, snapshot, {
         keepLastGood: true,
         valid: validWorkspaceLayout,
         beforeRename: () => {
+          signal?.throwIfAborted();
           if (link.abandoned) throw new AbandonedWriteError();
         },
       })
@@ -177,12 +178,14 @@ export class WorkspaceStore {
    * `migrate` returns whether it changed `state` in place.
    */
   load(
-    migrate?: (state: unknown) => Promise<boolean>
+    migrate?: (state: unknown) => Promise<boolean>,
+    signal?: AbortSignal
   ): Promise<unknown | null> {
     return this.enqueue('load', async link => {
       const state = await readJsonDocumentAsync(
         this.file,
         () => {
+          signal?.throwIfAborted();
           if (link.abandoned) throw new AbandonedWriteError();
         },
         validWorkspaceLayout
@@ -193,6 +196,7 @@ export class WorkspaceStore {
           keepLastGood: true,
           valid: validWorkspaceLayout,
           beforeRename: () => {
+            signal?.throwIfAborted();
             if (link.abandoned) throw new AbandonedWriteError();
           },
         });
@@ -201,9 +205,9 @@ export class WorkspaceStore {
     });
   }
 
-  save(state: unknown): Promise<void> {
+  save(state: unknown, signal?: AbortSignal): Promise<void> {
     const snapshot: unknown = JSON.parse(JSON.stringify(state));
-    return this.write(snapshot);
+    return this.write(snapshot, signal);
   }
 
   /** Deliberate recovery is serialized with pending workspace checkpoints. */
@@ -227,7 +231,7 @@ export function workspaceSaveRetryDelayMs(attempts: number): number {
 }
 
 interface WorkspaceSaveHealthOptions {
-  save: (state: unknown) => Promise<void>;
+  save: (state: unknown, signal?: AbortSignal) => Promise<void>;
   record: DiagnosticRecorder;
   /** Called with every layout that reached disk, retries included. */
   onSaved: (state: unknown) => void;
@@ -258,9 +262,14 @@ export class WorkspaceSaveHealth {
     return this.streak ? { ...this.streak } : null;
   }
 
+  /** Remounts and main's checkpoints start from the newest unsaved layout. */
+  pendingLayout(): unknown | undefined {
+    return structuredClone(this.pending?.state);
+  }
+
   /** The caller's own save. Rejects as the store did; the retry is main's. */
-  async save(state: unknown): Promise<void> {
-    const error = await this.attempt(state);
+  async save(state: unknown, signal?: AbortSignal): Promise<void> {
+    const error = await this.attempt(state, signal);
     if (error) throw error.cause;
   }
 
@@ -283,15 +292,25 @@ export class WorkspaceSaveHealth {
     if (changed) this.options.onChange();
   }
 
-  private async attempt(state: unknown): Promise<{ cause: unknown } | null> {
+  private async attempt(
+    state: unknown,
+    signal?: AbortSignal
+  ): Promise<{ cause: unknown } | null> {
     // The newest layout wins: a retry of an older one is not worth making.
     this.cancelRetry();
+    const previous = signal ? this.pending : null;
     const pending = { state };
     this.pending = pending;
     try {
-      await this.options.save(state);
+      if (signal) await this.options.save(state, signal);
+      else await this.options.save(state);
     } catch (cause) {
-      if (this.pending === pending) this.failed(cause);
+      if (this.pending === pending) {
+        // A cancelled shutdown must not leave its identity changes queued
+        // for a later retry. The unsaved layout still needs its own retry.
+        if (signal?.aborted && previous) this.pending = previous;
+        this.failed(cause);
+      }
       return { cause };
     }
     if (this.pending === pending) {
@@ -437,21 +456,34 @@ export function mergeSessionRoadmapAssignments(
   return changed;
 }
 
-/** A quit without a renderer takes one turn for the read and rewrite.
- * A later layout save must never be overwritten with our earlier read. */
+/**
+ * Unowned renderer at shutdown. An unsaved layout wins even if no identity
+ * changed. Take the snapshot and enqueue its replacement without yielding,
+ * so a later renderer save cannot slip between them. Without a pending
+ * layout the read and rewrite share one serialized turn.
+ */
 export async function checkpointWorkspaceHarnessIdentities(
   live: ReadonlyMap<string, string>,
   signal?: AbortSignal
 ): Promise<void> {
   signal?.throwIfAborted();
-  await store().load(async state => {
-    signal?.throwIfAborted();
-    return mergeHarnessIdentities(state, live);
-  });
+  const pending = saveHealth?.pendingLayout();
+  if (saveHealth && pending !== undefined) {
+    mergeHarnessIdentities(pending, live);
+    return saveHealth.save(pending, signal);
+  }
+  if (live.size === 0 && !saveHealth?.failure()) return;
+  await store().load(
+    async state => mergeHarnessIdentities(state, live),
+    signal
+  );
 }
 
 /** Serialize a command's metadata checkpoint with pending layout replacements. */
 export async function checkpointWorkspaceSessionMetadata(): Promise<void> {
+  const pending = saveHealth?.pendingLayout();
+  // writeWorkspace folds in the latest metadata on this path too.
+  if (saveHealth && pending !== undefined) return saveHealth.save(pending);
   await store().load(async state =>
     mergeSessionRoadmapAssignments(state, sessionMetadata())
   );
@@ -478,6 +510,8 @@ function store(): WorkspaceStore {
  * again. Migrating rewrites the file immediately, so the cost is paid once.
  */
 export function loadWorkspace(): Promise<unknown | null> {
+  const pending = saveHealth?.pendingLayout();
+  if (pending !== undefined) return Promise.resolve(pending);
   return store().load(async state => {
     try {
       const { migrated, bytesReclaimed } =
@@ -513,12 +547,17 @@ export function configureWorkspaceSaves(
 }
 
 export function saveWorkspace(state: unknown): Promise<void> {
+  if (validWorkspaceLayout(state) !== true)
+    return Promise.reject(new Error('Invalid workspace layout.'));
   return saveHealth ? saveHealth.save(state) : writeWorkspace(state);
 }
 
-async function writeWorkspace(state: unknown): Promise<void> {
+async function writeWorkspace(
+  state: unknown,
+  signal?: AbortSignal
+): Promise<void> {
   mergeSessionRoadmapAssignments(state, sessionMetadata());
-  await store().save(state);
+  await store().save(state, signal);
   // The save path is the eviction owner: it is the only place that knows the
   // complete set of identity keys the layout still refers to.
   void goalVisualStore()
