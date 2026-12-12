@@ -5,6 +5,7 @@
  * the Navigation row, and "go to usage" returned nothing.
  */
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -55,6 +56,7 @@ import type { CommandPaletteLaunchConfiguration } from './command-palette-launch
 import {
   installBridgeDouble,
   ptySessionInfo,
+  unansweredBridgeCall,
   removeBridgeDouble,
 } from '@/test-support/desktop-bridge-double';
 
@@ -671,6 +673,36 @@ describe('⌘K relaunch recovery rows (ENG-016 D36/D47)', () => {
     ).toBe(false);
   });
 
+  it.each(['failed', 'unanswered'])(
+    'reports a %s target command after close and releases the palette',
+    async failure => {
+      selectStoppedAgent();
+      publishWorkspaceCommandAvailability(parked({ activeTabCanResume: true }));
+      if (failure === 'failed')
+        resumeTab.mockRejectedValueOnce(new Error('offline'));
+      else
+        resumeTab.mockImplementationOnce(unansweredBridgeCall('pty:create', 1));
+      renderWorkspacePalette();
+      await typeQuery('resume this agent');
+      vi.useFakeTimers();
+      try {
+        fireEvent.keyDown(paletteInput(), { key: 'Enter' });
+        await act(() => vi.advanceTimersByTimeAsync(1));
+        expect(
+          document.querySelector(`[data-command-failure="${failure}"]`)
+        ).not.toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(resumeTab).toHaveBeenCalledOnce();
+      expect(notifyPending).toHaveBeenLastCalledWith(false);
+      fireEvent.click(
+        document.querySelector('[data-operation-receipt-dismiss]')!
+      );
+      expect(document.querySelector('[data-command-failure]')).toBeNull();
+    }
+  );
+
   it('resumes the selected Agent through the same command its tab menu runs', async () => {
     selectStoppedAgent();
     publishWorkspaceCommandAvailability(
@@ -690,7 +722,7 @@ describe('⌘K relaunch recovery rows (ENG-016 D36/D47)', () => {
       await typeQuery('resume this agent');
 
       fireEvent.keyDown(paletteInput(), { key: 'Enter' });
-      await vi.advanceTimersByTimeAsync(100);
+      await act(() => vi.advanceTimersByTimeAsync(100));
       expect(resumeTab).toHaveBeenCalledExactlyOnceWith(stoppedAgent.id);
       expect(scopeRequests).toEqual([]);
     } finally {

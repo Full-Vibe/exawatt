@@ -7,11 +7,15 @@ import {
   useState,
   useEffect,
   useEffectEvent,
+  useLayoutEffect,
   useMemo,
   useCallback,
   useRef,
   type ReactNode,
 } from 'react';
+import { useLatestRequest } from '@/hooks/use-latest-request';
+import { readBridge, readRetry, reportFailure } from '@/lib/bridge';
+import { useCommandRunner } from './use-command-runner';
 import { useRouter } from 'next/navigation';
 import {
   CommandDialog,
@@ -298,12 +302,16 @@ export function CommandPalette({
   // the best group to the top, and a scroll position left over from an
   // earlier keystroke can hide the selected first row above the fold.
   const listRef = useRef<HTMLDivElement | null>(null);
-  // The row's action waits for the dialog to finish closing, so it runs with
-  // focus already restored. State, not a ref: every row's `onSelect` is
-  // built during render, and the first selection wins until the close lands.
+  const { runCommand, setFailure, notice } = useCommandRunner();
+  const reads = useLatestRequest();
+  const [sessionsFailed, setSessionsFailed] = useState(false);
+  const [closedFailed, setClosedFailed] = useState(false);
+  // A selection can only run after Radix restores focus. The deadline
+  // cancels a lost handoff, never guesses when a normal animation ends.
   const [pendingAction, setPendingAction] = useState<{
-    run: () => void;
+    run: () => unknown;
   } | null>(null);
+  const held = useRef<typeof pendingAction>(null);
   const searchAndRescroll = useCallback((value: string) => {
     setSearch(value);
     listRef.current?.scrollTo?.({ top: 0 });
@@ -386,12 +394,15 @@ export function CommandPalette({
     setRowValue('');
   }, [open]);
 
+  const releasePreview = useEffectEvent(() => {
+    if (previewOwned.current) {
+      previewOwned.current = false;
+      cancelPreview();
+    }
+  });
   useEffect(() => {
     if (!open) {
-      if (previewOwned.current) {
-        previewOwned.current = false;
-        cancelPreview();
-      }
+      releasePreview();
       setPaletteMode('commands');
       setThemeValue('');
       setCommittedThemeId('');
@@ -403,16 +414,13 @@ export function CommandPalette({
       setClosedSessions([]);
       setRegistryFailed(false);
     }
-  }, [cancelPreview, open]);
+  }, [open]);
 
-  useEffect(
-    () => () => {
-      if (previewOwned.current) cancelPreview();
-    },
-    [cancelPreview]
-  );
+  useEffect(() => () => releasePreview(), []);
 
   useEffect(() => {
+    setSessionsFailed(false);
+    setClosedFailed(false);
     if (!open) return;
     setOnWorkspaceRoute(window.location.pathname.startsWith('/workspace'));
     setOnSpatialRoute(window.location.pathname.startsWith('/fleet/spatial'));
@@ -424,34 +432,58 @@ export function CommandPalette({
     }
     const pty = window.electron?.pty;
     if (!pty) return;
-    let cancelled = false;
-    void (async () => {
+    const ticket = reads.begin();
+    const activeRetry = readRetry();
+    const closedRetry = readRetry();
+    const loadActive = async () => {
+      const workspace = window.electron?.workspace;
       const [list, layout] = await Promise.all([
-        pty.list(),
-        window.electron?.workspace?.load() ?? Promise.resolve(null),
+        readBridge('palette.sessions', () => pty.list()),
+        workspace ? readBridge('palette.layout', () => workspace.load()) : null,
       ]);
-      if (cancelled) return;
-      setSessions(buildSessionRows(list, layout));
-      setRecents(extractRecentProjects(layout));
-      const closed = (await pty.closedSessions?.()) ?? [];
-      if (!cancelled) setClosedSessions(closed.slice(0, 8));
-    })();
-    // durable Projects (S5) — needs an authed Supabase session; on failure the
-    // group falls back to local recents and shows a sign-in row (D8)
+      if (!ticket.current) return;
+      if (
+        list.status !== 'answered' ||
+        (layout && layout.status !== 'answered')
+      ) {
+        setSessionsFailed(true);
+        activeRetry.schedule(() => void loadActive());
+        return;
+      }
+      setSessionsFailed(false);
+      setSessions(buildSessionRows(list.value, layout?.value ?? null));
+      setRecents(extractRecentProjects(layout?.value ?? null));
+    };
+    const loadClosed = async () => {
+      if (!pty.closedSessions) return;
+      const closed = await readBridge('palette.closedSessions', () =>
+        pty.closedSessions()
+      );
+      if (!ticket.current) return;
+      setClosedFailed(closed.status !== 'answered');
+      if (closed.status === 'answered')
+        setClosedSessions(closed.value.slice(0, 8));
+      else closedRetry.schedule(() => void loadClosed());
+    };
+    void loadActive();
+    void loadClosed();
+    // Durable Projects may be unavailable independently of the local list.
     void listProjects()
       .then(p => {
-        if (!cancelled) setProjects(p);
+        if (ticket.current) setProjects(p);
       })
       .catch(() => {
-        if (!cancelled) setRegistryFailed(true);
+        if (ticket.current) setRegistryFailed(true);
       });
     return () => {
-      cancelled = true;
+      reads.invalidate();
+      activeRetry.reset();
+      closedRetry.reset();
     };
-  }, [open, inDemoTenant]);
+  }, [open, inDemoTenant, reads]);
 
   const handleSelect = useCallback(
-    (callback: () => void) => {
+    (callback: () => unknown) => {
       setPendingAction(current => current ?? { run: callback });
       onActionPendingChange?.(true);
       onOpenChange(false);
@@ -459,12 +491,35 @@ export function CommandPalette({
     [onOpenChange, onActionPendingChange]
   );
   const finishSelection = useCallback(() => {
+    if (!pendingAction || held.current !== pendingAction) return;
+    held.current = null;
     setPendingAction(null);
     onActionPendingChange?.(false);
-    pendingAction?.run();
-  }, [onActionPendingChange, pendingAction]);
+    runCommand('palette.execute', pendingAction.run);
+  }, [onActionPendingChange, pendingAction, runCommand]);
   const releaseHandoff = useEffectEvent(() => onActionPendingChange?.(false));
-  useEffect(() => () => releaseHandoff(), []);
+  useLayoutEffect(() => {
+    held.current = pendingAction;
+  }, [pendingAction]);
+  useEffect(() => {
+    if (!pendingAction) return;
+    const deadline = setTimeout(() => {
+      if (held.current !== pendingAction) return;
+      held.current = null;
+      setPendingAction(null);
+      releaseHandoff();
+      reportFailure('palette.handoff');
+      setFailure('handoff');
+    }, 5_000);
+    return () => clearTimeout(deadline);
+  }, [pendingAction, setFailure]);
+  useEffect(
+    () => () => {
+      held.current = null;
+      releaseHandoff();
+    },
+    []
+  );
   const workspaceRows = useMemo(
     () =>
       tenancy?.hydrated
@@ -1582,76 +1637,91 @@ export function CommandPalette({
     // (Sessions arriving) is exactly when the target may have moved.
   }, [open, paletteMode, search, rowValue, renderedGroups]);
 
+  const issue = sessionsFailed ? 'sessions' : closedFailed ? 'closed' : null;
   return (
-    <CommandDialog
-      open={open}
-      onOpenChange={handlePaletteOpenChange}
-      onAfterClose={finishSelection}
-      commandValue={paletteMode === 'themes' ? themeValue : rowValue}
-      onCommandValueChange={
-        paletteMode === 'themes' ? previewTheme : setRowValue
-      }
-      // structural ranking bands (ENG-016) — commands mode only; the theme
-      // picker keeps cmdk's default scoring over its plain values
-      commandFilter={paletteMode === 'themes' ? undefined : paletteFilter}
-      commandTitle={paletteMode === 'themes' ? 'Change theme' : undefined}
-      commandDescription={
-        paletteMode === 'themes'
-          ? 'Preview and apply an application theme.'
-          : undefined
-      }
-    >
-      {paletteMode === 'themes' ? (
-        <ThemePickerCommand
-          search={search}
-          currentThemeId={committedThemeId}
-          busy={themeSaving}
-          error={themeError}
-          onSearchChange={searchAndRescroll}
-          onSelect={themeId => void commitTheme(themeId)}
-        />
-      ) : (
-        <div
-          className="contents"
-          // The operator moving the cursor, by key or by pointer, ends the
-          // opening-highlight rule for this open.
-          onKeyDown={event => {
-            if (
-              event.key === 'ArrowDown' ||
-              event.key === 'ArrowUp' ||
-              event.key === 'Home' ||
-              event.key === 'End' ||
-              event.key === 'PageDown' ||
-              event.key === 'PageUp' ||
-              (event.ctrlKey && ['n', 'p', 'j', 'k'].includes(event.key))
-            ) {
-              userNavigated.current = true;
-            }
-          }}
-          onPointerMove={event => {
-            if ((event.target as Element).closest('[cmdk-item]')) {
-              userNavigated.current = true;
-            }
-          }}
-        >
-          <CommandInput
-            placeholder="Type a command or search..."
-            value={search}
-            onValueChange={searchAndRescroll}
+    <>
+      {notice}
+      <CommandDialog
+        open={open}
+        onOpenChange={handlePaletteOpenChange}
+        onAfterClose={finishSelection}
+        commandValue={paletteMode === 'themes' ? themeValue : rowValue}
+        onCommandValueChange={
+          paletteMode === 'themes' ? previewTheme : setRowValue
+        }
+        // structural ranking bands (ENG-016) — commands mode only; the theme
+        // picker keeps cmdk's default scoring over its plain values
+        commandFilter={paletteMode === 'themes' ? undefined : paletteFilter}
+        commandTitle={paletteMode === 'themes' ? 'Change theme' : undefined}
+        commandDescription={
+          paletteMode === 'themes'
+            ? 'Preview and apply an application theme.'
+            : undefined
+        }
+      >
+        {paletteMode === 'themes' ? (
+          <ThemePickerCommand
+            search={search}
+            currentThemeId={committedThemeId}
+            busy={themeSaving}
+            error={themeError}
+            onSearchChange={searchAndRescroll}
+            onSelect={themeId => void commitTheme(themeId)}
           />
-          <CommandList ref={listRef}>
-            <CommandEmpty>No results found.</CommandEmpty>
-            {renderedGroups.map((group, index) => (
-              <Fragment key={group.id}>
-                {groupNodes[group.id]}
-                {index < renderedGroups.length - 1 ? (
-                  <CommandSeparator />
-                ) : null}
-              </Fragment>
-            ))}
-          </CommandList>
-        </div>
-      )}
-    </CommandDialog>
+        ) : (
+          <div
+            className="contents"
+            // The operator moving the cursor, by key or by pointer, ends the
+            // opening-highlight rule for this open.
+            onKeyDown={event => {
+              if (
+                event.key === 'ArrowDown' ||
+                event.key === 'ArrowUp' ||
+                event.key === 'Home' ||
+                event.key === 'End' ||
+                event.key === 'PageDown' ||
+                event.key === 'PageUp' ||
+                (event.ctrlKey && ['n', 'p', 'j', 'k'].includes(event.key))
+              ) {
+                userNavigated.current = true;
+              }
+            }}
+            onPointerMove={event => {
+              if ((event.target as Element).closest('[cmdk-item]')) {
+                userNavigated.current = true;
+              }
+            }}
+          >
+            <CommandInput
+              placeholder="Type a command or search..."
+              value={search}
+              onValueChange={searchAndRescroll}
+            />
+            {issue && (
+              <p
+                role="status"
+                data-palette-read-error={issue}
+                className="px-3 py-2 text-chrome-label text-muted-foreground"
+              >
+                {sessionsFailed
+                  ? 'Retrying Sessions and recent Projects…'
+                  : 'Retrying recently closed Sessions…'}
+              </p>
+            )}
+            <CommandList ref={listRef}>
+              {!issue && <CommandEmpty>No results found.</CommandEmpty>}
+              {renderedGroups.map((group, index) => (
+                <Fragment key={group.id}>
+                  {groupNodes[group.id]}
+                  {index < renderedGroups.length - 1 ? (
+                    <CommandSeparator />
+                  ) : null}
+                </Fragment>
+              ))}
+            </CommandList>
+          </div>
+        )}
+      </CommandDialog>
+    </>
   );
 }

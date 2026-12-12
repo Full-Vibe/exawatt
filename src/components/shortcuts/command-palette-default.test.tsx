@@ -208,6 +208,68 @@ const groupOf = (row: HTMLElement) =>
     ?.textContent ?? null;
 
 describe('⌘K opening highlight', () => {
+  it.each(['list', 'load', 'closedSessions'] as const)(
+    'reports an unavailable %s and retries without reopening',
+    async method => {
+      vi.useFakeTimers();
+      try {
+        sessions = [LIVE_SESSION];
+        const read =
+          method === 'load'
+            ? vi.mocked(window.electron!.workspace.load)
+            : vi.mocked(window.electron!.pty[method]);
+        read.mockRejectedValueOnce(new Error('offline'));
+        renderPalette();
+        await act(async () => {});
+        expect(
+          document.querySelector('[data-palette-read-error]')
+        ).not.toBeNull();
+        await act(() => vi.advanceTimersByTimeAsync(5_000));
+        expect(read).toHaveBeenCalledTimes(2);
+        expect(document.querySelector('[data-palette-read-error]')).toBeNull();
+        expect(
+          document.querySelector('[data-palette-group="sessions"]')
+        ).not.toBeNull();
+      } finally {
+        cleanup();
+        await act(() => vi.advanceTimersByTimeAsync(0));
+        vi.useRealTimers();
+      }
+    }
+  );
+
+  it('releases a lost close handoff and ignores a late callback', async () => {
+    const pending = vi.fn();
+    const palette = (open: boolean) => (
+      <TooltipProvider>
+        <CommandPalette
+          open={open}
+          onOpenChange={() => {}}
+          onOpenHelpModal={() => {}}
+          onActionPendingChange={pending}
+        />
+      </TooltipProvider>
+    );
+    const view = render(palette(true));
+    const row = await openingHighlight();
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(row);
+      expect(pending).toHaveBeenLastCalledWith(true);
+      await act(() => vi.advanceTimersByTimeAsync(5_000));
+      expect(pending).toHaveBeenLastCalledWith(false);
+      expect(
+        document.querySelector('[data-command-failure="handoff"]')
+      ).not.toBeNull();
+      pending.mockClear();
+      view.rerender(palette(false));
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(pending).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('offers restore-only reopening for unsupported closed Sessions', async () => {
     const originalPath = window.location.pathname;
     window.history.replaceState(null, '', '/workspace');

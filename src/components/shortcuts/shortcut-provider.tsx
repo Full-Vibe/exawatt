@@ -21,6 +21,8 @@ import {
   loadShortcutOverrides,
   saveShortcutOverrides,
 } from '@/lib/shortcuts/preference-source';
+import { readBridge } from '@/lib/bridge';
+import { useCommandRunner } from './use-command-runner';
 import { CommandPalette } from './command-palette';
 import { ShortcutHelpModal } from './shortcut-help-modal';
 import { ChordIndicator } from './chord-indicator';
@@ -238,6 +240,7 @@ export function ShortcutProvider({ children }: ShortcutProviderProps) {
   } = useCommandNavigation();
 
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const { runCommand, notice } = useCommandRunner();
   const paletteActionPending = useRef(false);
   const openCommandPalette = useCallback(() => {
     if (!paletteActionPending.current) setCommandPaletteOpen(true);
@@ -300,58 +303,59 @@ export function ShortcutProvider({ children }: ShortcutProviderProps) {
     const shortcuts: Shortcut[] = registrableShortcuts(capabilities).map(
       def => ({
         ...def,
-        action: () => {
-          // go-chords navigate to their manifest surface — one source of truth
-          // for names and targets (ENG-016 D8)
-          const surface = surfaceForShortcut(def.id);
-          if (surface) {
-            if (surface.tier === 'spine') {
-              activateCommandAltitude(surface.id as CommandAltitude);
-            } else {
-              navigateCommandSurface(resolveSurfaceHref(surface));
+        action: () =>
+          runCommand('shortcut.execute', () => {
+            // go-chords navigate to their manifest surface — one source of truth
+            // for names and targets (ENG-016 D8)
+            const surface = surfaceForShortcut(def.id);
+            if (surface) {
+              if (surface.tier === 'spine') {
+                activateCommandAltitude(surface.id as CommandAltitude);
+              } else {
+                navigateCommandSurface(resolveSurfaceHref(surface));
+              }
+              return;
             }
-            return;
-          }
-          switch (def.id) {
-            case 'history-back':
-              navigateBack();
-              break;
-            case 'history-forward':
-              navigateForward();
-              break;
-            case 'command-terminal':
-              activateCommandAltitude('terminal');
-              break;
-            case 'command-sessions':
-              activateCommandAltitude('sessions');
-              break;
-            case 'command-spatial':
-              activateCommandAltitude('spatial');
-              break;
-            case 'command-palette':
-              openCommandPalette();
-              break;
-            // ⌘, is registered natively in the packaged app, so the main
-            // process usually gets there first; this keeps the verb live in the
-            // browser, where there is no menu bar to catch it.
-            case 'open-settings':
-              navigateCommandSurface('/settings');
-              break;
-            case 'quick-feedback':
-              requestQuickFeedback();
-              break;
-            // The open dialog owns its Return (BUG-049). The target is whichever
-            // dialog declared a primary action most recently, so one verb serves
-            // every dialog and none of them holds its own keydown handler.
-            case 'dialog-primary-action':
-              runTopDialogPrimaryAction();
-              break;
-            case 'help-modal':
-            case 'help-modal-slash':
-              setHelpModalOpen(true);
-              break;
-          }
-        },
+            switch (def.id) {
+              case 'history-back':
+                navigateBack();
+                break;
+              case 'history-forward':
+                navigateForward();
+                break;
+              case 'command-terminal':
+                activateCommandAltitude('terminal');
+                break;
+              case 'command-sessions':
+                activateCommandAltitude('sessions');
+                break;
+              case 'command-spatial':
+                activateCommandAltitude('spatial');
+                break;
+              case 'command-palette':
+                openCommandPalette();
+                break;
+              // ⌘, is registered natively in the packaged app, so the main
+              // process usually gets there first; this keeps the verb live in the
+              // browser, where there is no menu bar to catch it.
+              case 'open-settings':
+                navigateCommandSurface('/settings');
+                break;
+              case 'quick-feedback':
+                requestQuickFeedback();
+                break;
+              // The open dialog owns its Return (BUG-049). The target is whichever
+              // dialog declared a primary action most recently, so one verb serves
+              // every dialog and none of them holds its own keydown handler.
+              case 'dialog-primary-action':
+                runTopDialogPrimaryAction();
+                break;
+              case 'help-modal':
+              case 'help-modal-slash':
+                setHelpModalOpen(true);
+                break;
+            }
+          }),
       })
     );
 
@@ -366,6 +370,7 @@ export function ShortcutProvider({ children }: ShortcutProviderProps) {
     navigateForward,
     navigateCommandSurface,
     openCommandPalette,
+    runCommand,
     router,
   ]);
 
@@ -381,7 +386,7 @@ export function ShortcutProvider({ children }: ShortcutProviderProps) {
     };
     const dispatch = (event: string) =>
       window.dispatchEvent(new CustomEvent(event));
-    return window.electron?.menu?.onCommand(command => {
+    const execute = (command: string) => {
       // The one tenant gate (ENG-027): live-workspace verbs are inert while
       // a non-personal Workspace is on screen. Navigation verbs stay live.
       if (!personalTenantActive && LIVE_WORKSPACE_MENU_COMMANDS.has(command)) {
@@ -573,13 +578,17 @@ export function ShortcutProvider({ children }: ShortcutProviderProps) {
           }
           break;
       }
-    });
+    };
+    return window.electron?.menu?.onCommand(command =>
+      runCommand('menu.execute', () => execute(command))
+    );
   }, [
     activateCommandAltitude,
     navigateBack,
     navigateForward,
     navigateCommandSurface,
     openCommandPalette,
+    runCommand,
     onWorkspaceRoute,
     onSpatialRoute,
     personalTenantActive,
@@ -603,7 +612,7 @@ export function ShortcutProvider({ children }: ShortcutProviderProps) {
       // before the defaults register, everything is empty — don't blank the
       // menus during that window
       if (Object.values(map).every(v => v === '')) return;
-      void api(map);
+      void readBridge('menu.accelerators', () => api(map));
     };
     sync();
     return shortcutRegistry.subscribe(sync);
@@ -627,7 +636,7 @@ export function ShortcutProvider({ children }: ShortcutProviderProps) {
         : onWorkspaceRoute || (command === 'jump-attention' && onSpatialRoute);
       availability[command] = scope && (commands[key]?.available ?? false);
     }
-    void api(availability);
+    void readBridge('menu.availability', () => api(availability));
   }, [
     onWorkspaceRoute,
     onSpatialRoute,
@@ -721,6 +730,7 @@ export function ShortcutProvider({ children }: ShortcutProviderProps) {
   return (
     <ShortcutContext.Provider value={value}>
       {children}
+      {notice}
       {/* Only render shortcuts UI after initialized */}
       {initialized && (
         <>
