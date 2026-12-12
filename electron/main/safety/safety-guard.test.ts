@@ -41,11 +41,20 @@ function guardWith(
     now: () => clock.at,
   });
   /** A hook the harness is still waiting on, unless the test says it closed. */
-  const guard = (
+  const guard = async (
     sessionId: string,
     payload: unknown,
-    hook: HarnessGuardHook = { waiting: () => true }
-  ) => judge(sessionId, payload, hook);
+    hook: Pick<HarnessGuardHook, 'waiting'> = { waiting: () => true }
+  ) => {
+    const reports: Array<(sent: boolean) => void> = [];
+    const decision = await judge(sessionId, payload, {
+      ...hook,
+      onDispatch: report => reports.push(report),
+    });
+    const sent = hook.waiting();
+    for (const report of reports) report(sent);
+    return sent ? decision : null;
+  };
   return { guard, recorded, run: runner, clock };
 }
 
@@ -142,7 +151,8 @@ describe('createSafetyGuard — a hook that closed before the answer (BUG-364)',
       async (tool, args) => {
         // Main was slow: the hook's own timeout passes while this runs.
         clock.at = 6_200;
-        if (tool === 'pgrep') return { stdout: '42\n', stderr: '', exitCode: 0 };
+        if (tool === 'pgrep')
+          return { stdout: '42\n', stderr: '', exitCode: 0 };
         if (args.join(' ').endsWith('comm=')) {
           return { stdout: `   42     1 ${HELPER}`, stderr: '', exitCode: 0 };
         }
@@ -173,7 +183,10 @@ describe('createSafetyGuard — a hook that closed before the answer (BUG-364)',
     expect(recorded).toEqual([
       [
         'safety.undecided',
-        expect.objectContaining({ outcome: 'unanswered', concluded: 'allowed' }),
+        expect.objectContaining({
+          outcome: 'unanswered',
+          concluded: 'allowed',
+        }),
       ],
     ]);
   });
@@ -208,7 +221,10 @@ describe('createSafetyGuard — a hook that closed before the answer (BUG-364)',
     });
 
     await expect(
-      guard('pty-3', bash('pkill -f Slack'), { waiting: () => true })
+      guard('pty-3', bash('pkill -f Slack'), {
+        waiting: () => true,
+        onDispatch: () => {},
+      })
     ).rejects.toThrow('settings exploded');
 
     expect(recorded).toEqual([

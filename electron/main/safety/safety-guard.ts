@@ -168,17 +168,6 @@ export function createSafetyGuard(deps: {
       };
     }
     const concluded = verdict.refusal ? 'refused' : 'allowed';
-    // Asked last, after every await: this is the moment the answer is
-    // written, and only an answer the harness still waits for is applied.
-    const applied = hook.waiting();
-    for (const { cause } of verdict.undecided) {
-      deps.record('safety.undecided', {
-        control: 'processKillGuard',
-        session: sessionId,
-        cause,
-        outcome: applied ? concluded : 'unanswered',
-      });
-    }
     const decision = verdict.refusal
       ? {
           hookSpecificOutput: {
@@ -188,22 +177,32 @@ export function createSafetyGuard(deps: {
           },
         }
       : null;
-    if (!applied) {
-      deps.record('safety.undecided', {
+    hook.onDispatch(applied => {
+      for (const { cause } of verdict.undecided) {
+        deps.record('safety.undecided', {
+          control: 'processKillGuard',
+          session: sessionId,
+          cause,
+          outcome: applied ? concluded : 'unanswered',
+        });
+      }
+      if (!applied) {
+        deps.record('safety.undecided', {
+          control: 'processKillGuard',
+          session: sessionId,
+          cause: 'the hook closed or timed out before Exawatt answered',
+          outcome: 'unanswered',
+          concluded,
+          waitedMs: Math.max(0, now() - startedAt),
+        });
+        return;
+      }
+      if (!verdict.refusal) return;
+      deps.record('safety.denied', {
         control: 'processKillGuard',
         session: sessionId,
-        cause: 'the hook closed or timed out before Exawatt answered',
-        outcome: 'unanswered',
-        concluded,
-        waitedMs: Math.max(0, now() - startedAt),
+        reason: verdict.refusal,
       });
-      return null;
-    }
-    if (!verdict.refusal) return null;
-    deps.record('safety.denied', {
-      control: 'processKillGuard',
-      session: sessionId,
-      reason: verdict.refusal,
     });
     return decision;
   };

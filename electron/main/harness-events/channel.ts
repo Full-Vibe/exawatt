@@ -53,12 +53,14 @@ export type HarnessGuard = (
 /**
  * The hook request a guard is answering. The harness gives a guard hook a
  * few seconds and then runs the command without an answer, so a decision
- * reached after that was never applied: the guard asks before it records one
- * as applied (BUG-364).
+ * reached after that was never applied. Only the channel knows which answer
+ * it actually dispatched (BUG-364).
  */
 export interface HarnessGuardHook {
   /** False once the request closed or the harness deadline passed. */
   waiting(): boolean;
+  /** Audit the decision only after the channel has committed its response. */
+  onDispatch(report: (sent: boolean) => void): void;
 }
 
 /** The path a safety-control hook posts to; every other path is an event. */
@@ -239,13 +241,15 @@ export class HarnessEventChannel extends EventEmitter {
     // here would take down the main process over a hook delivery.
     let answered = false;
     const done = (status: number, body: Record<string, unknown> = {}) => {
-      if (answered || response.writableEnded) return;
+      if (answered || response.writableEnded || response.destroyed)
+        return false;
       answered = true;
       try {
         response.writeHead(status, { 'content-type': 'application/json' });
         response.end(JSON.stringify(body));
+        return true;
       } catch {
-        // The client hung up mid-answer. Nothing to do and nothing broken.
+        return false;
       }
     };
     if (
@@ -298,7 +302,11 @@ export class HarnessEventChannel extends EventEmitter {
       response.once('close', () => {
         if (!response.writableFinished) hookClosed = true;
       });
+      let report: ((sent: boolean) => void) | undefined;
       const hook: HarnessGuardHook = {
+        onDispatch: listener => {
+          report = listener;
+        },
         waiting: () =>
           !hookClosed &&
           !answered &&
@@ -314,8 +322,16 @@ export class HarnessEventChannel extends EventEmitter {
         } catch {
           return done(200);
         }
-        guard(sessionId, payload, hook).then(
-          decision => done(200, hook.waiting() ? (decision ?? {}) : {}),
+        void guard(sessionId, payload, hook).then(
+          decision => {
+            const waiting = hook.waiting();
+            const sent = done(200, waiting ? (decision ?? {}) : {});
+            try {
+              report?.(waiting && sent);
+            } catch {
+              // An audit sink failure cannot change a dispatched answer.
+            }
+          },
           () => done(200)
         );
       });

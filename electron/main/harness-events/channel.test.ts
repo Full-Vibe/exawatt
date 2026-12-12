@@ -1,6 +1,7 @@
 import { networkInterfaces } from 'os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HarnessEventChannel, GUARD_TIMEOUT_SECONDS } from './channel';
+import { createSafetyGuard } from '../safety/safety-guard';
 import { claudeHookEvent } from './claude-hooks';
 import type { HarnessEvent } from './delegation-state';
 
@@ -114,6 +115,51 @@ describe('HarnessEventChannel', () => {
     expect((await guardPost('{}')).body).toEqual({});
     // And a stranger's token decides nothing.
     expect((await guardPost('{}', 'wrong')).status).toBe(404);
+  });
+
+  it('audits the answer dispatched when the deadline crosses after judgment', async () => {
+    let now = 100;
+    const target = new HarnessEventChannel({ now: () => now });
+    channel = target;
+    expect(await target.start()).toBe(true);
+    const registration = target.register('pty-1', claudeHookEvent)!;
+    const record = vi.fn();
+    const judge = createSafetyGuard({
+      controls: () => ({ processKillGuard: true }),
+      protectedPids: () => new Set([4242]),
+      sessionRootPid: () => null,
+      run: async () => {
+        throw new Error('listing unavailable');
+      },
+      record,
+      now: () => now,
+    });
+    let decided = false;
+    target.setGuard(async (id, payload, hook) => {
+      const verdict = await judge(id, payload, hook);
+      decided = verdict !== null;
+      now += GUARD_TIMEOUT_SECONDS * 1000;
+      return verdict;
+    });
+    const response = await fetch(
+      `http://127.0.0.1:${registration.port}/guard`,
+      {
+        method: 'POST',
+        headers: { 'x-exawatt-token': registration.token },
+        body: JSON.stringify({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'Bash',
+          tool_input: { command: 'pkill -f Slack' },
+        }),
+      }
+    );
+    expect(await response.json()).toEqual({});
+    expect(decided).toBe(true);
+    expect(record).not.toHaveBeenCalledWith('safety.denied', expect.anything());
+    expect(record).toHaveBeenCalledWith(
+      'safety.undecided',
+      expect.objectContaining({ outcome: 'unanswered', concluded: 'refused' })
+    );
   });
 
   it('expires the verdict even before a delayed close callback', async () => {
