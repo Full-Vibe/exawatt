@@ -1,6 +1,6 @@
 import { networkInterfaces } from 'os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { HarnessEventChannel } from './channel';
+import { HarnessEventChannel, GUARD_TIMEOUT_SECONDS } from './channel';
 import { claudeHookEvent } from './claude-hooks';
 import type { HarnessEvent } from './delegation-state';
 
@@ -114,6 +114,31 @@ describe('HarnessEventChannel', () => {
     expect((await guardPost('{}')).body).toEqual({});
     // And a stranger's token decides nothing.
     expect((await guardPost('{}', 'wrong')).status).toBe(404);
+  });
+
+  it('expires the verdict even before a delayed close callback', async () => {
+    let now = 100;
+    const target = new HarnessEventChannel({ now: () => now });
+    channel = target;
+    expect(await target.start()).toBe(true);
+    const registration = target.register('pty-1', claudeHookEvent)!;
+    const waiting: boolean[] = [];
+    target.setGuard(async (_id, _payload, hook) => {
+      waiting.push(hook.waiting());
+      now += GUARD_TIMEOUT_SECONDS * 1000;
+      waiting.push(hook.waiting());
+      return { decision: 'deny' };
+    });
+    const response = await fetch(
+      `http://127.0.0.1:${registration.port}/guard`,
+      {
+        method: 'POST',
+        headers: { 'x-exawatt-token': registration.token },
+        body: '{}',
+      }
+    );
+    expect(await response.json()).toEqual({});
+    expect(waiting).toEqual([true, false]);
   });
 
   it('tells the guard when the hook request closed before it answered (BUG-364)', async () => {

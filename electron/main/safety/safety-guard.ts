@@ -192,12 +192,12 @@ export function createSafetyGuard(deps: {
       deps.record('safety.undecided', {
         control: 'processKillGuard',
         session: sessionId,
-        cause: 'the hook closed before Exawatt answered, so the command ran unchecked',
+        cause: 'the hook closed or timed out before Exawatt answered',
         outcome: 'unanswered',
         concluded,
         waitedMs: Math.max(0, now() - startedAt),
       });
-      return decision;
+      return null;
     }
     if (!verdict.refusal) return null;
     deps.record('safety.denied', {

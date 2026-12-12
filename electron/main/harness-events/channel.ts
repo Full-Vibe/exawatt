@@ -57,12 +57,14 @@ export type HarnessGuard = (
  * as applied (BUG-364).
  */
 export interface HarnessGuardHook {
-  /** False once the request closed before any answer was written. */
+  /** False once the request closed or the harness deadline passed. */
   waiting(): boolean;
 }
 
 /** The path a safety-control hook posts to; every other path is an event. */
 export const GUARD_PATH = '/guard';
+/** One budget for the harness configuration and the channel's own clock. */
+export const GUARD_TIMEOUT_SECONDS = 5;
 
 /**
  * ENG-029 C4: the agent-to-agent bus is this channel's second consumer. An
@@ -289,12 +291,19 @@ export class HarnessEventChannel extends EventEmitter {
       // A decision, not an event: answered once the guard has judged, and
       // never emitted. Anything that goes wrong answers `{}`, which the
       // harness reads as "no decision" and proceeds with.
+      // A stalled event loop can run the verdict before the socket's close
+      // callback. Start the budget at the request, before body parsing.
+      const deadline = this.now() + GUARD_TIMEOUT_SECONDS * 1000;
       let hookClosed = false;
       response.once('close', () => {
         if (!response.writableFinished) hookClosed = true;
       });
       const hook: HarnessGuardHook = {
-        waiting: () => !hookClosed && !answered && !response.destroyed,
+        waiting: () =>
+          !hookClosed &&
+          !answered &&
+          !response.destroyed &&
+          this.now() < deadline,
       };
       request.on('end', () => {
         const guard = this.guard;
@@ -306,7 +315,7 @@ export class HarnessEventChannel extends EventEmitter {
           return done(200);
         }
         guard(sessionId, payload, hook).then(
-          decision => done(200, decision ?? {}),
+          decision => done(200, hook.waiting() ? (decision ?? {}) : {}),
           () => done(200)
         );
       });

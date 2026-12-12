@@ -26,15 +26,11 @@ import {
   type AgentPermissionMode,
   type SafetyControlSettings,
 } from '@exawatt/core';
-import { GUARD_PATH } from './channel';
+import { GUARD_PATH, GUARD_TIMEOUT_SECONDS } from './channel';
 
 /** Kept low on purpose: every hook runs INSIDE the harness turn, so this is
  *  the operator's latency, not ours. A dead listener fails open. */
 const HOOK_TIMEOUT_SECONDS = 2;
-
-/** A safety-control hook dry-runs process listings before it answers, so it
- *  gets longer than an event post; a slow or dead answer still fails open. */
-const GUARD_TIMEOUT_SECONDS = 5;
 
 /**
  * The tool whose whole purpose is to stop and ask the operator. Subscribing
