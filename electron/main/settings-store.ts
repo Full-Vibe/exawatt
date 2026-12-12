@@ -5,11 +5,14 @@ import {
   applyPresentationUpdate,
 } from '@exawatt/core/desktop-bridge';
 import {
+  keepSupersededCopy,
   readJsonFile,
-  writeJsonFileAtomic,
+  updateJsonFileAtomic,
   reportJsonStoreReadFailure,
+  recordStoreDiagnostic,
 } from './atomic-json-file';
 import * as path from 'path';
+import { isDeepStrictEqual } from 'node:util';
 import {
   THEME_BOOTSTRAP_REGISTRY,
   type ThemeBootstrapId,
@@ -19,7 +22,6 @@ import {
   deleteLaunchConfiguration as deleteConfiguration,
   emptyLaunchConfigurationPool,
   parseLaunchConfigurationPool,
-  isStoredLaunchConfigurationPool,
   recordLaunchConfigurationSuccess as recordConfigurationSuccess,
   renameLaunchConfiguration as renameConfiguration,
   saveNamedLaunchConfiguration as saveNamedConfiguration,
@@ -43,23 +45,32 @@ import type {
   AppearancePreferencesV1,
   AppearanceSelectionV1,
   ExawattSettings as WireSettings,
+  SettingsRead as WireSettingsRead,
   TerminalFontSettings,
 } from '@exawatt/core/desktop-bridge';
 
 /**
- * User settings (ENG-015 S3): a plain JSON file in userData — the escape
+ * User settings (ENG-015 S3): a plain JSON file in userData, the escape
  * hatch for personal taste the DEFAULTS deliberately don't encode (the
  * genericize rule: defaults are platform-native; YOUR terminal font goes
- * here). No settings UI yet; the file is the interface:
+ * here).
  *
  *   <userData>/settings.json
  *   { "terminal": { "fontFamily": "\"MesloLGS For Powerline\", Menlo, monospace",
  *                   "fontSize": 14, "lineHeight": 1.0,
  *                   "letterSpacing": -1, "fontStrokeWidth": 0.15 } }
  *
- * Terminal settings still use the file directly; launch preferences are
- * written through validated IPC. Renderers fetch via settings:get on mount and
- * after window refocus, tolerant of a missing/invalid file.
+ * The terminal font is edited in the file; everything else is written
+ * through validated IPC.
+ *
+ * How the file is read (BUG-359). Only a file that is not a JSON object is
+ * damaged: it is set aside and writes wait on the operator's recovery
+ * choice. Inside a readable file every field stands alone. A value this
+ * build cannot use (out of range, or written by a newer build) falls back
+ * for this run and stays in the file: a write changes the record it sets and
+ * carries every other key, known or not, exactly as stored, so an older and
+ * a newer build can share one profile. A file that cannot be read at all is
+ * `unreadable`, never "no settings".
  */
 
 /** What the store holds: the wire document, with theme ids narrowed to the
@@ -267,7 +278,7 @@ export function isPersistableAppearancePreferences(
 
 /**
  * One parser per persisted field, and nothing else decides what the file
- * holds (BUG-142). `parseSettings` and `writeSettings` both derive from this
+ * holds (BUG-142). `parseSettings` and `updateSettings` both derive from this
  * table, and the mapped type requires an entry for EVERY key of
  * `StoredSettings`: a field added to the interface without a parser here is
  * a compile error, not a silently write-only setting. That is the class
@@ -358,9 +369,11 @@ const SETTINGS_SCHEMA: {
     if (leadIsChoice) parsed.usageAlertLeadMinutes = lead as number | null;
     return parsed;
   },
-  // Only an explicit boolean is a choice. A missing or malformed hosted-feature
-  // key stays absent so `?.hosted !== false` resolves it to the disclosed
-  // default instead of silently opting the operator out.
+  // Only an explicit boolean is a choice. A missing hosted-feature key stays
+  // absent so `?.hosted !== false` resolves it to the disclosed default
+  // instead of silently opting the operator out. A key that is present and
+  // not a boolean is a choice this build cannot read: `settingsFrom` turns
+  // that switch off for the run.
   power: raw => {
     const policy =
       raw && typeof raw === 'object'
@@ -569,129 +582,12 @@ export function parseSettings(raw: unknown): StoredSettings {
   return settings;
 }
 
-function settingsFile(): string {
+export function settingsFile(): string {
   return path.join(app.getPath('userData'), 'settings.json');
 }
 
-/** Total UI parsers may normalize input; stored choices must not disappear during that normalization. */
-function validStoredSettings(value: unknown): boolean {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const raw = value as Record<string, unknown>;
-  const knownProperties: Partial<
-    Record<keyof StoredSettings, readonly string[]>
-  > = {
-    terminal: [
-      'fontFamily',
-      'fontSize',
-      'lineHeight',
-      'letterSpacing',
-      'fontStrokeWidth',
-    ],
-    notifications: [
-      'attention',
-      'dockBadge',
-      'usageAlerts',
-      'usageAlertLeadMinutes',
-    ],
-    power: ['keepAwake'],
-    contextLabels: ['hosted'],
-    conversationSummaries: ['hosted'],
-    goalVisuals: ['enabled'],
-    reentryRecap: ['enabled'],
-    claudePlanWindows: ['enabled'],
-    codexPlanWindows: ['enabled'],
-    googlePlanWindows: ['enabled'],
-    safety: SAFETY_CONTROLS.map(control => control.id),
-    operatorProfile: [
-      'autoPublish',
-      'startedAt',
-      'lastSyncedAt',
-      'profileEnabled',
-      'publishedThrough',
-      'publishedDerivation',
-      'lastFailure',
-    ],
-  };
-  for (const key of SETTINGS_KEYS) {
-    if (!(key in raw)) continue;
-    const parsed = SETTINGS_SCHEMA[key](raw[key]);
-    // Presentation is a forward-compatible optional record (decision 0050).
-    // An older build must not quarantine unrelated settings for a newer view.
-    // Analytics likewise: its parser keeps what it knows and starts a damaged
-    // record over, which never needs the whole file quarantined.
-    if (key === 'presentation' || key === 'analytics') continue;
-    if (parsed === undefined) return false;
-    const fields = knownProperties[key];
-    if (!fields) continue;
-    const input = raw[key];
-    if (!input || typeof input !== 'object' || Array.isArray(input))
-      return false;
-    for (const field of fields) {
-      if (
-        field in input &&
-        typeof (parsed as Record<string, unknown>)[field] !==
-          typeof (input as Record<string, unknown>)[field]
-      )
-        return false;
-    }
-  }
-  // Some legacy total parsers accept a broad envelope and discard damaged rows.
-  // Validate those envelopes at disk custody, while retaining documented legacy aliases.
-  if (raw.agentSources !== undefined) {
-    if (
-      !raw.agentSources ||
-      typeof raw.agentSources !== 'object' ||
-      Array.isArray(raw.agentSources)
-    )
-      return false;
-    const input = raw.agentSources as Record<string, unknown>;
-    const parsed = SETTINGS_SCHEMA.agentSources(input)!;
-    for (const key of [
-      'projectLastUsed',
-      'sourceRecency',
-      'projectPermissionModes',
-    ] as const) {
-      if (input[key] === undefined) continue;
-      const source = input[key];
-      if (!source || typeof source !== 'object' || Array.isArray(source))
-        return false;
-      for (const [entryKey, entry] of Object.entries(source)) {
-        const result = parsed[key][entryKey];
-        if (result === undefined) return false;
-        if (key === 'projectPermissionModes') {
-          if (!entry || typeof entry !== 'object' || Array.isArray(entry))
-            return false;
-          if (
-            Object.keys(entry).some(
-              sourceId => !(sourceId in (result as Record<string, unknown>))
-            )
-          )
-            return false;
-        }
-      }
-    }
-  }
-  if (
-    raw.launchConfigurations !== undefined &&
-    !isStoredLaunchConfigurationPool(raw.launchConfigurations)
-  )
-    return false;
-  if (raw.keyboardShortcuts !== undefined) {
-    const input = raw.keyboardShortcuts;
-    if (!input || typeof input !== 'object') return false;
-    const envelope = Array.isArray(input)
-      ? { overrides: input }
-      : (input as Record<string, unknown>);
-    if (
-      !Array.isArray(envelope.overrides) ||
-      ('schemaVersion' in envelope && envelope.schemaVersion !== 1) ||
-      !envelope.overrides.every(
-        entry => parseKeyboardShortcutOverrides([entry]).overrides.length === 1
-      )
-    )
-      return false;
-  }
-  return true;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
 function recoverySettings(): StoredSettings {
@@ -711,43 +607,83 @@ function recoverySettings(): StoredSettings {
   };
 }
 
-export type SettingsRead =
-  | { status: 'ready'; settings: StoredSettings }
+/**
+ * The switches that default ON and start outbound or background work, with
+ * the one field each carries. A stored value this build cannot read is still
+ * a choice somebody made, and it may have been "off": for this run it reads
+ * as off, never as the disclosed default.
+ */
+const DEFAULT_ON_SWITCHES = {
+  contextLabels: 'hosted',
+  conversationSummaries: 'hosted',
+  goalVisuals: 'enabled',
+  reentryRecap: 'enabled',
+  claudePlanWindows: 'enabled',
+  codexPlanWindows: 'enabled',
+  googlePlanWindows: 'enabled',
+} as const satisfies Partial<Record<keyof StoredSettings, string>>;
+
+/** Present, and not a value this build can read as on or off. */
+function unreadableChoice(
+  raw: Record<string, unknown>,
+  key: string,
+  field: string
+): boolean {
+  if (!(key in raw)) return false;
+  const record = raw[key];
+  if (!isRecord(record)) return true;
+  return field in record && typeof record[field] !== 'boolean';
+}
+
+/** What this build acts on, from the document as stored. */
+function settingsFrom(raw: Record<string, unknown>): StoredSettings {
+  const settings = parseSettings(raw);
+  for (const [key, field] of Object.entries(DEFAULT_ON_SWITCHES)) {
+    if (unreadableChoice(raw, key, field)) {
+      (settings as Record<string, unknown>)[key] = { [field]: false };
+    }
+  }
+  return settings;
+}
+
+export type SettingsRead = WireSettingsRead<ThemeBootstrapId>;
+
+type StoredDocumentRead =
+  | { status: 'ready'; raw: Record<string, unknown> }
   | { status: 'unreadable' };
 
-/**
- * The settings as stored, or `unreadable`. An absent file is an empty answer;
- * an inaccessible or corrupt one is no answer at all, and a caller holding a
- * choice that must not silently revert (a safety control, the analytics
- * opt-out) reads through this rather than `loadSettings`.
- */
-export function readSettings(): SettingsRead {
+function readStoredDocument(): StoredDocumentRead {
   let result;
   try {
-    result = readJsonFile(settingsFile(), validStoredSettings);
+    result = readJsonFile(settingsFile());
   } catch {
     reportJsonStoreReadFailure(settingsFile());
     return { status: 'unreadable' };
   }
-  if (result.status === 'absent') return { status: 'ready', settings: {} };
-  if (result.status === 'corrupt') return { status: 'unreadable' };
-  const raw = result.value as Record<string, unknown>;
-  const settings = parseSettings(raw);
-  if (
-    Object.prototype.hasOwnProperty.call(raw, 'appearance') &&
-    !settings.appearance
-  ) {
-    settings.appearance = structuredClone(
-      CLASSIC_RECOVERY_ELECTRON_APPEARANCE_PREFERENCES
-    );
-  }
-  return { status: 'ready', settings };
+  if (result.status === 'absent') return { status: 'ready', raw: {} };
+  if (result.status !== 'ok') return { status: 'unreadable' };
+  return { status: 'ready', raw: result.value as Record<string, unknown> };
+}
+
+/**
+ * The settings as stored, or `unreadable`. An absent file is an empty answer;
+ * an inaccessible or damaged one is no answer at all, and a caller holding a
+ * choice that must not silently revert (a safety control, the analytics
+ * opt-out, the renderer's own copy) reads through this rather than
+ * `loadSettings`.
+ */
+export function readSettings(): SettingsRead {
+  const read = readStoredDocument();
+  return read.status === 'ready'
+    ? { status: 'ready', settings: settingsFrom(read.raw) }
+    : read;
 }
 
 /**
  * The settings, or the recovery set when the file cannot be read. Native
  * appearance is read before the first window: an inaccessible file must not
- * prevent the recovery UI from opening or enable outbound work.
+ * prevent the recovery UI from opening or enable outbound work. For reading
+ * only: nothing derived from this may be written back (`updateSettings`).
  */
 export function loadSettings(): StoredSettings {
   const read = readSettings();
@@ -758,25 +694,150 @@ export function loadSettings(): StoredSettings {
  * The safety controls as stored, or `unreadable` (ENG-044). `loadSettings`
  * answers an unreadable file with the recovery set, which carries no safety
  * choices; read through it, a control the operator turned on would look off.
+ * A stored control that is not plainly on or off is unreadable too: a
+ * guard somebody may have switched on is never reported as off.
  */
 export function readSafetyControls(): SafetyControlsRead {
-  const read = readSettings();
-  return read.status === 'ready'
-    ? { status: 'ready', controls: read.settings.safety ?? {} }
-    : { status: 'unreadable' };
+  const read = readStoredDocument();
+  if (read.status !== 'ready') return read;
+  if (
+    SAFETY_CONTROLS.some(control =>
+      unreadableChoice(read.raw, 'safety', control.id)
+    )
+  ) {
+    return { status: 'unreadable' };
+  }
+  return {
+    status: 'ready',
+    controls: settingsFrom(read.raw).safety ?? {},
+  };
 }
 
 /**
- * The persisted shape is the schema's, key for key: a value that has no
- * parser cannot be written, so the file can never hold something `parseSettings`
- * would drop on the next read.
+ * Records whose fields are independent switches and values. A write to one
+ * of them keeps the stored fields this build did not understand; every
+ * other record is owned by a parser that normalizes legacy shapes, and a
+ * write replaces it whole.
  */
-export function writeSettings(settings: StoredSettings): void {
-  const persisted: Record<string, unknown> = {};
+const FLAT_RECORDS: ReadonlySet<keyof StoredSettings> = new Set([
+  'terminal',
+  'notifications',
+  'power',
+  'contextLabels',
+  'conversationSummaries',
+  'goalVisuals',
+  'reentryRecap',
+  'claudePlanWindows',
+  'codexPlanWindows',
+  'googlePlanWindows',
+  'safety',
+  'operatorProfile',
+]);
+
+/** A value as it would be stored: what JSON keeps of it. */
+function asStored(value: unknown): unknown {
+  return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+}
+
+/**
+ * The document to store: the one that was read, with only the records the
+ * update changed replaced. Unknown keys and values this build could not use
+ * ride through untouched.
+ *
+ * `superseded` names each record this write replaces whole although its
+ * stored form is not the one this build writes (a damaged record, an older
+ * shape, a newer build's): the caller keeps a copy of the document first.
+ */
+function mergeStored(
+  raw: Record<string, unknown>,
+  before: StoredSettings,
+  next: StoredSettings
+): { stored: Record<string, unknown>; superseded: string[] } {
+  const stored: Record<string, unknown> = { ...raw };
+  const superseded: string[] = [];
   for (const key of SETTINGS_KEYS) {
-    if (settings[key] !== undefined) persisted[key] = settings[key];
+    const value: unknown = next[key];
+    const understood: unknown = before[key];
+    if (isDeepStrictEqual(value, understood)) continue;
+    const current = raw[key];
+    const whole =
+      value === undefined ||
+      !FLAT_RECORDS.has(key) ||
+      !isRecord(current) ||
+      !isRecord(value);
+    if (whole) {
+      if (key in raw && !isDeepStrictEqual(current, asStored(understood)))
+        superseded.push(key);
+      if (value === undefined) delete stored[key];
+      else stored[key] = value;
+      continue;
+    }
+    const record: Record<string, unknown> = { ...value };
+    for (const [field, kept] of Object.entries(current)) {
+      // A field this build read and the update dropped was removed on
+      // purpose; one it never understood is not this build's to remove.
+      if (field in record || (isRecord(understood) && field in understood))
+        continue;
+      record[field] = kept;
+    }
+    stored[key] = record;
   }
-  writeJsonFileAtomic(settingsFile(), persisted, validStoredSettings);
+  return { stored, superseded };
+}
+
+/**
+ * The one way settings are written: read the document, apply one change to
+ * what it holds, replace it. The change sees only settings parsed from the
+ * very document this call read; a file that cannot be read, is waiting on
+ * recovery, or errors on this read throws before the change runs. There is
+ * no path from the recovery set to disk (BUG-359).
+ */
+export function updateSettings(
+  change: (settings: StoredSettings) => void
+): StoredSettings {
+  let updated: StoredSettings | undefined;
+  let read = false;
+  try {
+    updateJsonFileAtomic(
+      settingsFile(),
+      current => {
+        read = true;
+        const raw = (current ?? {}) as Record<string, unknown>;
+        const before = settingsFrom(raw);
+        const next = structuredClone(before);
+        change(next);
+        const { stored, superseded } = mergeStored(raw, before, next);
+        if (superseded.length > 0) {
+          // Bytes this build could not fully read are about to be replaced:
+          // the document as it stands is kept first, or the write is off.
+          keepSupersededCopy(settingsFile());
+          recordStoreDiagnostic('settings.record-superseded', {
+            store: path.basename(settingsFile()),
+            fields: superseded,
+          });
+        }
+        updated = next;
+        return stored;
+      },
+      undefined,
+      { keepLastGood: true }
+    );
+  } catch (error) {
+    // A setter's own refusal carries no errno and a quarantine was recorded
+    // when it happened; what is left is the disk failing this read or write.
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (typeof code === 'string') {
+      if (!read) reportJsonStoreReadFailure(settingsFile());
+      else {
+        recordStoreDiagnostic('store.write-failed', {
+          store: path.basename(settingsFile()),
+          code,
+        });
+      }
+    }
+    throw error;
+  }
+  return updated as StoredSettings;
 }
 
 function launchConfigurationPool(
@@ -790,15 +851,14 @@ export function recordLaunchConfigurationSuccess(
   rawTarget: unknown,
   launchedAt = Date.now()
 ): StoredSettings {
-  const settings = loadSettings();
-  settings.launchConfigurations = recordConfigurationSuccess(
-    launchConfigurationPool(settings),
-    projectDir,
-    rawTarget as AgentLaunchConfigurationInput | { kind: 'shell' },
-    launchedAt
-  );
-  writeSettings(settings);
-  return settings;
+  return updateSettings(settings => {
+    settings.launchConfigurations = recordConfigurationSuccess(
+      launchConfigurationPool(settings),
+      projectDir,
+      rawTarget as AgentLaunchConfigurationInput | { kind: 'shell' },
+      launchedAt
+    );
+  });
 }
 
 export function saveNamedLaunchConfiguration(
@@ -806,15 +866,14 @@ export function saveNamedLaunchConfiguration(
   name: unknown,
   savedAt = Date.now()
 ): StoredSettings {
-  const settings = loadSettings();
-  settings.launchConfigurations = saveNamedConfiguration(
-    launchConfigurationPool(settings),
-    rawConfiguration as AgentLaunchConfigurationInput,
-    name as string,
-    savedAt
-  );
-  writeSettings(settings);
-  return settings;
+  return updateSettings(settings => {
+    settings.launchConfigurations = saveNamedConfiguration(
+      launchConfigurationPool(settings),
+      rawConfiguration as AgentLaunchConfigurationInput,
+      name as string,
+      savedAt
+    );
+  });
 }
 
 export function renameLaunchConfiguration(
@@ -823,26 +882,24 @@ export function renameLaunchConfiguration(
 ): StoredSettings {
   if (typeof id !== 'string')
     throw new Error('Invalid Launch Configuration id');
-  const settings = loadSettings();
-  settings.launchConfigurations = renameConfiguration(
-    launchConfigurationPool(settings),
-    id,
-    name as string
-  );
-  writeSettings(settings);
-  return settings;
+  return updateSettings(settings => {
+    settings.launchConfigurations = renameConfiguration(
+      launchConfigurationPool(settings),
+      id,
+      name as string
+    );
+  });
 }
 
 export function deleteLaunchConfiguration(id: unknown): StoredSettings {
   if (typeof id !== 'string')
     throw new Error('Invalid Launch Configuration id');
-  const settings = loadSettings();
-  settings.launchConfigurations = deleteConfiguration(
-    launchConfigurationPool(settings),
-    id
-  );
-  writeSettings(settings);
-  return settings;
+  return updateSettings(settings => {
+    settings.launchConfigurations = deleteConfiguration(
+      launchConfigurationPool(settings),
+      id
+    );
+  });
 }
 
 export function setLaunchConfigurationPinned(
@@ -853,57 +910,52 @@ export function setLaunchConfigurationPinned(
   if (typeof id !== 'string' || typeof pinned !== 'boolean') {
     throw new Error('Invalid Launch Configuration pin');
   }
-  const settings = loadSettings();
-  settings.launchConfigurations = setConfigurationPinned(
-    launchConfigurationPool(settings),
-    projectDir,
-    id,
-    pinned
-  );
-  writeSettings(settings);
-  return settings;
+  return updateSettings(settings => {
+    settings.launchConfigurations = setConfigurationPinned(
+      launchConfigurationPool(settings),
+      projectDir,
+      id,
+      pinned
+    );
+  });
 }
 
 export function setAttentionNotifications(enabled: boolean): StoredSettings {
-  const settings = loadSettings();
-  settings.notifications = { ...settings.notifications, attention: enabled };
-  writeSettings(settings);
-  return settings;
+  return updateSettings(settings => {
+    settings.notifications = { ...settings.notifications, attention: enabled };
+  });
 }
 
 export function setDockBadge(enabled: boolean): StoredSettings {
-  const settings = loadSettings();
-  settings.notifications = {
-    ...settings.notifications,
-    attention: settings.notifications?.attention ?? false,
-    dockBadge: enabled,
-  };
-  writeSettings(settings);
-  return settings;
+  return updateSettings(settings => {
+    settings.notifications = {
+      ...settings.notifications,
+      attention: settings.notifications?.attention ?? false,
+      dockBadge: enabled,
+    };
+  });
 }
 
 export function setUsageAlerts(enabled: boolean): StoredSettings {
-  const settings = loadSettings();
-  settings.notifications = {
-    ...settings.notifications,
-    attention: settings.notifications?.attention ?? false,
-    usageAlerts: enabled,
-  };
-  writeSettings(settings);
-  return settings;
+  return updateSettings(settings => {
+    settings.notifications = {
+      ...settings.notifications,
+      attention: settings.notifications?.attention ?? false,
+      usageAlerts: enabled,
+    };
+  });
 }
 
 export function setUsageAlertLeadMinutes(
   minutes: number | null
 ): StoredSettings {
-  const settings = loadSettings();
-  settings.notifications = {
-    ...settings.notifications,
-    attention: settings.notifications?.attention ?? false,
-    usageAlertLeadMinutes: minutes,
-  };
-  writeSettings(settings);
-  return settings;
+  return updateSettings(settings => {
+    settings.notifications = {
+      ...settings.notifications,
+      attention: settings.notifications?.attention ?? false,
+      usageAlertLeadMinutes: minutes,
+    };
+  });
 }
 
 /** ENG-008 E17: the operator's usage-alert choices, defaults applied. */
@@ -922,26 +974,23 @@ export function usageAlertPreferences(settings: StoredSettings): {
 }
 
 export function setHostedContextLabels(enabled: boolean): StoredSettings {
-  const settings = loadSettings();
-  settings.contextLabels = { hosted: enabled };
-  writeSettings(settings);
-  return settings;
+  return updateSettings(settings => {
+    settings.contextLabels = { hosted: enabled };
+  });
 }
 
 export function setHostedConversationSummaries(
   enabled: boolean
 ): StoredSettings {
-  const settings = loadSettings();
-  settings.conversationSummaries = { hosted: enabled };
-  writeSettings(settings);
-  return settings;
+  return updateSettings(settings => {
+    settings.conversationSummaries = { hosted: enabled };
+  });
 }
 
 export function setGoalVisualsEnabled(enabled: boolean): StoredSettings {
-  const settings = loadSettings();
-  settings.goalVisuals = { enabled };
-  writeSettings(settings);
-  return settings;
+  return updateSettings(settings => {
+    settings.goalVisuals = { enabled };
+  });
 }
 
 /**
@@ -952,48 +1001,42 @@ export function setGoalVisualsEnabled(enabled: boolean): StoredSettings {
 export function setKeyboardShortcutOverrides(
   overrides: unknown
 ): StoredSettings {
-  const settings = loadSettings();
-  settings.keyboardShortcuts = parseKeyboardShortcutOverrides(overrides);
-  writeSettings(settings);
-  return settings;
+  return updateSettings(settings => {
+    settings.keyboardShortcuts = parseKeyboardShortcutOverrides(overrides);
+  });
 }
 
 export function setReentryRecapEnabled(enabled: boolean): StoredSettings {
-  const settings = loadSettings();
-  settings.reentryRecap = { enabled };
-  writeSettings(settings);
-  return settings;
+  return updateSettings(settings => {
+    settings.reentryRecap = { enabled };
+  });
 }
 
 export function setClaudePlanWindowsEnabled(enabled: boolean): StoredSettings {
-  const settings = loadSettings();
-  settings.claudePlanWindows = { enabled };
-  writeSettings(settings);
-  return settings;
+  return updateSettings(settings => {
+    settings.claudePlanWindows = { enabled };
+  });
 }
 
 export function setCodexPlanWindowsEnabled(enabled: boolean): StoredSettings {
-  const settings = loadSettings();
-  settings.codexPlanWindows = { enabled };
-  writeSettings(settings);
-  return settings;
+  return updateSettings(settings => {
+    settings.codexPlanWindows = { enabled };
+  });
 }
 
 export function setGooglePlanWindowsEnabled(enabled: boolean): StoredSettings {
-  const settings = loadSettings();
-  settings.googlePlanWindows = { enabled };
-  writeSettings(settings);
-  return settings;
+  return updateSettings(settings => {
+    settings.googlePlanWindows = { enabled };
+  });
 }
 
 export function setSafetyControl(
   control: SafetyControlId,
   enabled: boolean
 ): StoredSettings {
-  const settings = loadSettings();
-  settings.safety = { ...settings.safety, [control]: enabled };
-  writeSettings(settings);
-  return settings;
+  return updateSettings(settings => {
+    settings.safety = { ...settings.safety, [control]: enabled };
+  });
 }
 
 /** Default ON; only an explicit false is off (the `!== false` convention). */
@@ -1021,17 +1064,16 @@ export function setOperatorAutoPublish(
   enabled: boolean,
   now: () => number = Date.now
 ): StoredSettings {
-  const settings = loadSettings();
-  const current = settings.operatorProfile;
-  settings.operatorProfile = { ...current, autoPublish: enabled };
-  // The flip is the consent act (decision 0029), so its time belongs beside
-  // the durable preference. Existing published profiles are migrated from
-  // hosted `joined_at` by the sync executor before their next scan.
-  if (enabled && !settings.operatorProfile.startedAt) {
-    settings.operatorProfile.startedAt = new Date(now()).toISOString();
-  }
-  writeSettings(settings);
-  return settings;
+  return updateSettings(settings => {
+    const current = settings.operatorProfile;
+    settings.operatorProfile = { ...current, autoPublish: enabled };
+    // The flip is the consent act (decision 0029), so its time belongs beside
+    // the durable preference. Existing published profiles are migrated from
+    // hosted `joined_at` by the sync executor before their next scan.
+    if (enabled && !settings.operatorProfile.startedAt) {
+      settings.operatorProfile.startedAt = new Date(now()).toISOString();
+    }
+  });
 }
 
 export interface OperatorProfilePublicationState {
@@ -1044,29 +1086,28 @@ export interface OperatorProfilePublicationState {
 export function recordOperatorProfilePublicationState(
   raw: OperatorProfilePublicationState
 ): StoredSettings {
-  const settings = loadSettings();
-  const current = settings.operatorProfile;
-  if (!current) throw new Error('Publishing preference is unavailable');
-  const startedAt = normalizedTimestamp(raw.startedAt);
-  const lastSyncedAt = normalizedTimestamp(raw.lastSyncedAt);
-  if (raw.startedAt !== undefined && !startedAt) {
-    throw new Error('Invalid publication start');
-  }
-  if (raw.lastSyncedAt !== undefined && !lastSyncedAt) {
-    throw new Error('Invalid publication sync time');
-  }
-  settings.operatorProfile = {
-    ...current,
-    // First consent is immutable. A hosted profile's joined_at only fills the
-    // legacy hole left by the former port-scoped localStorage anchor.
-    ...(current.startedAt || !startedAt ? {} : { startedAt }),
-    ...(lastSyncedAt ? { lastSyncedAt } : {}),
-    ...(typeof raw.profileEnabled === 'boolean'
-      ? { profileEnabled: raw.profileEnabled }
-      : {}),
-  };
-  writeSettings(settings);
-  return settings;
+  return updateSettings(settings => {
+    const current = settings.operatorProfile;
+    if (!current) throw new Error('Publishing preference is unavailable');
+    const startedAt = normalizedTimestamp(raw.startedAt);
+    const lastSyncedAt = normalizedTimestamp(raw.lastSyncedAt);
+    if (raw.startedAt !== undefined && !startedAt) {
+      throw new Error('Invalid publication start');
+    }
+    if (raw.lastSyncedAt !== undefined && !lastSyncedAt) {
+      throw new Error('Invalid publication sync time');
+    }
+    settings.operatorProfile = {
+      ...current,
+      // First consent is immutable. A hosted profile's joined_at only fills the
+      // legacy hole left by the former port-scoped localStorage anchor.
+      ...(current.startedAt || !startedAt ? {} : { startedAt }),
+      ...(lastSyncedAt ? { lastSyncedAt } : {}),
+      ...(typeof raw.profileEnabled === 'boolean'
+        ? { profileEnabled: raw.profileEnabled }
+        : {}),
+    };
+  });
 }
 
 /**
@@ -1079,34 +1120,33 @@ export function recordOperatorProfilePublicationState(
 export function recordOperatorStatsSync(
   event: OperatorStatsSyncEvent
 ): StoredSettings {
-  const settings = loadSettings();
-  const current = settings.operatorProfile;
-  if (!current) throw new Error('Publishing preference is unavailable');
-  if (event.kind === 'published') {
-    const next = {
-      ...current,
-      lastSyncedAt: event.at,
-      profileEnabled: true,
-      publishedThrough: event.coverage.through,
-      ...(event.derivation === undefined
-        ? {}
-        : { publishedDerivation: event.derivation }),
-    };
-    delete next.lastFailure;
-    settings.operatorProfile = next;
-  } else {
-    settings.operatorProfile = {
-      ...current,
-      lastFailure: {
-        at: event.at,
-        failure: event.failure,
-        retryable: event.retryable,
-        code: event.code,
-      },
-    };
-  }
-  writeSettings(settings);
-  return settings;
+  return updateSettings(settings => {
+    const current = settings.operatorProfile;
+    if (!current) throw new Error('Publishing preference is unavailable');
+    if (event.kind === 'published') {
+      const next = {
+        ...current,
+        lastSyncedAt: event.at,
+        profileEnabled: true,
+        publishedThrough: event.coverage.through,
+        ...(event.derivation === undefined
+          ? {}
+          : { publishedDerivation: event.derivation }),
+      };
+      delete next.lastFailure;
+      settings.operatorProfile = next;
+    } else {
+      settings.operatorProfile = {
+        ...current,
+        lastFailure: {
+          at: event.at,
+          failure: event.failure,
+          retryable: event.retryable,
+          code: event.code,
+        },
+      };
+    }
+  });
 }
 
 export function setAppearancePreferences(raw: unknown): StoredSettings {
@@ -1114,10 +1154,9 @@ export function setAppearancePreferences(raw: unknown): StoredSettings {
   if (!appearance || !isPersistableAppearancePreferences(appearance)) {
     throw new Error('Invalid or unavailable appearance preference');
   }
-  const settings = loadSettings();
-  settings.appearance = appearance;
-  writeSettings(settings);
-  return settings;
+  return updateSettings(settings => {
+    settings.appearance = appearance;
+  });
 }
 
 export function recordAgentSourceUse(
@@ -1137,19 +1176,18 @@ export function recordAgentSourceUse(
   ) {
     throw new Error('Invalid Agent Source preference');
   }
-  const settings = loadSettings();
-  const current = settings.agentSources ?? {
-    projectLastUsed: {},
-    sourceRecency: {},
-    projectPermissionModes: {},
-  };
-  settings.agentSources = {
-    projectLastUsed: { ...current.projectLastUsed, [projectDir]: source },
-    sourceRecency: { ...current.sourceRecency, [source]: usedAt },
-    projectPermissionModes: current.projectPermissionModes,
-  };
-  writeSettings(settings);
-  return settings;
+  return updateSettings(settings => {
+    const current = settings.agentSources ?? {
+      projectLastUsed: {},
+      sourceRecency: {},
+      projectPermissionModes: {},
+    };
+    settings.agentSources = {
+      projectLastUsed: { ...current.projectLastUsed, [projectDir]: source },
+      sourceRecency: { ...current.sourceRecency, [source]: usedAt },
+      projectPermissionModes: current.projectPermissionModes,
+    };
+  });
 }
 
 export function setAgentPermissionMode(
@@ -1168,25 +1206,24 @@ export function setAgentPermissionMode(
   ) {
     throw new Error('Invalid Agent permission preference');
   }
-  const settings = loadSettings();
-  const current = settings.agentSources ?? {
-    projectLastUsed: {},
-    sourceRecency: {},
-    projectPermissionModes: {},
-  };
-  settings.agentSources = {
-    projectLastUsed: current.projectLastUsed,
-    sourceRecency: current.sourceRecency,
-    projectPermissionModes: {
-      ...current.projectPermissionModes,
-      [projectDir]: {
-        ...current.projectPermissionModes[projectDir],
-        [source]: permissionMode,
+  return updateSettings(settings => {
+    const current = settings.agentSources ?? {
+      projectLastUsed: {},
+      sourceRecency: {},
+      projectPermissionModes: {},
+    };
+    settings.agentSources = {
+      projectLastUsed: current.projectLastUsed,
+      sourceRecency: current.sourceRecency,
+      projectPermissionModes: {
+        ...current.projectPermissionModes,
+        [projectDir]: {
+          ...current.projectPermissionModes[projectDir],
+          [source]: permissionMode,
+        },
       },
-    },
-  };
-  writeSettings(settings);
-  return settings;
+    };
+  });
 }
 
 /** Validate here too: direct callers have the same persistence boundary as IPC. */
@@ -1200,18 +1237,16 @@ export function setKeepAwakePolicy(
   ) {
     throw new Error('Invalid keep-awake policy');
   }
-  const settings = loadSettings();
-  settings.power = { keepAwake: policy };
-  writeSettings(settings);
-  return settings;
+  return updateSettings(settings => {
+    settings.power = { keepAwake: policy };
+  });
 }
 
 /** Apply one explicit choice to current persisted truth; unrelated choices survive. */
 export function updatePresentationPreferences(update: unknown): StoredSettings {
-  const settings = loadSettings();
-  const presentation = applyPresentationUpdate(settings.presentation, update);
-  if (presentation) settings.presentation = presentation;
-  else delete settings.presentation;
-  writeSettings(settings);
-  return settings;
+  return updateSettings(settings => {
+    const presentation = applyPresentationUpdate(settings.presentation, update);
+    if (presentation) settings.presentation = presentation;
+    else delete settings.presentation;
+  });
 }

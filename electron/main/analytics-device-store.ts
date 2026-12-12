@@ -12,7 +12,7 @@ import {
   reportJsonStoreReadFailure,
   setAsideDamagedFile,
 } from './atomic-json-file';
-import { readSettings, writeSettings } from './settings-store';
+import { readSettings, updateSettings } from './settings-store';
 
 /**
  * ENG-047 F6 — where main keeps this device's analytics record.
@@ -195,9 +195,9 @@ const FILE_IO: DeviceFileIo = {
       : { status: 'unreadable' };
   },
   writeLegacy(record) {
-    const read = readSettings();
-    if (read.status !== 'ready') return;
-    writeSettings({ ...read.settings, analytics: record });
+    updateSettings(settings => {
+      settings.analytics = record;
+    });
   },
 };
 

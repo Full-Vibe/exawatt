@@ -4,7 +4,7 @@
  * BUG-044 shipped a fix that never worked: `settings:set-keyboard-shortcuts`
  * wrote `keyboardShortcuts` to `settings.json`, `parseSettings` never assigned
  * it back, and no test crossed the channel. A rebind vanished on relaunch,
- * and any other settings write (`loadSettings` + `writeSettings`) erased it
+ * and any other settings write (a whole-file rewrite at the time) erased it
  * from disk within the same session. This suite is the missing crossing, for
  * every field rather than the one that failed: the fixture map below is typed
  * over `keyof StoredSettings`, so adding a field to the interface without a
@@ -36,7 +36,7 @@ import {
   setKeepAwakePolicy,
   setReentryRecapEnabled,
   updatePresentationPreferences,
-  writeSettings,
+  updateSettings,
   type StoredSettings,
 } from './settings-store';
 
@@ -112,6 +112,23 @@ const FIXTURES: {
 
 const settingsFile = () => path.join(electronState.userData, 'settings.json');
 
+/** Stores `values` through the one settings writer. */
+function store(values: StoredSettings): void {
+  updateSettings(settings => {
+    Object.assign(settings, values);
+  });
+}
+
+const stored = () =>
+  JSON.parse(fs.readFileSync(settingsFile(), 'utf8')) as Record<
+    string,
+    unknown
+  >;
+const setAsides = () =>
+  fs
+    .readdirSync(electronState.userData)
+    .filter(name => name.includes('.superseded-'));
+
 beforeEach(() => {
   electronState.userData = fs.mkdtempSync(
     path.join(os.tmpdir(), 'exawatt-settings-round-trip-')
@@ -130,25 +147,38 @@ describe('the settings schema', () => {
   it.each(Object.keys(FIXTURES) as (keyof StoredSettings)[])(
     '%s survives write → parse unchanged',
     key => {
-      writeSettings({ [key]: FIXTURES[key] });
+      store({ [key]: FIXTURES[key] });
       expect(loadSettings()).toEqual({ [key]: FIXTURES[key] });
     }
   );
 
   it('the whole file survives write → parse unchanged', () => {
-    writeSettings(FIXTURES);
+    store(FIXTURES);
     expect(loadSettings()).toEqual(FIXTURES);
   });
 
-  it('writes nothing the parser would not read back', () => {
-    writeSettings({
+  it('a change cannot add a key the schema does not declare', () => {
+    store({
       ...FIXTURES,
       ...({ notASetting: { leaked: true } } as object),
     });
-    expect(JSON.parse(fs.readFileSync(settingsFile(), 'utf8'))).toEqual(
-      FIXTURES
-    );
+    expect(stored()).toEqual(FIXTURES);
   });
+
+  it.each(Object.keys(FIXTURES) as (keyof StoredSettings)[])(
+    'rewriting %s in the form this build stores needs no copy kept',
+    key => {
+      // Every stored record is in its canonical form, so replacing one is
+      // never mistaken for replacing something this build could not read.
+      store(FIXTURES);
+      updateSettings(settings => {
+        delete settings[key];
+      });
+      store({ [key]: FIXTURES[key] });
+      expect(loadSettings()).toEqual(FIXTURES);
+      expect(setAsides()).toEqual([]);
+    }
+  );
 });
 
 describe('keyboard overrides (BUG-044, read side)', () => {
@@ -176,7 +206,7 @@ describe('keyboard overrides (BUG-044, read side)', () => {
   });
 
   it('a device that never stored a choice reads as absent', () => {
-    writeSettings({ terminal: { fontSize: 15 } });
+    store({ terminal: { fontSize: 15 } });
     expect(loadSettings().keyboardShortcuts).toBeUndefined();
   });
 });
@@ -205,7 +235,7 @@ describe('safety controls (ENG-044)', () => {
 
 describe('device-local power preference', () => {
   it('changes only power policy and survives an unrelated settings write', () => {
-    writeSettings(FIXTURES);
+    store(FIXTURES);
     setKeepAwakePolicy('never');
     expect(loadSettings()).toEqual({
       ...FIXTURES,

@@ -18,6 +18,8 @@ export type * from './roadmap';
 export type * from './settings';
 export type * from './timeout';
 
+export { STORAGE_RECOVERY_ACTIONS, STORAGE_STORE_IDS } from './app';
+
 export { readPtyAttention } from '../session-attention';
 
 export {

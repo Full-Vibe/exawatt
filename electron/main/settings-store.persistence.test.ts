@@ -13,6 +13,7 @@ vi.mock('electron', () => ({
 import {
   CLASSIC_RECOVERY_ELECTRON_APPEARANCE_PREFERENCES,
   loadSettings,
+  readSettings,
   recordOperatorProfilePublicationState,
   recordOperatorStatsSync,
   setAppearancePreferences,
@@ -227,11 +228,14 @@ describe('appearance settings persistence', () => {
     });
   });
 
-  it('keeps corrupt preferences read-only until repaired data is explicitly acknowledged', () => {
+  it('keeps unparseable settings read-only until recovery is chosen, and restores the saved copy', () => {
     const file = path.join(electronState.userData, 'settings.json');
     expect(loadSettings()).toEqual({});
+    setHostedContextLabels(false);
+    setReentryRecapEnabled(false);
     fs.writeFileSync(file, '{');
     const recovery = loadSettings();
+    expect(readSettings()).toEqual({ status: 'unreadable' });
     expect(recovery.appearance).toEqual(normalizedClassic);
     expect(recovery.contextLabels?.hosted).toBe(false);
     expect(recovery.conversationSummaries?.hosted).toBe(false);
@@ -244,20 +248,28 @@ describe('appearance settings persistence', () => {
       throw new Error('Expected preserved corruption');
     expect(fs.readFileSync(preserved.recoveryFile, 'utf8')).toBe('{');
 
-    // Merely putting valid bytes back must not bypass the durable interlock.
+    // The copy saved before the damage comes back; the damaged bytes stay.
+    recoverJsonFile(file, 'restore');
+    expect(loadSettings()).toEqual({ contextLabels: { hosted: false } });
+    expect(setHostedContextLabels(true).contextLabels).toEqual({
+      hosted: true,
+    });
+    expect(fs.readFileSync(preserved.recoveryFile, 'utf8')).toBe('{');
+  });
+
+  it('does not trust a document put back by hand until recovery is chosen', () => {
+    const file = path.join(electronState.userData, 'settings.json');
+    fs.writeFileSync(file, '{');
+    loadSettings();
     fs.writeFileSync(
       file,
       JSON.stringify({ terminal: { fontSize: 15 }, appearance: classic })
     );
     expect(() => setHostedContextLabels(true)).toThrow(/needs recovery/);
-    recoverJsonFile(file, 'retry');
+    recoverJsonFile(file, 'restore');
     expect(loadSettings()).toEqual({
       terminal: { fontSize: 15 },
       appearance: normalizedClassic,
     });
-    expect(setHostedContextLabels(false).contextLabels).toEqual({
-      hosted: false,
-    });
-    expect(fs.readFileSync(preserved.recoveryFile, 'utf8')).toBe('{');
   });
 });

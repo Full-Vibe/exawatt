@@ -18,6 +18,7 @@ import {
   renameLaunchConfiguration,
   saveNamedLaunchConfiguration,
   setLaunchConfigurationPinned,
+  setReentryRecapEnabled,
 } from './settings-store';
 
 const opus = {
@@ -119,7 +120,7 @@ describe('Launch Configuration settings persistence', () => {
     expect(fs.readFileSync(file, 'utf8')).toBe(before);
   });
 
-  it('preserves settings containing corrupt Launch Configurations instead of rewriting a partial pool', () => {
+  it('keeps a copy of settings holding a damaged pool before a launch rewrites that pool', () => {
     const file = path.join(electronState.userData, 'settings.json');
     fs.writeFileSync(
       file,
@@ -136,14 +137,47 @@ describe('Launch Configuration settings persistence', () => {
       })
     );
     const original = fs.readFileSync(file, 'utf8');
-    expect(loadSettings().contextLabels?.hosted).toBe(false);
-    expect(() => recordLaunchConfigurationSuccess('/alpha', opus, 40)).toThrow(
-      /needs recovery/
-    );
-    const preserved = readJsonFile(file);
-    if (preserved.status !== 'corrupt')
-      throw new Error('Expected preserved corruption');
-    expect(fs.readFileSync(preserved.recoveryFile, 'utf8')).toBe(original);
-    expect(fs.existsSync(file)).toBe(false);
+    // A damaged pool is that field's problem: the rest of the file reads.
+    expect(loadSettings().terminal).toEqual({ fontSize: 15 });
+    const settings = recordLaunchConfigurationSuccess('/alpha', opus, 40);
+    expect(
+      settings.launchConfigurations?.configurations.map(row => row.modelId)
+    ).toContain(opus.modelId);
+    expect(readJsonFile(file).status).toBe('ok');
+    const copies = fs
+      .readdirSync(electronState.userData)
+      .filter(name => name.includes('.superseded-'));
+    expect(copies).toHaveLength(1);
+    expect(
+      fs.readFileSync(path.join(electronState.userData, copies[0]), 'utf8')
+    ).toBe(original);
+    // The pool is now in the form this build stores: no second copy.
+    recordLaunchConfigurationSuccess('/alpha', opus, 50);
+    expect(
+      fs
+        .readdirSync(electronState.userData)
+        .filter(name => name.includes('.superseded-'))
+    ).toHaveLength(1);
+  });
+
+  it('leaves a newer build\'s pool on disk through an unrelated save, and keeps a copy before replacing it', () => {
+    const file = path.join(electronState.userData, 'settings.json');
+    const newer = {
+      schemaVersion: 99,
+      configurations: [{ id: 'from-a-newer-build', shape: 'unknown' }],
+    };
+    fs.writeFileSync(file, JSON.stringify({ launchConfigurations: newer }));
+    setReentryRecapEnabled(false);
+    expect(
+      JSON.parse(fs.readFileSync(file, 'utf8')).launchConfigurations
+    ).toEqual(newer);
+    const before = fs.readFileSync(file, 'utf8');
+    recordLaunchConfigurationSuccess('/alpha', opus, 40);
+    const [copy] = fs
+      .readdirSync(electronState.userData)
+      .filter(name => name.includes('.superseded-'));
+    expect(
+      fs.readFileSync(path.join(electronState.userData, copy), 'utf8')
+    ).toBe(before);
   });
 });
