@@ -96,11 +96,19 @@ function launchServicesEntry(pid) {
     ['info', '-only', 'bundleid', '-only', 'ApplicationType', asn],
     { encoding: 'utf8' }
   );
-  const field = key => info.match(new RegExp(`"${key}"="([^"]*)"`))?.[1];
-  return {
-    bundleId: field('CFBundleIdentifier'),
-    type: field('ApplicationType'),
-  };
+  // macOS 27.2.1 prints a summary even for -only. Older versions
+  // return quoted dictionary keys. Check the same fields in both formats
+  // and reject an unreadable registration even for the renderer helper.
+  const bundleId =
+    info.match(/"CFBundleIdentifier"="([^"]+)"/)?.[1] ??
+    info.match(/(?:^|\s)bundleID="([^"]+)"/)?.[1];
+  const type =
+    info.match(/"ApplicationType"="([^"]+)"/)?.[1] ??
+    info.match(/(?:^|\s)type="([^"]+)"/)?.[1];
+  if (!bundleId || !type) {
+    throw new Error(`Could not read LaunchServices registration for pid ${pid}`);
+  }
+  return { bundleId, type };
 }
 
 /** The diagnostics records the launch wrote to `logs/main.jsonl`. */
