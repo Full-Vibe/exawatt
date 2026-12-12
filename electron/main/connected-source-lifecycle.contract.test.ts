@@ -454,7 +454,7 @@ class DemoLifecycleWorld implements LifecycleWorld {
   }
 
   hasStoredCredential(): boolean {
-    return this.store.readDeviceToken(this.currentSourceId) !== null;
+    return this.store.readDeviceCredential(this.currentSourceId).state === 'ok';
   }
 
   /* ---- Levers ------------------------------------------------------------ */

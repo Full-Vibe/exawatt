@@ -179,7 +179,10 @@ describe('ConnectedSourceStore', () => {
       expect(store().get(BUILD_BOX)?.displayName).toBe('Build box, again');
       expect(second.record.grantedAuthority).toBe('write');
       expect(second.record.createdAt).toBe(first.record.createdAt);
-      expect(target.readDeviceToken(BUILD_BOX)).toBe('device-token-value');
+      expect(target.readDeviceCredential(BUILD_BOX)).toMatchObject({
+        state: 'ok',
+        credential: { token: 'device-token-value' },
+      });
     });
 
     it('keeps two different servers two different sources', () => {
@@ -334,7 +337,10 @@ describe('ConnectedSourceStore', () => {
         path.join(dir, 'connected-source-secrets.json'),
         JSON.stringify({ schemaVersion: 1, ...shape })
       );
-      expect(() => target.readDeviceToken(BUILD_BOX)).toThrow(/needs recovery/);
+      expect(target.readDeviceCredential(BUILD_BOX)).toEqual({
+        state: 'unreadable',
+        reason: 'store-unreadable',
+      });
       expect(() => store().clearDeviceToken(BUILD_BOX)).toThrow(
         /needs recovery/
       );
@@ -369,8 +375,14 @@ describe('ConnectedSourceStore', () => {
       grantedAuthority: 'write',
       transport: { ...ALIAS_TRANSPORT, remotePort: 4917 },
     });
-    expect(reopened.readDeviceToken(BUILD_BOX)).toBe('device-token-value');
-    expect(reopened.readDeviceKeypair(BUILD_BOX)).toEqual(DEVICE_KEYPAIR);
+    expect(reopened.readDeviceCredential(BUILD_BOX)).toMatchObject({
+      state: 'ok',
+      credential: { token: 'device-token-value' },
+    });
+    expect(reopened.readDeviceCredential(BUILD_BOX)).toMatchObject({
+      state: 'ok',
+      credential: { keypair: DEVICE_KEYPAIR },
+    });
   });
 
   it('refuses invalid or non-alias discovered ports', () => {
@@ -408,8 +420,14 @@ describe('ConnectedSourceStore', () => {
           credential('device-token-value')
         )
       ).toEqual({ ok: true });
-      expect(target.readDeviceToken(BUILD_BOX)).toBe('device-token-value');
-      expect(target.readDeviceKeypair(BUILD_BOX)).toEqual(DEVICE_KEYPAIR);
+      expect(target.readDeviceCredential(BUILD_BOX)).toMatchObject({
+        state: 'ok',
+        credential: { token: 'device-token-value' },
+      });
+      expect(target.readDeviceCredential(BUILD_BOX)).toMatchObject({
+        state: 'ok',
+        credential: { keypair: DEVICE_KEYPAIR },
+      });
       expect(target.get(BUILD_BOX)?.hasDeviceCredential).toBe(true);
     });
 
@@ -469,7 +487,43 @@ describe('ConnectedSourceStore', () => {
       ).toEqual({ ok: false, reason: 'invalid-token' });
     });
 
-    it('reports absence when stored bytes cannot be decrypted', () => {
+    it.each(['tokens', 'devices'])(
+      'does not treat empty %s as an absent credential',
+      field => {
+        addOne();
+        store().writeDeviceCredential(BUILD_BOX, credential('saved'));
+        const file = path.join(dir, 'connected-source-secrets.json');
+        const secrets = JSON.parse(fs.readFileSync(file, 'utf8'));
+        secrets[field][BUILD_BOX] = '';
+        fs.writeFileSync(file, JSON.stringify(secrets));
+        expect(store().readDeviceCredential(BUILD_BOX)).toMatchObject({
+          state: 'unreadable',
+        });
+      }
+    );
+
+    it('preserves both halves when the OS availability check throws', () => {
+      addOne();
+      store().writeDeviceCredential(BUILD_BOX, credential('saved'));
+      const locked = store({
+        encryption: {
+          ...fakeEncryption(),
+          isAvailable: () => {
+            throw new Error('locked');
+          },
+        },
+      });
+      expect(locked.readDeviceCredential(BUILD_BOX)).toEqual({
+        state: 'unreadable',
+        reason: 'encryption-unavailable',
+      });
+      expect(store().readDeviceCredential(BUILD_BOX)).toEqual({
+        state: 'ok',
+        credential: credential('saved'),
+      });
+    });
+
+    it('preserves stored bytes that cannot be decrypted', () => {
       const target = store();
       addOne(target);
       target.writeDeviceCredential(BUILD_BOX, credential('device-token-value'));
@@ -480,8 +534,9 @@ describe('ConnectedSourceStore', () => {
           devices: { [BUILD_BOX]: 'bm90LWRlY3J5cHRhYmxl' },
         })
       );
-      expect(target.readDeviceToken(BUILD_BOX)).toBeNull();
-      expect(target.readDeviceKeypair(BUILD_BOX)).toBeNull();
+      expect(target.readDeviceCredential(BUILD_BOX)).toMatchObject({
+        state: 'unreadable',
+      });
     });
 
     it('clears the token and lowers the flag', () => {
@@ -489,10 +544,10 @@ describe('ConnectedSourceStore', () => {
       addOne(target);
       target.writeDeviceCredential(BUILD_BOX, credential('device-token-value'));
       target.clearDeviceToken(BUILD_BOX);
-      expect(target.readDeviceToken(BUILD_BOX)).toBeNull();
-      // Both halves, always. A device nobody can present and a token no device
-      // can present are the same unusable state, reached two different ways.
-      expect(target.readDeviceKeypair(BUILD_BOX)).toBeNull();
+      expect(target.readDeviceCredential(BUILD_BOX)).toEqual({
+        state: 'absent',
+        identity: null,
+      });
       expect(target.get(BUILD_BOX)?.hasDeviceCredential).toBe(false);
     });
 
@@ -507,8 +562,14 @@ describe('ConnectedSourceStore', () => {
       // promise: quit Exawatt overnight and it is still the device this
       // source approved, holding the token that source issued to it.
       const relaunched = store();
-      expect(relaunched.readDeviceKeypair(BUILD_BOX)).toEqual(DEVICE_KEYPAIR);
-      expect(relaunched.readDeviceToken(BUILD_BOX)).toBe('device-token-value');
+      expect(relaunched.readDeviceCredential(BUILD_BOX)).toMatchObject({
+        state: 'ok',
+        credential: { keypair: DEVICE_KEYPAIR },
+      });
+      expect(relaunched.readDeviceCredential(BUILD_BOX)).toMatchObject({
+        state: 'ok',
+        credential: { token: 'device-token-value' },
+      });
     });
 
     it('fails closed rather than storing a private key without OS encryption', () => {
@@ -527,7 +588,10 @@ describe('ConnectedSourceStore', () => {
       expect(
         fs.existsSync(path.join(dir, 'connected-source-secrets.json'))
       ).toBe(false);
-      expect(target.readDeviceKeypair(BUILD_BOX)).toBeNull();
+      expect(target.readDeviceCredential(BUILD_BOX)).toEqual({
+        state: 'absent',
+        identity: null,
+      });
       expect(target.get(BUILD_BOX)?.hasDeviceCredential).toBe(false);
     });
 
@@ -550,7 +614,10 @@ describe('ConnectedSourceStore', () => {
         ).toEqual({ ok: false, reason: 'invalid-keypair' });
       }
 
-      expect(target.readDeviceToken(BUILD_BOX)).toBeNull();
+      expect(target.readDeviceCredential(BUILD_BOX)).toEqual({
+        state: 'absent',
+        identity: null,
+      });
       expect(target.get(BUILD_BOX)?.hasDeviceCredential).toBe(false);
     });
 
@@ -570,8 +637,10 @@ describe('ConnectedSourceStore', () => {
         JSON.stringify({ tokens: secrets.tokens })
       );
 
-      expect(target.readDeviceKeypair(BUILD_BOX)).toBeNull();
-      expect(target.readDeviceToken(BUILD_BOX)).toBe('device-token-value');
+      expect(target.readDeviceCredential(BUILD_BOX)).toEqual({
+        state: 'absent',
+        identity: null,
+      });
     });
 
     it('lets a cleared source pair again cleanly', () => {
@@ -586,8 +655,14 @@ describe('ConnectedSourceStore', () => {
           credential('second-token', SECOND_KEYPAIR)
         )
       ).toEqual({ ok: true });
-      expect(target.readDeviceToken(BUILD_BOX)).toBe('second-token');
-      expect(target.readDeviceKeypair(BUILD_BOX)).toEqual(SECOND_KEYPAIR);
+      expect(target.readDeviceCredential(BUILD_BOX)).toMatchObject({
+        state: 'ok',
+        credential: { token: 'second-token' },
+      });
+      expect(target.readDeviceCredential(BUILD_BOX)).toMatchObject({
+        state: 'ok',
+        credential: { keypair: SECOND_KEYPAIR },
+      });
       expect(target.get(BUILD_BOX)?.hasDeviceCredential).toBe(true);
     });
   });
@@ -600,8 +675,10 @@ describe('ConnectedSourceStore', () => {
 
       expect(target.remove(BUILD_BOX)).toBe(true);
       expect(target.list()).toEqual([]);
-      expect(target.readDeviceToken(BUILD_BOX)).toBeNull();
-      expect(target.readDeviceKeypair(BUILD_BOX)).toBeNull();
+      expect(target.readDeviceCredential(BUILD_BOX)).toEqual({
+        state: 'absent',
+        identity: null,
+      });
 
       const secrets = fs.readFileSync(
         path.join(dir, 'connected-source-secrets.json'),
@@ -630,8 +707,14 @@ describe('ConnectedSourceStore', () => {
       target.remove(BUILD_BOX);
 
       expect(target.list().map(r => r.id)).toEqual([SECOND_BOX]);
-      expect(target.readDeviceToken(SECOND_BOX)).toBe('second-token');
-      expect(target.readDeviceKeypair(SECOND_BOX)).toEqual(SECOND_KEYPAIR);
+      expect(target.readDeviceCredential(SECOND_BOX)).toMatchObject({
+        state: 'ok',
+        credential: { token: 'second-token' },
+      });
+      expect(target.readDeviceCredential(SECOND_BOX)).toMatchObject({
+        state: 'ok',
+        credential: { keypair: SECOND_KEYPAIR },
+      });
     });
 
     it('reports false for an unknown source', () => {

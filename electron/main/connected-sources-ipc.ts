@@ -187,6 +187,8 @@ function sourceRuntime(): ConnectedSourceRuntime {
          * only by watching.
          */
         knownIdentity: context.knownIdentity,
+        recordDiagnostic: (event, fields) =>
+          writeLine('acts', event, fields ?? {}),
         store: sourceStore(),
         openTunnel: openSshTunnel,
         resolveCredential: (transport, dependencies) => {

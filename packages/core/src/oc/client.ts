@@ -65,6 +65,8 @@ export interface OCClientConfig {
   token?: string;
   password?: string;
   requestTimeoutMs?: number;
+  /** Disable when the enclosing session replaces the entire transport on drop. */
+  autoReconnect?: boolean;
   reconnectDelayMs?: number;
   maxReconnectDelay?: number;
   clientId?: OCGatewayClientId;
@@ -221,7 +223,7 @@ export class OCClient extends TypedEmitter<CoreEventMap> {
 
   async connect(): Promise<void> {
     const attempt = ++this.connectAttempt;
-    this.shouldReconnect = true;
+    this.shouldReconnect = this.config.autoReconnect !== false;
     await this._initKeypair();
     // A `disconnect()` (or a newer `connect()`) that landed while the identity
     // was being prepared owns this client now. Opening a socket anyway would

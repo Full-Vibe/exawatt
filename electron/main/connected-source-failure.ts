@@ -76,6 +76,25 @@ export const BOOTSTRAP_FAILURE_TO_SOURCE_FAILURE: Readonly<
   unknown: 'unknown',
 };
 
+/** A bootstrap fault or an invalid target can also map to "unknown".
+ * Only an unclassified SSH outage on an already paired device can
+ * safely retry without reading the Gateway secret again. */
+export function retryTunnelFailure(
+  failure: SshTunnelFailureClass,
+  paired: boolean
+): boolean {
+  switch (failure) {
+    case 'host-unreachable':
+    case 'gateway-down':
+      return true;
+    case 'auth-rejected':
+    case 'invalid-target':
+      return false;
+    case 'unknown':
+      return paired;
+  }
+}
+
 /**
  * Does a source's refusal mention any of these?
  *

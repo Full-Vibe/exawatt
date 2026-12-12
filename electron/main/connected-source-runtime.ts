@@ -357,6 +357,13 @@ export class ConnectedSourceRuntime {
    * server the operator has not already paired with.
    */
   async connect(sourceId: string): Promise<ConnectSourceResult> {
+    return this.connectSource(sourceId, 'operator');
+  }
+
+  private async connectSource(
+    sourceId: string,
+    mode: 'operator' | 'resume'
+  ): Promise<ConnectSourceResult> {
     if (this.disposed) {
       return {
         ok: false,
@@ -378,7 +385,7 @@ export class ConnectedSourceRuntime {
     }
 
     const entry = this.ensureSession(record);
-    const result = await entry.session.connect();
+    const result = await entry.session.connect(mode);
     if (this.disposed) {
       return {
         ok: false,
@@ -456,7 +463,11 @@ export class ConnectedSourceRuntime {
       .list()
       .filter(record => record.hasDeviceCredential);
     await Promise.allSettled(
-      records.map(record => this.connect(record.id).catch(() => undefined))
+      records.map(record =>
+        this.connectSource(record.id, 'resume').catch(() => {
+          this.deps.recordDiagnostic?.('connected-sources.resume-failed', {});
+        })
+      )
     );
   }
 

@@ -30,6 +30,7 @@ import {
   type ConnectedGatewayClient,
   type ConnectedGatewaySessionDeps,
 } from './connected-gateway';
+import type { DeviceCredentialRead } from './connected-source-store';
 import type { GatewayIdentity } from './gateway-identity';
 import type {
   GatewayBootstrapFailure,
@@ -542,8 +543,13 @@ function createFakeStore(initial: Record<string, string> = {}) {
     refuseEncryption(): void {
       refuseWrites = true;
     },
-    readDeviceToken: vi.fn((id: string) => tokens.get(id) ?? null),
-    readDeviceKeypair: vi.fn((id: string) => keypairs.get(id) ?? null),
+    readDeviceCredential: vi.fn((id: string): DeviceCredentialRead => {
+      const keypair = keypairs.get(id);
+      const token = tokens.get(id);
+      return keypair && token
+        ? { state: 'ok', credential: { keypair, token } }
+        : { state: 'absent', identity: keypair ?? null };
+    }),
     writeDeviceCredential: vi.fn(
       (id: string, credential: { token: string; keypair: OCDeviceKeypair }) => {
         writes.push({ id, ...credential });
@@ -735,7 +741,10 @@ function createHarness(options: HarnessOptions = {}) {
     stderr: '',
   }));
 
+  const recordDiagnostic = vi.fn();
+  const now = vi.fn(() => clock);
   const deps: ConnectedGatewaySessionDeps = {
+    recordDiagnostic,
     store,
     openTunnel,
     resolveCredential,
@@ -753,7 +762,7 @@ function createHarness(options: HarnessOptions = {}) {
       clients.push(client);
       return client as unknown as ConnectedGatewayClient;
     },
-    now: () => clock,
+    now,
     setTimer: timers.setTimer,
     clearTimer: timers.clearTimer,
     ...(options.maxReconnectAttempts === undefined
@@ -775,6 +784,8 @@ function createHarness(options: HarnessOptions = {}) {
     tunnels,
     clients,
     phases,
+    recordDiagnostic,
+    now,
     openTunnel,
     resolveCredential,
     remoteExec,
@@ -962,6 +973,83 @@ describe('ConnectedGatewaySession — connecting', () => {
 });
 
 describe('ConnectedGatewaySession — credential custody', () => {
+  it.each([sshAliasRecord(), manualRecord(), loopbackRecord()])(
+    'never bootstraps over unreadable $id credentials',
+    async record => {
+      const h = createHarness({ record });
+      h.store.readDeviceCredential.mockReturnValue({
+        state: 'unreadable',
+        reason: 'malformed',
+      });
+      for (const mode of ['operator', 'resume'] as const) {
+        expect(await h.session.connect(mode)).toMatchObject({
+          failure: 'credential-unreadable',
+        });
+        expect(h.timers.pending.size).toBe(0);
+      }
+      expect(h.resolveCredential).not.toHaveBeenCalled();
+      expect(h.store.clearDeviceToken).not.toHaveBeenCalled();
+      expect(h.store.writeDeviceCredential).not.toHaveBeenCalled();
+      expect(h.openTunnel).not.toHaveBeenCalled();
+    }
+  );
+
+  it('never pairs on a timer when the saved credential disappears or becomes unreadable', async () => {
+    for (const state of ['absent', 'unreadable'] as const) {
+      const h = createHarness({ storedTokens: { [SOURCE_ID]: DEVICE_TOKEN } });
+      await h.session.connect();
+      h.store.readDeviceCredential.mockReturnValue(
+        state === 'absent'
+          ? { state, identity: null }
+          : { state, reason: 'encryption-unavailable' }
+      );
+      h.tunnels[0]!.drop(null);
+      h.timers.fireNext();
+      await vi.waitFor(() => expect(h.session.phase).toBe('failed'));
+      expect(h.resolveCredential).not.toHaveBeenCalled();
+      expect(h.store.clearDeviceToken).not.toHaveBeenCalled();
+      expect(h.timers.pending.size).toBe(0);
+    }
+  });
+
+  it('keeps one ladder alive after unknown SSH failures and thrown reconnect or refresh steps', async () => {
+    const h = createHarness({
+      storedTokens: { [SOURCE_ID]: DEVICE_TOKEN },
+      tunnelFailures: ['unknown'],
+    });
+    expect(await h.session.connect()).toMatchObject({ failure: 'unknown' });
+    expect(h.session.phase).toBe('reconnecting');
+    h.openTunnel.mockRejectedValueOnce(new Error('secret'));
+    h.timers.fireNext();
+    await vi.waitFor(() =>
+      expect(h.recordDiagnostic).toHaveBeenCalledWith(
+        'connected-sources.step-failed',
+        { step: 'reconnect' }
+      )
+    );
+    expect(h.timers.pending.size).toBe(1);
+    h.timers.fireNext();
+    await vi.waitFor(() => expect(h.session.phase).toBe('connected'));
+    expect(h.clients[0]!.config.autoReconnect).toBe(false);
+    h.now.mockImplementationOnce(() => {
+      throw new Error('secret');
+    });
+    h.timers.fireNext();
+    await vi.waitFor(() =>
+      expect(h.recordDiagnostic).toHaveBeenCalledWith(
+        'connected-sources.step-failed',
+        { step: 'resnapshot' }
+      )
+    );
+    expect(h.timers.pending.size).toBe(1);
+    h.timers.fireNext();
+    await vi.waitFor(() => expect(h.session.phase).toBe('connected'));
+    expect(h.resolveCredential).not.toHaveBeenCalled();
+    expect(JSON.stringify(h.recordDiagnostic.mock.calls)).not.toContain(
+      'secret'
+    );
+  });
+
   it('reuses a stored device token and never bootstraps again', async () => {
     const harness = createHarness({
       storedTokens: { [SOURCE_ID]: DEVICE_TOKEN },
@@ -1027,8 +1115,11 @@ describe('ConnectedGatewaySession — credential custody', () => {
 
     expect(result.ok).toBe(true);
     expect(harness.session.phase).toBe('connected');
-    // No credential is claimed, so the next launch simply bootstraps again.
-    expect(harness.store.clearDeviceToken).toHaveBeenCalledWith(SOURCE_ID);
+    expect(harness.store.clearDeviceToken).not.toHaveBeenCalled();
+    expect(harness.recordDiagnostic).toHaveBeenCalledWith(
+      'connected-sources.credential-write-failed',
+      expect.anything()
+    );
   });
 
   it('requests exactly the operator.read scope', async () => {

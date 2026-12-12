@@ -298,6 +298,21 @@ describe('OCClient', () => {
     expect(handler).toHaveBeenCalledTimes(1);
   });
 
+  it('leaves reconnect to the session even when its teardown is delayed', async () => {
+    vi.useFakeTimers();
+    const client = new OCClient({
+      url: 'ws://127.0.0.1:18789',
+      autoReconnect: false,
+    });
+    const { connectPromise, socket } = await beginConnect(client);
+    await completeHandshake(socket);
+    await connectPromise;
+    socket.close();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(MockWebSocket.instances).toHaveLength(1);
+    client.disconnect();
+  });
+
   it('reconnects after websocket close', async () => {
     vi.useFakeTimers();
     const client = new OCClient({
@@ -522,7 +537,7 @@ describe('OCClient', () => {
   });
 
   describe('an answer versus silence (BUG-146)', () => {
-    it("marks a refusal the Gateway answered with, so a caller can tell it from a timeout", async () => {
+    it('marks a refusal the Gateway answered with, so a caller can tell it from a timeout', async () => {
       const client = new OCClient({ url: 'ws://127.0.0.1:18789' });
       const { connectPromise, socket } = await beginConnect(client);
       const settled = connectPromise.then(

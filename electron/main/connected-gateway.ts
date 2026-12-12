@@ -35,8 +35,13 @@ import {
   TUNNEL_FAILURE_TO_SOURCE_FAILURE,
   classifyAuthorityRefusal,
   classifyHandshakeFailure,
+  retryTunnelFailure,
 } from './connected-source-failure';
-import type { ConnectedSourceStore } from './connected-source-store';
+import type { DiagnosticRecorder } from './diagnostics-log';
+import type {
+  ConnectedSourceStore,
+  DeviceCredentialRead,
+} from './connected-source-store';
 import type {
   GatewayBootstrapFacts,
   RemoteExec,
@@ -179,6 +184,9 @@ const CANCELLED: ConnectionCancelled = {
  */
 export type ConnectResult = SnapshotResult;
 
+/** Transport can distinguish causes the public failure class collapses. */
+type AttemptResult = SnapshotResult & { retryTunnel?: boolean };
+
 /** The protocol client this session drives. */
 export type ConnectedGatewayClient = OCGatewayClient & {
   connect(): Promise<void>;
@@ -203,8 +211,7 @@ export type ConnectedGatewayClient = OCGatewayClient & {
 export interface ConnectedGatewaySessionDeps {
   store: Pick<
     ConnectedSourceStore,
-    | 'readDeviceToken'
-    | 'readDeviceKeypair'
+    | 'readDeviceCredential'
     | 'writeDeviceCredential'
     | 'clearDeviceToken'
     | 'setGrantedAuthority'
@@ -218,6 +225,7 @@ export interface ConnectedGatewaySessionDeps {
   setTimer: (fn: () => void, ms: number) => unknown;
   clearTimer: (handle: unknown) => void;
   maxReconnectAttempts?: number;
+  recordDiagnostic?: DiagnosticRecorder;
   /**
    * The identity Exawatt last observed behind this source, when it holds one.
    *
@@ -354,7 +362,11 @@ function countAutomations(payload: unknown): number {
 }
 
 /** Only outages heal by waiting. Credentials, config, and identity need a person. */
-function retryableConnectionFailure(failure: SourceFailureClass): boolean {
+function retryableConnectionFailure({
+  failure,
+  retryTunnel,
+}: Extract<AttemptResult, { outcome: 'failed' }>): boolean {
+  if (retryTunnel !== undefined) return retryTunnel;
   return failure === 'host-unreachable' || failure === 'gateway-down';
 }
 
@@ -448,6 +460,8 @@ export class ConnectedGatewaySession {
 
   private reconnectTimer: unknown = null;
   private reconnectAttempts = 0;
+  /** A first Connect may outlast an outage. A resume may never start pairing. */
+  private pairingRequested = false;
   private periodicResnapshotTimer: unknown = null;
   private coalescedResnapshotTimer: unknown = null;
   private resnapshotInFlight: Promise<SnapshotResult> | null = null;
@@ -558,7 +572,9 @@ export class ConnectedGatewaySession {
    * button in the product and it calls straight through to here, so this is
    * not a defensive nicety: it is the ordinary path.
    */
-  async connect(): Promise<ConnectResult> {
+  async connect(
+    mode: 'operator' | 'resume' = 'operator'
+  ): Promise<ConnectResult> {
     const generation = ++this.generation;
     this.detached = false;
     this.clearReconnectTimer();
@@ -566,14 +582,12 @@ export class ConnectedGatewaySession {
     this.retrying = false;
     await this.teardownConnection();
     if (!this.isCurrent(generation)) return CANCELLED;
+    this.pairingRequested = mode === 'operator';
     const result = await this.establish(generation);
     // Whoever overtook this attempt owns the phase now.
     if (result.outcome === 'cancelled') return result;
     if (!result.ok) {
-      if (
-        result.outcome === 'failed' &&
-        retryableConnectionFailure(result.failure)
-      ) {
+      if (result.outcome === 'failed' && retryableConnectionFailure(result)) {
         // The caller still receives the first failure as its immediate answer,
         // while the saved source remains visibly Reconnecting and heals when a
         // server that was down during app launch returns.
@@ -692,7 +706,7 @@ export class ConnectedGatewaySession {
     if (this.coalescedResnapshotTimer !== null) return;
     this.coalescedResnapshotTimer = this.deps.setTimer(() => {
       this.coalescedResnapshotTimer = null;
-      void this.runResnapshot(false);
+      this.runScheduled('resnapshot');
     }, RESNAPSHOT_COALESCE_DELAY_MS);
   }
 
@@ -703,7 +717,7 @@ export class ConnectedGatewaySession {
     }
     this.periodicResnapshotTimer = this.deps.setTimer(() => {
       this.periodicResnapshotTimer = null;
-      void this.runResnapshot(false);
+      this.runScheduled('resnapshot');
     }, PERIODIC_RESNAPSHOT_INTERVAL_MS);
   }
 
@@ -1184,21 +1198,37 @@ export class ConnectedGatewaySession {
    * failed check may write: not a credential, not a port, not a phase, and not
    * a teardown, which could close the newer connection instead of this one.
    */
-  private async establish(generation: number): Promise<ConnectResult> {
-    const transport = await this.openTransport(generation);
+  private async establish(generation: number): Promise<AttemptResult> {
+    // One read, before even the alias port lookup (which uses the bootstrap).
+    const saved = this.deps.store.readDeviceCredential(this.record.id);
+    if (
+      saved.state === 'unreadable' ||
+      (!this.pairingRequested && saved.state === 'absent')
+    ) {
+      this.terminalFailure = 'credential-unreadable';
+      this.deps.recordDiagnostic?.('connected-sources.credential-unreadable', {
+        reason: saved.state === 'absent' ? 'missing-on-resume' : saved.reason,
+      });
+      return {
+        ok: false,
+        outcome: 'failed',
+        failure: 'credential-unreadable',
+        message: 'Check your keychain and reconnect this server.',
+      };
+    }
+    if (saved.state === 'ok') this.pairingRequested = false;
+    const transport = await this.openTransport(
+      generation,
+      saved.state === 'ok'
+    );
     if (!transport.ok) {
       if (transport.outcome === 'cancelled') return transport;
       this.transportUp = false;
       this.terminalFailure = transport.failure;
-      return {
-        ok: false,
-        outcome: 'failed',
-        failure: transport.failure,
-        message: transport.message,
-      };
+      return transport;
     }
 
-    const credential = await this.resolveCredential();
+    const credential = await this.resolveCredential(saved);
     if (!this.isCurrent(generation)) return CANCELLED;
     if (!credential.ok) {
       await this.teardownConnection();
@@ -1224,6 +1254,7 @@ export class ConnectedGatewaySession {
       };
     }
 
+    this.pairingRequested = false;
     const discovered = await this.discover(true, generation);
     if (!discovered.ok) {
       if (discovered.outcome === 'failed') {
@@ -1262,12 +1293,16 @@ export class ConnectedGatewaySession {
    * server differ in what they hand `ssh`, which is the tunnel owner's business
    * and validated there; from here they are one path.
    */
-  private async openTransport(generation: number): Promise<
+  private async openTransport(
+    generation: number,
+    hasStoredCredential: boolean
+  ): Promise<
     | { ok: true; port: number }
     | {
         ok: false;
         outcome: 'failed';
         failure: SourceFailureClass;
+        retryTunnel?: boolean;
         message: string;
       }
     | ConnectionCancelled
@@ -1281,11 +1316,6 @@ export class ConnectedGatewaySession {
     this.setPhase('opening-tunnel');
     let tunnelTransport = transport;
     if (transport.kind === 'ssh-alias') {
-      const keypair = this.deps.store.readDeviceKeypair(this.record.id);
-      const token = this.deps.store.readDeviceToken(this.record.id);
-      const hasStoredCredential =
-        keypair !== null && typeof token === 'string' && token.length > 0;
-
       if (!hasStoredCredential && this.resolvedAliasGatewayPort === null) {
         /*
          * An alias has nowhere for the operator to enter a Gateway port. Read
@@ -1339,7 +1369,15 @@ export class ConnectedGatewaySession {
     }
     if (!opened.ok) {
       this.pendingBootstrapFacts = null;
+      this.deps.recordDiagnostic?.('connected-sources.tunnel-failed', {
+        failure: opened.failure.class,
+        origin: opened.failure.evidence?.origin ?? 'classified',
+      });
       return {
+        retryTunnel: retryTunnelFailure(
+          opened.failure.class,
+          hasStoredCredential
+        ),
         ok: false,
         outcome: 'failed',
         failure: TUNNEL_FAILURE_TO_SOURCE_FAILURE[opened.failure.class],
@@ -1380,7 +1418,9 @@ export class ConnectedGatewaySession {
    * to mint its own would tie a persisted identity to whether that particular
    * client implementation happens to expose it.
    */
-  private async resolveCredential(): Promise<
+  private async resolveCredential(
+    saved: Exclude<DeviceCredentialRead, { state: 'unreadable' }>
+  ): Promise<
     | {
         ok: true;
         deviceToken: string | null;
@@ -1389,19 +1429,15 @@ export class ConnectedGatewaySession {
       }
     | { ok: false; failure: SourceFailureClass; message: string }
   > {
-    const identity = this.deps.store.readDeviceKeypair(this.record.id);
-    if (identity !== null) {
-      const stored = this.deps.store.readDeviceToken(this.record.id);
-      if (typeof stored === 'string' && stored.length > 0) {
-        return {
-          ok: true,
-          deviceToken: stored,
-          keypair: identity,
-          sharedSecret: null,
-        };
-      }
+    if (saved.state === 'ok') {
+      return {
+        ok: true,
+        deviceToken: saved.credential.token,
+        keypair: saved.credential.keypair,
+        sharedSecret: null,
+      };
     }
-
+    const identity = saved.identity;
     this.setPhase('bootstrapping');
     /*
      * One seam for every transport. It reads the source's own configuration
@@ -1484,6 +1520,7 @@ export class ConnectedGatewaySession {
 
     let sharedSecret: string | null = credential.sharedSecret;
     const config: OCClientConfig = {
+      autoReconnect: false,
       url: `ws://${LOOPBACK_HOST}:${port}`,
       scopes: [...SCOPES_FOR_AUTHORITY[this.grantedAuthority]],
       /*
@@ -1580,15 +1617,11 @@ export class ConnectedGatewaySession {
         keypair: credential.keypair,
       });
       if (!written.ok) {
-        /*
-         * Encryption unavailable, or the write failed. The session continues:
-         * observation is already authorized for this process, and refusing to
-         * connect would punish the operator for an OS keychain state they did
-         * not choose. What must not happen is claiming a credential Exawatt
-         * cannot read back, so the store's own flag stays false and the next
-         * launch simply bootstraps again.
-         */
-        this.deps.store.clearDeviceToken(this.record.id);
+        // A write failure does not revoke a previously stored credential.
+        this.deps.recordDiagnostic?.(
+          'connected-sources.credential-write-failed',
+          { reason: written.reason }
+        );
       }
     }
 
@@ -2145,8 +2178,27 @@ export class ConnectedGatewaySession {
     if (!exhaustedFastLadder) this.reconnectAttempts += 1;
     this.reconnectTimer = this.deps.setTimer(() => {
       this.reconnectTimer = null;
-      void this.attemptReconnect();
+      this.runScheduled('reconnect');
     }, delay);
+  }
+
+  /** A thrown step cannot silently retire the sole reconnect or liveness timer. */
+  private runScheduled(step: 'reconnect' | 'resnapshot'): void {
+    const generation = this.generation;
+    const work =
+      step === 'reconnect'
+        ? this.attemptReconnect()
+        : this.runResnapshot(false);
+    void work.catch(() => {
+      if (!this.isCurrent(generation) || this.detached) return;
+      this.deps.recordDiagnostic?.('connected-sources.step-failed', { step });
+      this.transportUp = false;
+      this.clearObservationTimers();
+      this.retrying = true;
+      this.terminalFailure = 'unknown';
+      this.setPhase('reconnecting');
+      this.scheduleReconnect();
+    });
   }
 
   private async attemptReconnect(): Promise<void> {
@@ -2167,7 +2219,7 @@ export class ConnectedGatewaySession {
       this.retrying = false;
       return;
     }
-    if (!retryableConnectionFailure(result.failure)) {
+    if (!retryableConnectionFailure(result)) {
       /*
        * A credential the source refused, an SSH login it rejected, or a
        * secret it no longer publishes. None of them is an outage, so none of

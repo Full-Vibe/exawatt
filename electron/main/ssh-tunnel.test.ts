@@ -529,6 +529,21 @@ describe('classifySshStderr', () => {
     expect(classifySshStderr(BARE_REFUSED_STDERR)).toBe('host-unreachable');
   });
 
+  it.each(['Network is down', 'Host is down', 'Connection reset by peer'])(
+    'recognises an interrupted network: %s',
+    phrase => expect(classifySshStderr(phrase)).toBe('host-unreachable')
+  );
+
+  it('keeps even ordinary words used as SSH aliases out of diagnostics', () => {
+    const failure = classifySshFailure(
+      'master agent@example.com: something new'
+    );
+    expect(failure.evidence).toEqual({ origin: 'stderr-unmatched' });
+    expect(JSON.stringify(failure.evidence)).not.toMatch(
+      /master|agent|example|com/
+    );
+  });
+
   it('falls through to unknown rather than guessing', () => {
     expect(classifySshStderr('')).toBe('unknown');
     expect(classifySshStderr('ssh exited for reasons of its own')).toBe(

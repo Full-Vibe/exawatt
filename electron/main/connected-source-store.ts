@@ -210,6 +210,36 @@ export interface DeviceCredential {
   keypair: OCDeviceKeypair;
 }
 
+/**
+ * What reading a source's device credential found (BUG-364). Three answers,
+ * because "Exawatt holds none" and "Exawatt could not read the one it holds"
+ * lead to opposite acts: the first pairs a device, and pairing over the
+ * second would mint a second device on the operator's server and read its
+ * admin-capable secret again, unasked, while the first device's credential
+ * was sitting in the keychain all along.
+ *
+ * - `ok`: both halves, readable. Present it.
+ * - `absent`: nothing usable is stored. `identity` is the device keypair when
+ *   that half is held without a token (the token was cleared or refused), so
+ *   pairing again reissues a token to the same device.
+ * - `unreadable`: something is stored and could not be read. The caller must
+ *   neither pair nor clear; the operator unlocks the keychain, or detaches.
+ */
+export type DeviceCredentialRead =
+  | { state: 'ok'; credential: DeviceCredential }
+  | { state: 'absent'; identity: OCDeviceKeypair | null }
+  | { state: 'unreadable'; reason: DeviceCredentialUnreadableReason };
+
+export type DeviceCredentialUnreadableReason =
+  /** The OS is not offering decryption right now. */
+  | 'encryption-unavailable'
+  /** The OS refused to decrypt what is stored. */
+  | 'undecryptable'
+  /** It decrypted to something that is not a credential. */
+  | 'malformed'
+  /** The secrets file itself could not be read. */
+  | 'store-unreadable';
+
 interface SecretsFileShape {
   schemaVersion: number;
   /** configured source id -> base64 of the OS-encrypted token. */
@@ -507,7 +537,7 @@ export class ConnectedSourceStore {
     // the only path that does, and it has already run.
     if (this.get(id) === null) return { ok: false, reason: 'unknown-source' };
     const encryption = this.deps.encryption;
-    if (!encryption?.isAvailable()) {
+    if (!this.encryptionAvailable(encryption)) {
       return { ok: false, reason: 'encryption-unavailable' };
     }
     try {
@@ -524,27 +554,44 @@ export class ConnectedSourceStore {
     }
   }
 
-  /** Null whenever the token is absent, undecryptable, or encryption is off. */
-  readDeviceToken(id: string): string | null {
-    return this.readSecret(this.readSecrets().tokens[id]);
-  }
-
   /**
-   * The device this source paired Exawatt as, or null when Exawatt cannot be
-   * that device any more.
+   * The device credential held for this source, or which of the two ways
+   * there is none to present. Never throws: a secrets file that cannot be
+   * read is `unreadable`, the same as a secret that cannot be decrypted.
    *
-   * Null is the answer that keeps the product honest: a caller that cannot
-   * read the identity must pair a new device rather than present the stored
-   * token, which the Gateway would refuse for a device it never issued it to.
+   * A token stored without its keypair is `absent`: it belongs to a device
+   * this process can no longer be (the state a build before paired-device
+   * storage left behind), so there is nothing here to present or to protect.
    */
-  readDeviceKeypair(id: string): OCDeviceKeypair | null {
-    const plain = this.readSecret(this.readSecrets().devices[id]);
-    if (plain === null) return null;
+  readDeviceCredential(id: string): DeviceCredentialRead {
+    let secrets: SecretsFileShape;
     try {
-      return parseDeviceKeypair(JSON.parse(plain));
+      secrets = this.readSecrets();
     } catch {
-      return null;
+      return { state: 'unreadable', reason: 'store-unreadable' };
     }
+    const storedDevice = secrets.devices[id];
+    const storedToken = secrets.tokens[id];
+    if (storedDevice === '' || storedToken === '') {
+      return { state: 'unreadable', reason: 'malformed' };
+    }
+    if (storedDevice === undefined) return { state: 'absent', identity: null };
+
+    const device = this.readSecret(storedDevice);
+    if (device.state !== 'ok') return device;
+    let keypair: OCDeviceKeypair | null;
+    try {
+      keypair = parseDeviceKeypair(JSON.parse(device.plain));
+    } catch {
+      keypair = null;
+    }
+    if (keypair === null) return { state: 'unreadable', reason: 'malformed' };
+    if (storedToken === undefined)
+      return { state: 'absent', identity: keypair };
+
+    const token = this.readSecret(storedToken);
+    if (token.state !== 'ok') return token;
+    return { state: 'ok', credential: { token: token.plain, keypair } };
   }
 
   /**
@@ -569,25 +616,42 @@ export class ConnectedSourceStore {
     this.setCredentialFlag(id, false);
   }
 
-  /**
-   * One stored secret, decrypted. Null whenever it is absent, undecryptable,
-   * or the platform will not decrypt at all.
-   *
-   * Secrets encrypted under a different OS user or keychain state are not
-   * recoverable. Reporting absence is what makes the caller pair again rather
-   * than present a broken credential as a present one, and no branch here
-   * puts the ciphertext, the plaintext, or the reason in an error.
-   */
-  private readSecret(stored: string | undefined): string | null {
-    const encryption = this.deps.encryption;
-    if (!encryption?.isAvailable()) return null;
-    if (typeof stored !== 'string' || stored.length === 0) return null;
+  private encryptionAvailable(
+    encryption: ConnectedSourceStoreDependencies['encryption']
+  ): encryption is NonNullable<ConnectedSourceStoreDependencies['encryption']> {
     try {
-      const plain = encryption.decryptString(Buffer.from(stored, 'base64'));
-      return typeof plain === 'string' && plain.length > 0 ? plain : null;
+      return encryption?.isAvailable() === true;
     } catch {
-      return null;
+      return false;
     }
+  }
+
+  /**
+   * One stored secret, decrypted, or why it could not be.
+   *
+   * A secret encrypted under a different OS user or keychain state does not
+   * decrypt, and neither does one behind a locked keychain; from here the
+   * two look alike, so neither is reported as absence. No branch puts the
+   * ciphertext, the plaintext, or the OS's own message in the answer.
+   */
+  private readSecret(
+    stored: string
+  ):
+    | { state: 'ok'; plain: string }
+    | { state: 'unreadable'; reason: DeviceCredentialUnreadableReason } {
+    const encryption = this.deps.encryption;
+    if (!this.encryptionAvailable(encryption)) {
+      return { state: 'unreadable', reason: 'encryption-unavailable' };
+    }
+    let plain: unknown;
+    try {
+      plain = encryption.decryptString(Buffer.from(stored, 'base64'));
+    } catch {
+      return { state: 'unreadable', reason: 'undecryptable' };
+    }
+    return typeof plain === 'string' && plain.length > 0
+      ? { state: 'ok', plain }
+      : { state: 'unreadable', reason: 'malformed' };
   }
 
   private setCredentialFlag(id: string, hasDeviceCredential: boolean): void {

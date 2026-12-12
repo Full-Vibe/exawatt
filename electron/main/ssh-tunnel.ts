@@ -48,6 +48,18 @@ export interface SshTunnelFailure {
   class: SshTunnelFailureClass;
   /** Bounded, redacted operator-facing detail. Never raw stderr. */
   message: string;
+  /**
+   * Present only on `unknown`: what the failure was made of, for the log, so
+   * the phrase list can grow from what `ssh` actually said (BUG-364). Never
+   * shown to the operator, and never raw stderr either.
+   */
+  evidence?: SshFailureEvidence;
+}
+
+export interface SshFailureEvidence {
+  /** `ssh` said something no pattern matched, said nothing, or never ran. */
+  origin: 'stderr-unmatched' | 'stderr-empty' | 'child-error';
+  // No excerpt. Even common dictionary words can be SSH aliases.
 }
 
 /**
@@ -192,6 +204,11 @@ function failure(failureClass: SshTunnelFailureClass): SshTunnelFailure {
     class: failureClass,
     message: bounded(FAILURE_MESSAGES[failureClass]),
   };
+}
+
+/** `unknown`, carrying what it was made of. */
+function unclassified(evidence: SshFailureEvidence): SshTunnelFailure {
+  return { ...failure('unknown'), evidence };
 }
 
 function invalidTarget(reason: InvalidTargetReason): SshTunnelFailure {
@@ -578,7 +595,9 @@ export function classifySshStderr(text: string): SshTunnelFailureClass {
  * want both, and deriving them separately would let the two drift apart.
  */
 export function classifySshFailure(text: string): SshTunnelFailure {
-  if (typeof text !== 'string' || text.length === 0) return failure('unknown');
+  if (typeof text !== 'string' || text.length === 0) {
+    return unclassified({ origin: 'stderr-empty' });
+  }
   for (const entry of STDERR_PATTERNS) {
     if (entry.pattern.test(text)) {
       return {
@@ -587,7 +606,9 @@ export function classifySshFailure(text: string): SshTunnelFailure {
       };
     }
   }
-  return failure('unknown');
+  return unclassified({
+    origin: 'stderr-unmatched',
+  });
 }
 
 /**
@@ -853,7 +874,7 @@ export async function openSshTunnel(
     }
 
     function onError() {
-      fail(failure('unknown'));
+      fail(unclassified({ origin: 'child-error' }));
     }
 
     child.once('exit', onExit);

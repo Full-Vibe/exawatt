@@ -1386,7 +1386,9 @@ describe.skipIf(ALIASES.length === 0)('live OpenClaw lifecycle', () => {
       expect(
         launch.store.listViews().some(view => view.id === detachedId)
       ).toBe(false);
-      expect(launch.store.readDeviceToken(detachedId)).toBeNull();
+      expect(launch.store.readDeviceCredential(detachedId).state).toBe(
+        'absent'
+      );
 
       // And so is the projection, in this launch and not only the next one.
       expect(launch.runtime.agents()).toEqual([]);
@@ -1587,8 +1589,7 @@ describe.skipIf(ALIASES.length < 2)('live OpenClaw identity', () => {
       },
       {
         store: {
-          readDeviceToken: () => null,
-          readDeviceKeypair: () => null,
+          readDeviceCredential: () => ({ state: 'absent', identity: null }),
           writeDeviceCredential: () => ({ ok: true as const }),
           clearDeviceToken: () => {},
           setDiscoveredGatewayPort: () => true,

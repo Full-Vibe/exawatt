@@ -345,8 +345,10 @@ describe('a Connect cancelled mid-flight', () => {
       expect(result.ok).toBe(false);
       expect(!result.ok && result.outcome).toBe('cancelled');
       expect(world.store.get(world.sourceId)).toBeNull();
-      expect(world.store.readDeviceToken(world.sourceId)).toBeNull();
-      expect(world.store.readDeviceKeypair(world.sourceId)).toBeNull();
+      expect(world.store.readDeviceCredential(world.sourceId)).toEqual({
+        state: 'absent',
+        identity: null,
+      });
       expect(world.plans.read().boundIdentities).not.toHaveProperty(
         world.sourceId
       );

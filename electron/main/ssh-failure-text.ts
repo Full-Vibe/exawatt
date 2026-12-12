@@ -104,7 +104,7 @@ export const SSH_LOGIN_PATTERNS: ReadonlyArray<{
   },
   {
     pattern:
-      /no route to host|network is unreachable|operation timed out|connection timed out|connection refused/i,
+      /no route to host|network is down|host is down|connection reset by peer|network is unreachable|operation timed out|connection timed out|connection refused/i,
     fault: 'unreachable',
     message: SSH_FAILURE_SENTENCES.ssh_port_silent,
   },
