@@ -247,7 +247,7 @@ describe('a start that hangs releases what it holds', () => {
     const { manager: sessions, recorded } = manager();
     await sessions.configurePersistence(path.join(store, 'sessions'));
     vi.spyOn(SessionIdentityStore.prototype, 'remember').mockImplementation(
-      () => never<void>()
+      () => never()
     );
 
     const starting = sessions.ensureRunning({

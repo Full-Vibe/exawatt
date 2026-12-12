@@ -48,7 +48,7 @@ describe('resolved enrichment contract against a fake compatible service', () =>
     const requests: Array<{
       path: string;
       authorization: string | undefined;
-      serviceVersion: string | undefined;
+      serviceVersion: string | string[] | undefined;
       body: Record<string, unknown>;
     }> = [];
     const server = createServer(async (request, response) => {

@@ -257,7 +257,7 @@ describe('RecentConversationCatalog', () => {
       harnesses: ['codex'],
       list: vi.fn(async () => [draft]),
     };
-    const fetchMock = vi.fn(async () =>
+    const fetchMock = vi.fn<typeof fetch>(async () =>
       serviceResponse({
         schemaVersion: 1,
         conversations: [
@@ -274,7 +274,7 @@ describe('RecentConversationCatalog', () => {
       distribution: OFFICIAL_SUMMARY_DISTRIBUTION,
       adapters: [adapter],
       cacheFile,
-      fetch: fetchMock as typeof fetch,
+      fetch: fetchMock,
     });
 
     const rows = await catalog.enrich('/project', 'signed-in-token');
@@ -319,13 +319,13 @@ describe('RecentConversationCatalog', () => {
       providerIdentity: 'community-provider-id',
       correlationKey: 'codex:private local prompt',
     };
-    const fetchMock = vi.fn(async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () => {
       throw new Error('community summaries attempted network I/O');
     });
     const catalog = new RecentConversationCatalog({
       distribution: COMMUNITY_DISTRIBUTION,
       adapters: [{ harnesses: ['codex'], list: async () => [draft] }],
-      fetch: fetchMock as typeof fetch,
+      fetch: fetchMock,
     });
 
     await expect(catalog.enrich('/project', '')).resolves.toMatchObject([
@@ -358,7 +358,7 @@ describe('RecentConversationCatalog', () => {
       providerIdentity: 'provider-id',
       correlationKey: 'codex:long raw operator prompt',
     };
-    const fetchMock = vi.fn(async () =>
+    const fetchMock = vi.fn<typeof fetch>(async () =>
       serviceResponse({
         schemaVersion: 1,
         conversations: [
@@ -375,7 +375,7 @@ describe('RecentConversationCatalog', () => {
     const catalog = new RecentConversationCatalog({
       adapters: [{ harnesses: ['codex'], list: vi.fn(async () => [draft]) }],
       cacheFile: path.join(cacheRoot, 'summaries.json'),
-      fetch: fetchMock as typeof fetch,
+      fetch: fetchMock,
       summaryEndpoint: 'https://example.test/summarize',
       hostedSummariesEnabled: () => hosted,
     });
@@ -422,14 +422,14 @@ describe('RecentConversationCatalog', () => {
       providerIdentity: 'provider-id',
       correlationKey: 'codex:long raw operator prompt',
     };
-    const fetchMock = vi.fn(async () =>
+    const fetchMock = vi.fn<typeof fetch>(async () =>
       serviceResponse({ error: 'overloaded' }, 503)
     );
     let hosted = true;
     const catalog = new RecentConversationCatalog({
       adapters: [{ harnesses: ['codex'], list: vi.fn(async () => [draft]) }],
       cacheFile: path.join(cacheRoot, 'summaries.json'),
-      fetch: fetchMock as typeof fetch,
+      fetch: fetchMock,
       summaryEndpoint: 'https://example.test/summarize',
       hostedSummariesEnabled: () => hosted,
     });
@@ -486,6 +486,7 @@ describe('RecentConversationCatalog', () => {
       description: 'Verify E&M codes use AMA guidelines',
       titleSource: 'fallback',
       needsSummary: true,
+      providerSessionId: 'provider-id',
       continuation: { kind: 'provider' },
       fingerprint: '2:100',
       summaryInput: ['Call transcript', 'Verify the E&M guidance'],
@@ -493,9 +494,9 @@ describe('RecentConversationCatalog', () => {
       correlationKey: 'codex:call transcript',
     };
     const catalog = new RecentConversationCatalog({
-      adapters: [{ list: vi.fn(async () => [draft]) }],
+      adapters: [{ harnesses: ['codex'], list: vi.fn(async () => [draft]) }],
       cacheFile,
-      fetch: vi.fn(async () =>
+      fetch: vi.fn<typeof fetch>(async () =>
         serviceResponse({
           schemaVersion: 1,
           conversations: [
@@ -506,7 +507,7 @@ describe('RecentConversationCatalog', () => {
             },
           ],
         })
-      ) as typeof fetch,
+      ),
       summaryEndpoint: 'https://example.test/summarize',
     });
 
@@ -553,6 +554,7 @@ describe('RecentConversationCatalog', () => {
       description: "Based on my exploration, here's what I found:",
       titleSource: 'native',
       needsSummary: false,
+      providerSessionId: 'provider-id',
       continuation: { kind: 'provider' },
       fingerprint: '2:100',
       summaryInput: [
@@ -563,7 +565,7 @@ describe('RecentConversationCatalog', () => {
       correlationKey: 'codex:implement the voting project',
     };
     const catalog = new RecentConversationCatalog({
-      adapters: [{ list: vi.fn(async () => [draft]) }],
+      adapters: [{ harnesses: ['codex'], list: vi.fn(async () => [draft]) }],
     });
 
     await expect(catalog.list('/project')).resolves.toEqual([

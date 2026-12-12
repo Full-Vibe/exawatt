@@ -3,6 +3,7 @@ import { EventEmitter } from 'events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ContextSummarizer,
+  type ContextSummarizerOptions,
   acceptableSubtitle,
   consumeOperatorInput,
   provisionalSubtitle,
@@ -173,23 +174,33 @@ describe('provisional and accepted context labels', () => {
   });
 });
 
+type Generators = Required<ContextSummarizerOptions>;
+
+function mockLabel() {
+  return vi.fn<Generators['generateLabel']>().mockResolvedValue({
+    label: 'Improve agent context summaries',
+    relationship: 'new_context',
+    confidence: 0.95,
+  });
+}
+
+function mockGoalVisual(dataUrl = 'data:image/jpeg;base64,YWJj') {
+  return vi.fn<Generators['generateGoalVisual']>().mockResolvedValue({
+    identityKey: 'goal-identity',
+    dataUrl,
+  });
+}
+
 describe('hosted Session context ownership', () => {
   let manager: FakeManager;
-  let generateLabel: ReturnType<typeof vi.fn>;
-  let generateGoalVisual: ReturnType<typeof vi.fn>;
+  let generateLabel: ReturnType<typeof mockLabel>;
+  let generateGoalVisual: ReturnType<typeof mockGoalVisual>;
   let service: ContextSummarizer;
 
   beforeEach(() => {
     manager = new FakeManager();
-    generateLabel = vi.fn(async () => ({
-      label: 'Improve agent context summaries',
-      relationship: 'new_context' as const,
-      confidence: 0.95,
-    }));
-    generateGoalVisual = vi.fn(async () => ({
-      identityKey: 'goal-identity',
-      dataUrl: 'data:image/jpeg;base64,YWJj',
-    }));
+    generateLabel = mockLabel();
+    generateGoalVisual = mockGoalVisual();
     service = new ContextSummarizer({
       generateLabel,
       generateGoalVisual,
@@ -727,21 +738,14 @@ describe('distribution-owned enrichment capability', () => {
  */
 describe('hosted context labels are independently controllable', () => {
   let manager: FakeManager;
-  let generateLabel: ReturnType<typeof vi.fn>;
-  let generateGoalVisual: ReturnType<typeof vi.fn>;
+  let generateLabel: ReturnType<typeof mockLabel>;
+  let generateGoalVisual: ReturnType<typeof mockGoalVisual>;
   let service: ContextSummarizer;
 
   beforeEach(() => {
     manager = new FakeManager();
-    generateLabel = vi.fn(async () => ({
-      label: 'Improve agent context summaries',
-      relationship: 'new_context' as const,
-      confidence: 0.95,
-    }));
-    generateGoalVisual = vi.fn(async () => ({
-      identityKey: 'goal-identity',
-      dataUrl: 'data:image/jpeg;base64,YWJj',
-    }));
+    generateLabel = mockLabel();
+    generateGoalVisual = mockGoalVisual();
     service = new ContextSummarizer({
       generateLabel,
       generateGoalVisual,
@@ -870,21 +874,14 @@ describe('hosted context labels are independently controllable', () => {
 
 describe('goal visuals are independently controllable', () => {
   let manager: FakeManager;
-  let generateLabel: ReturnType<typeof vi.fn>;
-  let generateGoalVisual: ReturnType<typeof vi.fn>;
+  let generateLabel: ReturnType<typeof mockLabel>;
+  let generateGoalVisual: ReturnType<typeof mockGoalVisual>;
   let service: ContextSummarizer;
 
   beforeEach(() => {
     manager = new FakeManager();
-    generateLabel = vi.fn(async () => ({
-      label: 'Improve agent context summaries',
-      relationship: 'new_context' as const,
-      confidence: 0.95,
-    }));
-    generateGoalVisual = vi.fn(async () => ({
-      identityKey: 'goal-identity',
-      dataUrl: 'data:image/jpeg;base64,YWJj',
-    }));
+    generateLabel = mockLabel();
+    generateGoalVisual = mockGoalVisual();
     service = new ContextSummarizer({
       generateLabel,
       generateGoalVisual,
@@ -1190,7 +1187,7 @@ describe('the re-entry recap is independently controllable', () => {
     expect(recaps).toMatchObject([{ id: 'live-1', awayMs: 12_000 }]);
     // The switched-off period was never checkpointed, so its output is not
     // in the prompt either.
-    const prompt = summarize.mock.calls[0][0] as string;
+    const prompt = summarize.mock.calls[0][0];
     expect(prompt).not.toContain('opted out of hearing about');
   });
 
@@ -1218,7 +1215,9 @@ describe('re-entry recap remains a separate delta feature', () => {
   it('summarizes only output produced while away', async () => {
     let now = 100_000;
     const manager = new FakeManager();
-    const summarize = vi.fn(async () => 'Tests passed; approval is waiting.');
+    const summarize = vi
+      .fn<Generators['summarize']>()
+      .mockResolvedValue('Tests passed; approval is waiting.');
     const service = new ContextSummarizer({
       recapAwayMs: 10_000,
       recapMinChars: 20,
@@ -1241,7 +1240,7 @@ describe('re-entry recap remains a separate delta feature', () => {
       id: 'live-1',
       awayMs: 12_000,
     });
-    const prompt = summarize.mock.calls[0][0] as string;
+    const prompt = summarize.mock.calls[0][0];
     expect(prompt).toContain('new tests passed');
     expect(prompt).not.toContain('old output');
   });
@@ -1270,23 +1269,16 @@ function sessionKeyedResidue(
 
 describe('a forgotten Session leaves nothing behind in main', () => {
   let manager: FakeManager;
-  let generateLabel: ReturnType<typeof vi.fn>;
-  let generateGoalVisual: ReturnType<typeof vi.fn>;
+  let generateLabel: ReturnType<typeof mockLabel>;
+  let generateGoalVisual: ReturnType<typeof mockGoalVisual>;
   let service: ContextSummarizer;
   // A real goal visual is a ~265 KB JPEG data URL; this is the same shape.
   const jpeg = `data:image/jpeg;base64,${'YWJj'.repeat(16)}`;
 
   beforeEach(() => {
     manager = new FakeManager();
-    generateLabel = vi.fn(async () => ({
-      label: 'Improve agent context summaries',
-      relationship: 'new_context' as const,
-      confidence: 0.95,
-    }));
-    generateGoalVisual = vi.fn(async () => ({
-      identityKey: 'goal-identity',
-      dataUrl: jpeg,
-    }));
+    generateLabel = mockLabel();
+    generateGoalVisual = mockGoalVisual(jpeg);
     service = new ContextSummarizer({
       generateLabel,
       generateGoalVisual,
