@@ -3,19 +3,14 @@ import * as os from 'os';
 import * as path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseRoadmap } from '@exawatt/core';
+import {
+  recordAgentSourceUse,
+  setAgentPermissionMode,
+} from '../settings-store';
 import { undoRoadmapState, writeRoadmapState } from './roadmap-writer';
 
-// This suite runs in Node, so importing the real `electron` package would run
-// its installer shim: it reads `node_modules/electron/path.txt`, and when that
-// file is briefly absent — which it is every time a sibling agent worktree
-// re-links Electron — it tries to DOWNLOAD Electron and then throws "Electron
-// failed to install correctly". Nothing here wants the binary's path, only the
-// pure logic under test, so the module is stood down rather than resolved
-// (BUG-057). The four suites that need `app` already mock it with a body.
-vi.mock('electron', () => ({}));
-// These structural writer tests use the default policy. Persistence and policy
-// overrides have their own suites; an absent Electron mock is not a settings API.
-vi.mock('../settings-store', () => ({ loadSettings: () => ({}) }));
+// Give the real settings reader the fixture's disposable profile.
+vi.mock('electron', () => ({ app: { getPath: () => roots[0] } }));
 
 const roots: string[] = [];
 
@@ -58,6 +53,65 @@ afterEach(async () => {
 });
 
 describe('roadmap state writer', () => {
+  it.each(['damaged', 'unknown-mode', 'ask-first'] as const)(
+    'requires explicit confirmation before writing with permission state %s',
+    async state => {
+      const setup = await fixture();
+      const { projectDir } = setup;
+      const mode = state === 'ask-first' ? 'prompt' : 'future-policy';
+      await fs.promises.writeFile(
+        path.join(projectDir, 'settings.json'),
+        state === 'damaged'
+          ? '{'
+          : JSON.stringify({
+              agentSources: {
+                projectLastUsed: { [projectDir]: 'claude' },
+                projectPermissionModes: { [projectDir]: { claude: mode } },
+              },
+            })
+      );
+      if (state === 'unknown-mode') {
+        recordAgentSourceUse('/other', 'codex', 1);
+        recordAgentSourceUse('/other', 'codex', 2);
+        setAgentPermissionMode(projectDir, 'codex', 'auto');
+      }
+      const request = {
+        ...setup,
+        expectedContentHash: setup.hash,
+        action: { kind: 'set-status', itemId: 'ACME-003', status: 'parked' },
+      };
+      expect((await writeRoadmapState(request)).status).toBe(
+        'permission-required'
+      );
+      expect(
+        await fs.promises.readFile(path.join(projectDir, setup.file), 'utf8')
+      ).toBe(setup.text);
+      expect(
+        (await writeRoadmapState({ ...request, confirmed: true })).status
+      ).toBe('applied');
+    }
+  );
+
+  it('keeps a fallback copy only when an edit replaces an unknown permission', async () => {
+    const { projectDir } = await fixture();
+    const saved = () =>
+      fs.readdirSync(projectDir).filter(name => name.includes('.superseded-'));
+    await fs.promises.writeFile(
+      path.join(projectDir, 'settings.json'),
+      JSON.stringify({
+        agentSources: {
+          projectPermissionModes: { [projectDir]: { claude: 'future-policy' } },
+        },
+      })
+    );
+    recordAgentSourceUse(projectDir, 'claude', 1);
+    recordAgentSourceUse(projectDir, 'claude', 2);
+    setAgentPermissionMode(projectDir, 'codex', 'auto');
+    expect(saved()).toHaveLength(0);
+    setAgentPermissionMode(projectDir, 'claude', 'prompt');
+    expect(saved()).toHaveLength(1);
+  });
+
   it('changes structural state, writes no git metadata, and supports exact undo', async () => {
     const setup = await fixture();
     const result = await writeRoadmapState({

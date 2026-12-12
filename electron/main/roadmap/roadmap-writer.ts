@@ -10,7 +10,7 @@ import {
   type RoadmapItemStatus,
   type AgentPermissionMode,
 } from '@exawatt/core';
-import { loadSettings } from '../settings-store';
+import { readProjectPermissionMode } from '../settings-store';
 import { isRepoRelativePath, resolveContainedPath } from '../contained-path';
 import type {
   RoadmapUndoResult,
@@ -206,13 +206,9 @@ function outline(lines: string[], doc: RoadmapDoc): ItemBlock[] {
 
 export function resolveRoadmapWritePermission(projectDir: string): {
   permission: typeof ROADMAP_STATE_WRITE_PERMISSION;
-  mode: AgentPermissionMode;
+  mode: AgentPermissionMode | 'unreadable';
 } {
-  const settings = loadSettings();
-  const source = settings.agentSources?.projectLastUsed[projectDir];
-  const mode = source
-    ? settings.agentSources?.projectPermissionModes[projectDir]?.[source]
-    : undefined;
+  const mode = readProjectPermissionMode(projectDir);
   return {
     permission: ROADMAP_STATE_WRITE_PERMISSION,
     // This resolver is its own seam (decision 0035), and its default IS the
@@ -454,10 +450,16 @@ export async function writeRoadmapState(
     };
   }
   const permission = resolveRoadmapWritePermission(request.projectDir);
-  if (permission.mode === 'prompt' && !request.confirmed) {
+  if (
+    (permission.mode === 'prompt' || permission.mode === 'unreadable') &&
+    !request.confirmed
+  ) {
     return {
       status: 'permission-required',
-      message: 'Ask first is enabled for this Project',
+      message:
+        permission.mode === 'unreadable'
+          ? 'Project permissions could not be read. Confirm this roadmap edit to continue.'
+          : 'Ask first is enabled for this Project',
       permission: permission.permission,
     };
   }

@@ -693,6 +693,39 @@ export function loadSettings(): StoredSettings {
 }
 
 /**
+ * An absent choice inherits the launch default. A damaged document or
+ * unfamiliar value cannot confer that default's unrestricted access.
+ * Inspect the stored keys before the general parser discards unknown modes.
+ */
+export function readProjectPermissionMode(
+  projectDir: string
+): AgentPermissionMode | 'unreadable' | undefined {
+  const read = readStoredDocument();
+  if (read.status === 'unreadable') return 'unreadable';
+  const sources = read.raw.agentSources;
+  if (sources === undefined) return undefined;
+  const invalid = () => {
+    recordStoreDiagnostic('settings.project-permission-unreadable', {});
+    return 'unreadable' as const;
+  };
+  if (!isRecord(sources)) return invalid();
+  const last = sources.projectLastUsed;
+  const modes = sources.projectPermissionModes;
+  if (last !== undefined && !isRecord(last)) return invalid();
+  if (modes === undefined) return undefined;
+  if (!isRecord(modes)) return invalid();
+  const project = modes[projectDir];
+  if (project === undefined) return undefined;
+  if (!isRecord(project)) return invalid();
+  const source = last?.[projectDir];
+  if (source === undefined && Object.keys(project).length === 0)
+    return undefined;
+  if (typeof source !== 'string' || !isSafeSourceId(source)) return invalid();
+  const mode = project[source];
+  return mode === undefined || isAgentPermissionMode(mode) ? mode : invalid();
+}
+
+/**
  * The safety controls as stored, or `unreadable` (ENG-044). `loadSettings`
  * answers an unreadable file with the recovery set, which carries no safety
  * choices; read through it, a control the operator turned on would look off.
@@ -742,11 +775,44 @@ function asStored(value: unknown): unknown {
 }
 
 /**
+ * Agent Source choices are keyed by project and source. A launch or a
+ * permission change edits a leaf. Replacing the parsed maps would silently
+ * discard an unfamiliar permission for a different project or source.
+ */
+function mergeSourceChoices(
+  current: unknown,
+  before: unknown,
+  next: unknown,
+  onReplaceUnknown: () => void
+): unknown {
+  if (current === undefined) return next;
+  if (!isRecord(next)) {
+    if (!isDeepStrictEqual(current, before)) onReplaceUnknown();
+    return next;
+  }
+  if (!isRecord(current))
+    throw new Error('Agent Source preferences need recovery');
+  const prior = isRecord(before) ? before : {};
+  const changed = Object.entries(next).filter(
+    ([key, value]) => !isDeepStrictEqual(prior[key], value)
+  );
+  return {
+    ...current,
+    ...Object.fromEntries(
+      changed.map(([key, value]) => [
+        key,
+        mergeSourceChoices(current[key], prior[key], value, onReplaceUnknown),
+      ])
+    ),
+  };
+}
+
+/**
  * The document to store: the one that was read, with only the records the
  * update changed replaced. Unknown keys and values this build could not use
  * ride through untouched.
  *
- * `superseded` names each record this write replaces whole although its
+ * `superseded` names each record or source choice replaced although its
  * stored form is not the one this build writes (a damaged record, an older
  * shape, a newer build's): the caller keeps a copy of the document first.
  */
@@ -762,6 +828,12 @@ function mergeStored(
     const understood: unknown = before[key];
     if (isDeepStrictEqual(value, understood)) continue;
     const current = raw[key];
+    if (key === 'agentSources' && value !== undefined) {
+      stored[key] = mergeSourceChoices(current, understood, value, () => {
+        if (!superseded.includes(key)) superseded.push(key);
+      });
+      continue;
+    }
     const whole =
       value === undefined ||
       !FLAT_RECORDS.has(key) ||
