@@ -101,6 +101,23 @@ describe('storage health notice', () => {
     await waitFor(() => expect(recovery('settings')).not.toBeNull());
   });
 
+  it('distinguishes a save blocked by new damage from one being retried', async () => {
+    const { push } = bridge(HEALTHY);
+    show();
+    push({
+      recovery: [
+        { store: 'workspace', canRestore: false, file: 'workspace.json' },
+      ],
+      saveFailure: { since: 1, attempts: 1 },
+    });
+    await waitFor(() =>
+      expect(saveFailure()).toHaveAttribute(
+        'data-storage-save-failure',
+        'blocked'
+      )
+    );
+  });
+
   it('offers restore and fresh for a damaged settings file, and clears once main recovers it', async () => {
     const { storage } = bridge(SETTINGS_DAMAGED);
     show();

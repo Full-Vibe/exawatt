@@ -187,6 +187,7 @@ export function StorageHealthNotice() {
     );
   if (!health) return null;
   const storage = window.electron?.storage;
+  const blocked = health.recovery.some(state => state.store === 'workspace');
   const recoveries = health.recovery.filter(state => STORES[state.store]);
   if (!storage || (!health.saveFailure && recoveries.length === 0)) return null;
   return (
@@ -194,10 +195,14 @@ export function StorageHealthNotice() {
       <div className="flex flex-col gap-2">
         {health.saveFailure && (
           <OperationReceipt
-            data-storage-save-failure=""
+            data-storage-save-failure={blocked ? 'blocked' : 'retrying'}
             state="error"
             title="Your workspace isn't saving"
-            description="Exawatt keeps retrying. Changes to your Projects and tabs since the last save are held in this window until it succeeds, so keep it open."
+            description={
+              blocked
+                ? 'Your workspace file is damaged. Copy any unsaved drafts, then reopen your workspace to choose a recovery option.'
+                : 'Exawatt keeps retrying. Keep the app open until your changes are saved.'
+            }
           />
         )}
         {recoveries.map(state => (

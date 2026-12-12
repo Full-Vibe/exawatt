@@ -276,7 +276,13 @@ export class WorkspaceSaveHealth {
         });
       }
       this.pending = null;
-      this.settle(null);
+      // A quarantine can happen on a write after the workspace has loaded.
+      // Its recovery screen isn't mounted yet, so the save notice must stay
+      // visible until the operator recovers the store.
+      this.settle({
+        since: this.streak?.since ?? this.now(),
+        attempts: (this.streak?.attempts ?? 0) + 1,
+      });
       this.lastCode = 'recovery-required';
       return;
     }

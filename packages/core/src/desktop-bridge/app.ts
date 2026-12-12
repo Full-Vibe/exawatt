@@ -343,7 +343,7 @@ export interface StorageRecoveryState {
   preservedFile?: string;
 }
 
-/** The workspace layout is not reaching disk; main keeps retrying. */
+/** The workspace layout is not reaching disk. Main retries unless a recovery choice is pending. */
 interface StorageSaveFailure {
   /** When this run of failures began (epoch ms). */
   since: number;

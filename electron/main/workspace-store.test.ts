@@ -277,6 +277,9 @@ describe('workspace queue and save health', () => {
     const { health } = saves(save);
     await expect(health.save('old')).rejects.toThrow();
     await expect(health.save('damaged')).rejects.toThrow();
+    expect(health.failure()?.attempts).toBe(2);
+    expect(vi.getTimerCount()).toBe(0);
+    health.reset();
     expect(health.failure()).toBeNull();
     await health.save('new');
     expect(vi.getTimerCount()).toBe(0);
