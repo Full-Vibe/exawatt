@@ -1235,6 +1235,26 @@ the awake clock (`electron/main/pty/awake-clock.ts`, fed by the host power
 observer), and only process output counts: the Session owner's `data` event
 names its origin, so Exawatt's exit marker is not the harness speaking.
 
+### Saved data and recovery (BUG-359)
+
+Main owns atomic file replacement in `atomic-json-file.ts`. It syncs the
+temporary file before rename and the parent directory where supported.
+The workspace, settings and closed Sessions retain one previous generation.
+A damaged document blocks writes across restarts. The storage health channel
+offers restore or a fresh start for each interlocked store, including the
+connected source registry, credentials and coworker assignments. Credential
+writes retain no previous generation. The launch sweep removes abandoned
+temporaries and SQLite snapshots. It keeps three set-asides per store and
+kind, and all copies for any store still awaiting recovery.
+
+A workspace queue turn expires after 15 seconds. An expired operation cannot
+replace the file later. Main records a failed checkpoint, retries the newest
+layout with backoff and tells windows until it succeeds. Settings updates
+start with one successful read. A field this version cannot interpret stays
+on disk through unrelated changes. A versioned record replaced as a whole
+keeps a superseded copy when normalization would lose data. Both settings
+reads and pushes distinguish unreadable state from absent preferences.
+
 ### Persistence size classes
 
 Everything Exawatt writes under Electron `userData` declares a **size class**:
