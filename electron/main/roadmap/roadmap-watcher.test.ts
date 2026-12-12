@@ -176,7 +176,10 @@ describe('roadmap watching', () => {
       expect(broadcasts.sent).toHaveLength(2);
     });
 
-    it('follows a nested roadmap recreated after discovery saw the directory missing', async () => {
+    it.each<Discovery>([
+      { status: 'none' },
+      { status: 'found', path: '/project/docs/ROADMAP.md' },
+    ])('follows a nested roadmap restored after discovery returned $status', async fallback => {
       vi.useFakeTimers();
       const opened = await watching();
       const engineering = '/project/docs/engineering';
@@ -185,12 +188,12 @@ describe('roadmap watching', () => {
       watches.existing.delete(engineering);
       active(engineering).change!('rename', 'engineering');
       await vi.advanceTimersByTimeAsync(250);
-      releaseDiscovery();
+      releaseDiscovery(fallback);
       await vi.advanceTimersByTimeAsync(0);
       watches.existing.add(engineering);
       active('/project/docs').change!('rename', 'engineering');
       await vi.advanceTimersByTimeAsync(250);
-      releaseDiscovery();
+      releaseDiscovery(fallback);
       await vi.advanceTimersByTimeAsync(0);
       active(engineering).change!('rename', 'roadmap.md');
       await vi.advanceTimersByTimeAsync(250);

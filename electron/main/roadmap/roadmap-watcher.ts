@@ -16,9 +16,7 @@ import { broadcastToWindows } from '../window-broadcast';
  * added or removed) is not dropped: the roadmap may have gone with it or
  * moved to another candidate, so discovery runs again and the watch moves
  * even if the replacement has the same path (BUG-364). Before, a watch
- * whose directory was
- * deleted stayed on the dead path and never saw the roadmap come back
- * anywhere else.
+ * whose directory was deleted never saw the roadmap come back.
  */
 const DEBOUNCE_MS = 250;
 const MAX_WATCHERS = 32;
@@ -36,10 +34,8 @@ function candidateDirectories(
   file: string | null
 ): Map<string, Set<string>> {
   const directories = new Map<string, Set<string>>();
-  const candidates = file
-    ? [path.relative(key, file)]
-    : ROADMAP_DISCOVERY_ORDER;
-  for (const candidate of candidates) {
+  // A fallback remains current only until a higher priority file returns.
+  for (const candidate of ROADMAP_DISCOVERY_ORDER) {
     let parent = key;
     for (const name of candidate.split('/')) {
       const relevant = directories.get(parent) ?? new Set<string>();
@@ -47,6 +43,7 @@ function candidateDirectories(
       directories.set(parent, relevant);
       parent = path.join(parent, name);
     }
+    if (parent === file) break;
   }
   return directories;
 }
