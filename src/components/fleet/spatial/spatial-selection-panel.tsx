@@ -148,8 +148,8 @@ function sessionOf(address: RecipientAddress | undefined): string | null {
 
 /** Unread messages one recipient sent or received, from the same reading
  *  position as Team's Chatter tab, so the two never disagree. */
-function RecipientUnread({ unread }: { unread: number }) {
-  if (unread === 0) return null;
+function RecipientUnread({ unread }: { unread: number | undefined }) {
+  if (unread === undefined || unread === 0) return null;
   return (
     <span
       data-direct-unread={unread}
@@ -293,7 +293,7 @@ function MultiSelectionCommand({
                             unread={
                               unread.get(
                                 sessionOf(direct.addresses.get(agent.id)) ?? ''
-                              ) ?? 0
+                              )
                             }
                           />
                         )}

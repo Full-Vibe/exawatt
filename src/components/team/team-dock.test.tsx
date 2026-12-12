@@ -102,7 +102,10 @@ describe('Chatter states', () => {
       empty.container.querySelector('[data-chatter-unavailable]')
     ).toBeNull();
     empty.unmount();
-    const failed = renderChatter({ status: 'error', message: 'disk' });
+    const retry = vi.fn();
+    const failed = renderChatter({ status: 'error', message: 'disk', retry });
+    fireEvent.click(failed.container.querySelector('[data-chatter-retry]')!);
+    expect(retry).toHaveBeenCalledOnce();
     expect(
       failed.container.querySelector('[data-chatter-error]')
     ).not.toBeNull();

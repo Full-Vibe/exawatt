@@ -55,7 +55,8 @@ type Mode =
 const REVIEW_GUIDE_URL = `${EXAWATT_HOSTED_ORIGIN}/guides/agents-review-each-other`;
 
 /** keys typed into these belong to them, not to the panel's roving */
-const OWNS_KEYS = 'textarea, input, select, [role="radio"], [type="submit"]';
+const OWNS_KEYS =
+  'textarea, input, select, [data-chatter-retry], [role="radio"], [type="submit"]';
 
 export function ChatterView({
   projectId,
@@ -375,7 +376,18 @@ export function ChatterView({
             className="px-3 py-4 font-ui text-chrome-label leading-5"
             style={{ color: HUD.amber }}
           >
-            Could not read agent messages. {state.message}
+            {state.message}{' '}
+            {state.retry && (
+              <button
+                type="button"
+                data-chatter-retry
+                className="rounded underline underline-offset-2 outline-none hover:opacity-80 focus-visible:ring-1 focus-visible:ring-current"
+                style={{ color: HUD.text }}
+                onClick={state.retry}
+              >
+                Try again
+              </button>
+            )}
           </p>
         ) : list.length === 0 ? (
           <p

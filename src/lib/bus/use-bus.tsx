@@ -14,6 +14,7 @@ import {
   useState,
   type ReactNode,
 } from 'react';
+import { readRetry } from '@/lib/bridge';
 import { useLatestRequest } from '@/hooks/use-latest-request';
 import { refusedSend, type BusClient } from './client';
 import { createLiveBusClient } from './live-client';
@@ -51,7 +52,117 @@ export type BusMessagesState =
   | { status: 'loading' }
   | { status: 'ok'; messages: MessageRecord[] }
   | { status: 'unavailable'; reason: string }
-  | { status: 'error'; message: string };
+  | { status: 'error'; message: string; retry?: () => void };
+
+const LOADING = { status: 'loading' } as const;
+
+/**
+ * Team and Fleet follow the same Project ledger. Only pushes racing a
+ * read need buffering: while waiting to retry the next list already owns
+ * the durable messages. One subscription covers the whole selection.
+ */
+function useLedgers(projectIds: readonly string[]) {
+  const client = useBusClient();
+  const reads = useLatestRequest();
+  const [current, setCurrent] = useState(() => ({
+    client,
+    projectIds,
+    states: new Map<string, BusMessagesState>(),
+    push: null as ((message: MessageRecord) => void) | null,
+  }));
+
+  useEffect(() => {
+    const ticket = reads.begin();
+    const retries = new Map(projectIds.map(id => [id, readRetry()]));
+    const early = new Map<string, Map<string, MessageRecord>>();
+    const states = new Map<string, BusMessagesState>();
+    const publish = (id: string, state: BusMessagesState) => {
+      states.set(id, state);
+      setCurrent({ client, projectIds, states: new Map(states), push });
+    };
+    function push(message: MessageRecord) {
+      const id = message.projectId;
+      if (!ticket.current || !retries.has(id)) return;
+      const state = states.get(id);
+      if (state?.status === 'ok') {
+        publish(id, {
+          status: 'ok',
+          messages: upsertMessage(state.messages, message),
+        });
+      } else {
+        early.get(id)?.set(message.id, message);
+      }
+    }
+    const unsubscribe = projectIds.length ? client.subscribe(push) : undefined;
+    for (const [id, retry] of retries) {
+      const load = async () => {
+        if (!ticket.current || early.has(id)) return;
+        const pending = new Map<string, MessageRecord>();
+        early.set(id, pending);
+        const result = await client.list(id);
+        if (!ticket.current) return;
+        early.delete(id);
+        if (result.ok) {
+          retry.reset();
+          let messages = result.records;
+          for (const message of pending.values())
+            messages = upsertMessage(messages, message);
+          publish(id, { status: 'ok', messages });
+        } else if ('unavailable' in result) {
+          publish(id, { status: 'unavailable', reason: result.reason });
+        } else {
+          publish(id, {
+            status: 'error',
+            message: result.reason,
+            retry: () => {
+              if (!ticket.current || early.has(id)) return;
+              retry.reset();
+              publish(id, LOADING);
+              void load();
+            },
+          });
+          retry.schedule(() => void load());
+        }
+      };
+      void load();
+    }
+    return () => {
+      reads.invalidate();
+      for (const retry of retries.values()) retry.reset();
+      unsubscribe?.();
+    };
+  }, [client, projectIds, reads]);
+
+  const send = useCallback(
+    async (projectId: string, to: string, text: string) => {
+      const ticket = reads.current();
+      const result = await client.send({
+        projectId,
+        to: [to],
+        text,
+        kind: 'operator',
+      });
+      if (
+        result.ok &&
+        result.record.projectId === projectId &&
+        ticket.current
+      ) {
+        current.push?.(result.record);
+      }
+      return result;
+    },
+    [client, reads, current.push]
+  );
+
+  // Never expose the previous Project's messages while the effect switches.
+  return {
+    states:
+      current.client === client && current.projectIds === projectIds
+        ? current.states
+        : null,
+    send,
+  };
+}
 
 /**
  * One Project's messages in ledger order, kept current by the bus's push.
@@ -62,86 +173,29 @@ export function useBusMessages(projectId: string | null): {
   /** Send as operator to one Session of this Project. */
   send: (to: string, text: string) => Promise<BusSendResult>;
 } {
-  const client = useBusClient();
-  const reads = useLatestRequest();
-  const [state, setState] = useState<BusMessagesState>({ status: 'loading' });
-
-  useEffect(() => {
-    if (!projectId) {
-      reads.invalidate();
-      setState({ status: 'loading' });
-      return;
-    }
-    const ticket = reads.begin();
-    setState({ status: 'loading' });
-    // a push that lands while the read is in flight is kept and merged
-    let loaded: MessageRecord[] | null = null;
-    const early: MessageRecord[] = [];
-    const unsubscribe = client.subscribe(message => {
-      if (message.projectId !== projectId) return;
-      if (loaded === null) {
-        early.push(message);
-        return;
-      }
-      setState(current =>
-        current.status === 'ok'
-          ? { status: 'ok', messages: upsertMessage(current.messages, message) }
-          : current
-      );
-    });
-    void client.list(projectId).then(result => {
-      if (!ticket.current) return;
-      if (result.ok) {
-        loaded = early.reduce<MessageRecord[]>(
-          (messages, message) => upsertMessage(messages, message),
-          result.records
-        );
-        setState({ status: 'ok', messages: loaded });
-      } else if ('unavailable' in result) {
-        setState({ status: 'unavailable', reason: result.reason });
-      } else {
-        setState({ status: 'error', message: result.reason });
-      }
-    });
-    return () => {
-      reads.invalidate();
-      unsubscribe();
-    };
-  }, [client, projectId, reads]);
-
-  const send = useCallback(
-    async (to: string, text: string) => {
-      if (!projectId) return refusedSend('Open a Project first');
-      const result = await client.send({
-        projectId,
-        to: [to],
-        text,
-        kind: 'operator',
-      });
-      const sent = result.ok ? result.record : null;
-      if (sent && sent.projectId === projectId) {
-        setState(current =>
-          current.status === 'ok'
-            ? { status: 'ok', messages: upsertMessage(current.messages, sent) }
-            : current
-        );
-      }
-      return result;
-    },
-    [client, projectId]
+  const ids = useMemo(() => (projectId ? [projectId] : []), [projectId]);
+  const { states, send } = useLedgers(ids);
+  const sendHere = useCallback(
+    async (to: string, text: string) =>
+      projectId
+        ? send(projectId, to, text)
+        : refusedSend('Open a Project first'),
+    [projectId, send]
   );
-
-  return { state, send };
+  return {
+    state: (projectId && states?.get(projectId)) || LOADING,
+    send: sendHere,
+  };
 }
 
 /** Unread in one Project: the Chatter tab's badge. */
 export function useProjectUnread(
   projectId: string | null,
   state: BusMessagesState
-): number {
+): number | null {
   const seen = useSeenThrough(projectId);
   return useMemo(
-    () => (state.status === 'ok' ? unreadCount(state.messages, seen) : 0),
+    () => (state.status === 'ok' ? unreadCount(state.messages, seen) : null),
     [seen, state]
   );
 }
@@ -157,13 +211,11 @@ interface BusParticipant {
  * (ENG-004 V4.2, packet P5), by Session id. Each distinct Project is read
  * once and followed through one subscription, however many Agents are
  * selected; the reading position is the Chatter tab's, so the two never
- * disagree. An Agent whose Project could not be read counts nothing.
+ * disagree. An Agent whose Project could not be read has no count until recovery.
  */
 export function useSessionUnread(
   participants: readonly BusParticipant[]
 ): ReadonlyMap<string, number> {
-  const client = useBusClient();
-  const reads = useLatestRequest();
   const projectKey = [...new Set(participants.map(entry => entry.projectId))]
     .sort()
     .join('\u001f');
@@ -171,65 +223,18 @@ export function useSessionUnread(
     () => (projectKey ? projectKey.split('\u001f') : []),
     [projectKey]
   );
-  const [messages, setMessages] = useState<
-    ReadonlyMap<string, MessageRecord[]>
-  >(() => new Map());
-
-  useEffect(() => {
-    if (projectIds.length === 0) {
-      reads.invalidate();
-      setMessages(new Map());
-      return;
-    }
-    const ticket = reads.begin();
-    const wanted = new Set(projectIds);
-    // a push that lands while a Project's read is in flight is merged in
-    const loaded = new Map<string, MessageRecord[]>();
-    const early = new Map<string, MessageRecord[]>();
-    const unsubscribe = client.subscribe(message => {
-      if (!wanted.has(message.projectId)) return;
-      const current = loaded.get(message.projectId);
-      if (!current) {
-        early.set(message.projectId, [
-          ...(early.get(message.projectId) ?? []),
-          message,
-        ]);
-        return;
-      }
-      loaded.set(message.projectId, upsertMessage(current, message));
-      setMessages(new Map(loaded));
-    });
-    for (const projectId of projectIds) {
-      void client.list(projectId).then(result => {
-        if (!ticket.current || !result.ok) return;
-        loaded.set(
-          projectId,
-          (early.get(projectId) ?? []).reduce<MessageRecord[]>(
-            (records, message) => upsertMessage(records, message),
-            result.records
-          )
-        );
-        setMessages(new Map(loaded));
-      });
-    }
-    return () => {
-      reads.invalidate();
-      unsubscribe();
-    };
-  }, [client, projectIds, reads]);
-
+  const { states } = useLedgers(projectIds);
   const seen = useSeenThroughEach(projectIds);
   return useMemo(() => {
     const counts = new Map<string, number>();
     for (const { projectId, sessionId } of participants) {
-      const records = messages.get(projectId);
-      counts.set(
-        sessionId,
-        records
-          ? agentUnreadCount(records, seen.get(projectId) ?? 0, sessionId)
-          : 0
-      );
+      const state = states?.get(projectId);
+      if (state?.status === 'ok')
+        counts.set(
+          sessionId,
+          agentUnreadCount(state.messages, seen.get(projectId) ?? 0, sessionId)
+        );
     }
     return counts;
-  }, [messages, participants, seen]);
+  }, [states, participants, seen]);
 }

@@ -4,6 +4,7 @@
  * web browser, or a desktop build from before the bus) every read reports
  * `unavailable`, never an empty list.
  */
+import { callBridge, readBridge } from '@/lib/bridge';
 import { refusedSend, type BusClient, type BusReadResult } from './client';
 import type { DesktopBridge } from '@exawatt/core/desktop-bridge';
 import type { BusLedgerRead } from '@exawatt/core';
@@ -23,22 +24,19 @@ function bridgeOf(): BusBridge | null {
   return window.electron?.bus ?? null;
 }
 
-function failureMessage(reason: unknown, fallback: string): string {
-  return reason instanceof Error && reason.message ? reason.message : fallback;
-}
-
 async function read(
+  label: string,
   load: () => Promise<BusLedgerRead>
 ): Promise<BusReadResult> {
-  try {
-    const result = await load();
-    return result;
-  } catch (reason) {
-    return {
-      ok: false,
-      reason: failureMessage(reason, 'Could not read agent messages'),
-    };
-  }
+  const outcome = await readBridge(label, load, result => result.ok);
+  if (outcome.status === 'answered') return outcome.value;
+  return {
+    ok: false,
+    reason:
+      outcome.status === 'unanswered'
+        ? 'The message log took too long to respond.'
+        : outcome.message,
+  };
 }
 
 /**
@@ -58,22 +56,24 @@ export function createLiveBusClient(
       const bridge = resolve();
       if (!bridge)
         return { ok: false, unavailable: true, reason: missingBusReason() };
-      return read(() => bridge.list(projectId));
+      return read('bus.list', () => bridge.list(projectId));
     },
     async thread(projectId, a, b) {
       const bridge = resolve();
       if (!bridge)
         return { ok: false, unavailable: true, reason: missingBusReason() };
-      return read(() => bridge.thread(projectId, a, b));
+      return read('bus.thread', () => bridge.thread(projectId, a, b));
     },
     async send(request) {
       const bridge = resolve();
       if (!bridge) return refusedSend(missingBusReason());
-      try {
-        return await bridge.send(request);
-      } catch (reason) {
-        return refusedSend(failureMessage(reason, 'The message was not sent'));
-      }
+      const outcome = await callBridge('bus.send', () => bridge.send(request));
+      if (outcome.status === 'answered') return outcome.value;
+      return refusedSend(
+        outcome.status === 'unanswered'
+          ? 'Check the conversation before sending again. Delivery is unconfirmed.'
+          : outcome.message
+      );
     },
     subscribe(listener) {
       const bridge = resolve();

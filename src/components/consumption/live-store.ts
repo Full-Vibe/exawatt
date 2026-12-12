@@ -49,7 +49,7 @@ import {
   type LiveConsumptionSnapshot,
 } from '@exawatt/core';
 import { extractLocalWorkspaceProjects } from '@/lib/fleet/local-workspace-sessions';
-import { readBridge, type BridgeOutcome } from '@/lib/bridge';
+import { readBridge, readRetry, type BridgeOutcome } from '@/lib/bridge';
 import type { DemoConsumption } from './demo-source';
 import {
   LIVE_WINDOW_DAYS,
@@ -73,10 +73,6 @@ const DAY_MS = 24 * 3_600_000;
 const REPIN_MS = 60_000;
 const RESCAN_MS = 5 * 60_000;
 const REFETCH_DEBOUNCE_MS = 250;
-/** A failed pull tries again after this long, doubling up to the cap. */
-const RETRY_FIRST_MS = 5_000;
-const RETRY_CAP_MS = 60_000;
-
 export type LiveConsumptionStatus =
   /** No desktop bridge at all — the hosted web app. */
   | 'unavailable'
@@ -355,8 +351,7 @@ let listeners = new Set<() => void>();
 let started = false;
 let lastRevision = -1;
 let refetchTimer: ReturnType<typeof setTimeout> | null = null;
-let retryTimer: ReturnType<typeof setTimeout> | null = null;
-let retryDelayMs = RETRY_FIRST_MS;
+const retry = readRetry();
 let repinTimer: ReturnType<typeof setInterval> | null = null;
 let rescanTimer: ReturnType<typeof setInterval> | null = null;
 let disposers: Array<() => void> = [];
@@ -456,12 +451,7 @@ function pullFailed(): void {
   } else if (!engineStopped && state?.status !== 'retrying') {
     setState(emptyState('retrying'));
   }
-  if (retryTimer) return;
-  retryTimer = setTimeout(() => {
-    retryTimer = null;
-    void refetch();
-  }, retryDelayMs);
-  retryDelayMs = Math.min(retryDelayMs * 2, RETRY_CAP_MS);
+  retry.schedule(() => void refetch());
 }
 
 /**
@@ -509,9 +499,7 @@ async function refetch(): Promise<void> {
       }));
       const next = { snapshot, identities, projects };
       const applied = buildState(next, 'ready');
-      if (retryTimer) clearTimeout(retryTimer);
-      retryTimer = null;
-      retryDelayMs = RETRY_FIRST_MS;
+      retry.reset();
       lastRevision = Math.max(lastRevision, snapshot.scanState.revision);
       cached = next;
       setState(applied);
@@ -597,9 +585,7 @@ export function resetLiveConsumptionForTests(): void {
   disposers = [];
   if (refetchTimer) clearTimeout(refetchTimer);
   refetchTimer = null;
-  if (retryTimer) clearTimeout(retryTimer);
-  retryTimer = null;
-  retryDelayMs = RETRY_FIRST_MS;
+  retry.reset();
   if (repinTimer) clearInterval(repinTimer);
   repinTimer = null;
   if (rescanTimer) clearInterval(rescanTimer);

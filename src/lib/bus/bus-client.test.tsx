@@ -5,7 +5,7 @@ import {
   screen,
   waitFor,
 } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   busThread,
   demoBusSendResult,
@@ -305,6 +305,7 @@ describe('reading position', () => {
 
 describe('hooks', () => {
   afterEach(() => {
+    vi.useRealTimers();
     window.localStorage.clear();
     resetSeenThroughForTest();
   });
@@ -390,6 +391,59 @@ describe('hooks', () => {
     expect(result.current.agentB).toBe(2);
     act(() => markSeenThrough(PROJECT, 10));
     expect(result.current).toEqual({ project: 1, agentA: 0, agentB: 1 });
+  });
+
+  it('keeps unread unknown through a failed read and merges pushes racing recovery', async () => {
+    vi.useFakeTimers();
+    const first = message('1', 'a', 'b', 10);
+    const { bridge, push } = fakeBridge([first]);
+    const load = bridge.list;
+    bridge.list = async () => ({ ok: false, reason: 'offline' });
+    const { result } = renderHook(
+      () => {
+        const { state } = useBusMessages(PROJECT);
+        return {
+          state,
+          project: useProjectUnread(PROJECT, state),
+          agents: useSessionUnread(PARTICIPANTS),
+        };
+      },
+      { wrapper: wrapper(createLiveBusClient(() => bridge)) }
+    );
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(result.current.state.status).toBe('error');
+    expect(result.current.project).toBeNull();
+    expect(result.current.agents.has('a')).toBe(false);
+    bridge.list = async id => {
+      const read = await load(id);
+      push(message('2', 'b', 'a', 20));
+      return read;
+    };
+    await act(() => vi.advanceTimersByTimeAsync(5_000));
+    expect(result.current.project).toBe(2);
+    expect(result.current.agents.get('a')).toBe(2);
+  });
+
+  it('cancels the delayed read after retry, Project change or unmount', async () => {
+    vi.useFakeTimers();
+    const { bridge } = fakeBridge();
+    const list = vi.fn(async () => ({ ok: false as const, reason: 'offline' }));
+    bridge.list = list;
+    const { result, rerender, unmount } = renderHook(id => useBusMessages(id), {
+      initialProps: PROJECT,
+      wrapper: wrapper(createLiveBusClient(() => bridge)),
+    });
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    const state = result.current.state;
+    if (state.status !== 'error') throw new Error('expected failure');
+    await act(async () => state.retry?.());
+    expect(list).toHaveBeenCalledTimes(2);
+    rerender('/elsewhere');
+    await act(() => vi.advanceTimersByTimeAsync(5_000));
+    expect(list).toHaveBeenCalledTimes(4);
+    unmount();
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(list).toHaveBeenCalledTimes(4);
   });
 
   it('falls back to the live client outside a provider', () => {

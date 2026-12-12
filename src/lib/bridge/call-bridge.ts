@@ -101,12 +101,14 @@ const failedReads = new Set<string>();
  */
 export async function readBridge<T>(
   label: string,
-  call: () => Promise<T>
+  call: () => Promise<T>,
+  /** A typed failure can arrive as a successful IPC reply. Keep its value. */
+  accepted: (value: T) => boolean = () => true
 ): Promise<BridgeOutcome<T>> {
   const outcome = await settle(call);
-  if (outcome.status === 'answered') {
+  if (outcome.status === 'answered' && accepted(outcome.value)) {
     failedReads.delete(label);
-  } else if (outcome.status === 'failed' && !failedReads.has(label)) {
+  } else if (outcome.status !== 'unanswered' && !failedReads.has(label)) {
     failedReads.add(label);
     reportFailure(label);
   }
