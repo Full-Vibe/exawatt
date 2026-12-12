@@ -456,9 +456,13 @@ describe('RecentConversationCatalog', () => {
     hosted = true;
     fetchMock.mockRejectedValueOnce(new TypeError('fetch failed'));
     catalog.invalidate();
-    await expect(catalog.enrich('/project', 'signed-in-token')).rejects.toThrow(
-      'fetch failed'
-    );
+    await expect(
+      catalog.enrich('/project', 'signed-in-token')
+    ).rejects.toMatchObject({
+      reason: 'transport',
+      stage: 'sending',
+      status: null,
+    });
     expect(drainMainAnalyticsEvents()).toEqual([
       {
         name: 'hosted_call_failed',
