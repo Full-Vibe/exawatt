@@ -266,6 +266,32 @@ describe('a Codex card is stale only when its figures are the failed read', () =
 /* ------------------------------------------------------------------ */
 
 describe('the Google account', () => {
+  it('surfaces a failed presence check before the first successful read', () => {
+    const overview = usageOverview(
+      buildLiveConsumption({
+        nowMs: SCENARIO_NOW_MS,
+        samples: [],
+        planWindows: [],
+        windowRates: {},
+        identities: [],
+        projects: [],
+        providerPlanAccounts: [
+          {
+            source: 'antigravity',
+            status: 'unavailable',
+            failure: 'presence-unreadable',
+            observedAt: null,
+            planType: null,
+            spend: null,
+          },
+        ],
+      })
+    );
+    const google = account(overview, 'antigravity')!;
+    expect(google).toMatchObject({ health: 'unreadable', failure: 'presence-unreadable', meters: [] });
+    expect(healthLine(google, SCENARIO_NOW_MS)).toBeTruthy();
+  });
+
   it('shows the spent Gemini group as out until its reset, and binds the glyph to it', () => {
     const o = scenarioOverview(usageScenario('google-limit-reached'));
     const google = account(o, 'antigravity')!;

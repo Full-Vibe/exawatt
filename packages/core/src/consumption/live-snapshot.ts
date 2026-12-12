@@ -81,6 +81,7 @@ export type ProviderPlanAccountStatus = 'ok' | 'unavailable' | 'disabled';
  * Why the last account read produced nothing (ENG-038 slice 3). Each is its
  * own fact, so the surface can say which one instead of one blanket failure:
  *
+ * - `presence-unreadable` the local harness directory could not be checked.
  * - `not-installed`  the harness binary was not found.
  * - `no-plan`        the harness ran but reported no plan limits: it is
  *                    signed out, or signed in with an API key rather than a
@@ -91,6 +92,7 @@ export type ProviderPlanAccountStatus = 'ok' | 'unavailable' | 'disabled';
  *                    Never read as zero.
  */
 export type PlanAccountFailureCause =
+  | 'presence-unreadable'
   | 'not-installed'
   | 'no-plan'
   | 'timed-out'

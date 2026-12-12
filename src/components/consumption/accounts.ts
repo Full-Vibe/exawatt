@@ -492,6 +492,8 @@ export function forecastLine(
  *  read through ("Claude Code", "Codex"). */
 function failureSentence(cause: PlanAccountFailureCause, app: string): string {
   switch (cause) {
+    case 'presence-unreadable':
+      return `Exawatt couldn't check the ${app} folder. Check folder access and try again.`;
     case 'not-installed':
       return `${app} isn't installed on this machine.`;
     case 'no-plan':

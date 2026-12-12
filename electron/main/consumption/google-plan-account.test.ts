@@ -486,6 +486,8 @@ describe('GooglePlanAccountService', () => {
       const run = runnerOf(good());
       const svc = service({ run, antigravityHome: path.join(stateDir, 'nowhere') });
       const composite = new ProviderPlanCompositeSource(scanner(), [svc]);
+      svc.setEnabled(false);
+      svc.setEnabled(true);
       const snapshot = await composite.snapshot();
       // The composite nudges synchronously after the scanner answers, and a
       // nudge starts the run synchronously, so a run would already show.
@@ -500,10 +502,15 @@ describe('GooglePlanAccountService', () => {
       fs.symlinkSync(loop, loop);
       const svc = service({ run, antigravityHome: loop });
       const composite = new ProviderPlanCompositeSource(scanner(), [svc]);
+      svc.setEnabled(false);
+      svc.setEnabled(true);
+      expect(run).not.toHaveBeenCalled();
+      const probe = vi.spyOn(svc, 'installed');
       expect((await composite.snapshot()).providerPlanAccounts).toMatchObject([
-        { source: 'antigravity', status: 'unavailable' },
+        { source: 'antigravity', status: 'unavailable', failure: 'presence-unreadable' },
       ]);
       expect(run).not.toHaveBeenCalled();
+      expect(probe).toHaveBeenCalledTimes(1);
       fs.unlinkSync(loop);
       fs.mkdirSync(loop);
       await composite.snapshot();

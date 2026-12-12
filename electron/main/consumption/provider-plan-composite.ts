@@ -45,35 +45,40 @@ export class ProviderPlanCompositeSource implements ConsumptionScannerLike {
     private readonly accounts: readonly PlanAccountSource[]
   ) {}
 
-  /** Nudges each account whose harness the corpus has shown to exist. Until a
-   *  full scan has said which harnesses left files, no account is asked: a
-   *  machine without Codex must never start a Codex app-server. */
-  private refreshAccounts(): void {
-    if (!this.lastScanState?.firstScanComplete) return;
-    for (const account of this.accounts) {
-      if (!this.applicable(account)) continue;
-      account.maybeRefresh();
+  /** Use a single presence verdict to both gate a read and decide what the
+   *  renderer sees. Ledgered accounts are always carried, even if the corpus
+   *  is empty. Reads wait for the first complete scan. */
+  private nudge(account: PlanAccountSource): boolean | 'unreadable' {
+    const installed = account.installed?.() ?? true;
+    if (
+      installed === true &&
+      this.lastScanState?.firstScanComplete &&
+      !(this.emptySources as readonly string[]).includes(account.source)
+    ) {
+      void account.maybeRefresh();
     }
-  }
-
-  /** Whether this machine has the harness the account is read through. */
-  private applicable(account: PlanAccountSource): boolean {
-    if ((this.emptySources as readonly string[]).includes(account.source)) {
-      return false;
-    }
-    return !account.installed || account.installed() === true;
+    return installed;
   }
 
   /** Accounts carried on the snapshot: every ledgered one (the renderer
    *  judges its state), and a ledgerless one only where its harness is. */
   private carried(): PlanAccountView[] {
     return this.accounts.flatMap(source => {
-      const installed = source.installed?.();
+      const installed = this.nudge(source);
       if (installed === false) return [];
       const view = source.view();
       if (installed === 'unreadable' && view.account.status !== 'disabled') {
         // A previous observation remains useful at its true age.
-        return [{ ...view, account: { ...view.account, status: 'unavailable' as const } }];
+        return [
+          {
+            ...view,
+            account: {
+              ...view.account,
+              status: 'unavailable' as const,
+              failure: 'presence-unreadable' as const,
+            },
+          },
+        ];
       }
       return [view];
     });
@@ -89,7 +94,6 @@ export class ProviderPlanCompositeSource implements ConsumptionScannerLike {
     const snapshot = await this.scanner.snapshot(request);
     this.lastScanState = snapshot.scanState;
     this.emptySources = snapshot.emptySources;
-    this.refreshAccounts();
     const views = this.carried();
     // Every account's revision, carried or not, so the sum stays monotonic
     // when a harness appears mid-launch.
@@ -111,7 +115,7 @@ export class ProviderPlanCompositeSource implements ConsumptionScannerLike {
   }
 
   rescan(): void {
-    this.refreshAccounts();
+    for (const account of this.accounts) this.nudge(account);
     this.scanner.rescan();
   }
 

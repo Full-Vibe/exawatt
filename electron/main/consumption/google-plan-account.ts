@@ -290,6 +290,13 @@ export class GooglePlanAccountService extends PlanAccountService {
     this.antigravityHome = options.antigravityHome ?? defaultAntigravityHome();
   }
 
+  /** A live privacy toggle also nudges the service directly. Require
+   *  presence there just as we do on a scanner-driven refresh. */
+  override maybeRefresh(): Promise<void> {
+    if (!this.present && this.installed() !== true) return Promise.resolve();
+    return super.maybeRefresh();
+  }
+
   /**
    * Whether Antigravity is on this machine: its state directory exists. A
    * stat, never a read. Sticky once true, so an operator who installs it
