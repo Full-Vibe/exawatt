@@ -10,6 +10,7 @@
  * `useFleetRoadmapAttention`, which watches every open Project.
  */
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { callBridge } from '@/lib/bridge';
 import { useLatestRequest } from '@/hooks/use-latest-request';
 import {
   inferSessionLinks,
@@ -50,14 +51,16 @@ export interface RoadmapSessionDescriptor {
   turnState: RoadmapLensSessionInput['turnState'];
 }
 
+type MutationFailure = { status: 'unanswered' | 'failed'; message: string };
+
 export interface ProjectRoadmap {
   view: RoadmapLensView;
   refresh: () => void;
   write: (
     action: RoadmapWriteAction,
     confirmed?: boolean
-  ) => Promise<RoadmapWriteResult>;
-  undo: (token: string) => Promise<RoadmapUndoResult>;
+  ) => Promise<RoadmapWriteResult | MutationFailure>;
+  undo: (token: string) => Promise<RoadmapUndoResult | MutationFailure>;
 }
 
 /** `roadmap:read`-shaped result an injected source resolves to. */
@@ -299,11 +302,42 @@ export function useProjectRoadmap(
     landingsSource,
   ]);
 
-  const write = useCallback(
-    async (
-      action: RoadmapWriteAction,
-      confirmed = false
-    ): Promise<RoadmapWriteResult> => {
+  // A previous Project's completion must never start a new read of its
+  // file and supersede the current Project's view (BUG-362).
+  const mutations = useLatestRequest();
+  useEffect(() => () => mutations.invalidate(), [load, mutations]);
+  const runMutation = useCallback(
+    async <T extends RoadmapWriteResult | RoadmapUndoResult>(
+      label: 'roadmap.writeState' | 'roadmap.undoState',
+      call: () => Promise<T>
+    ): Promise<T | MutationFailure> => {
+      const ticket = mutations.begin();
+      const outcome = await callBridge(label, call);
+      if (outcome.status === 'failed')
+        return {
+          status: 'failed',
+          message: 'Couldn’t complete the roadmap request.',
+        };
+      // Main may still commit a timed-out edit. Refresh without replaying
+      // it, and keep listening for the file-change broadcast.
+      if (
+        ticket.current &&
+        (outcome.status === 'unanswered' || outcome.value.status === 'applied')
+      )
+        load();
+      return outcome.status === 'answered'
+        ? outcome.value
+        : {
+            status: 'unanswered',
+            message:
+              'Couldn’t confirm the change. Check the roadmap before trying again.',
+          };
+    },
+    [load, mutations]
+  );
+
+  const write = useCallback<ProjectRoadmap['write']>(
+    async (action, confirmed = false) => {
       const api = window.electron?.roadmap;
       if (!api?.writeState || !projectDir || read.status !== 'ok') {
         return {
@@ -312,29 +346,27 @@ export function useProjectRoadmap(
           permission: 'roadmap-state-write',
         };
       }
-      const result = await api.writeState({
-        projectDir,
-        file: read.doc.file,
-        expectedContentHash: read.doc.contentHash,
-        action,
-        confirmed,
-      });
-      if (result.status === 'applied') load();
-      return result;
+      return runMutation('roadmap.writeState', () =>
+        api.writeState({
+          projectDir,
+          file: read.doc.file,
+          expectedContentHash: read.doc.contentHash,
+          action,
+          confirmed,
+        })
+      );
     },
-    [load, projectDir, read]
+    [runMutation, projectDir, read]
   );
 
-  const undo = useCallback(
-    async (token: string): Promise<RoadmapUndoResult> => {
-      const result = (await window.electron?.roadmap?.undoState?.(token)) ?? {
-        status: 'failed' as const,
-        message: 'Roadmap undo is unavailable',
-      };
-      if (result.status === 'applied') load();
-      return result;
+  const undo = useCallback<ProjectRoadmap['undo']>(
+    async token => {
+      const api = window.electron?.roadmap;
+      if (!api?.undoState)
+        return { status: 'failed', message: 'Roadmap undo is unavailable' };
+      return runMutation('roadmap.undoState', () => api.undoState(token));
     },
-    [load]
+    [runMutation]
   );
 
   return { view, refresh: load, write, undo };

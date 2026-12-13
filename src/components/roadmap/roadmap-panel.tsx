@@ -47,11 +47,8 @@ import {
   RoadmapNoRoadmap,
   RoadmapReadError,
 } from './roadmap-empty-queue';
-import type {
-  RoadmapUndoResult,
-  RoadmapWriteAction,
-  RoadmapWriteResult,
-} from '@exawatt/core/desktop-bridge';
+import type { RoadmapWriteAction } from '@exawatt/core/desktop-bridge';
+import type { ProjectRoadmap } from './use-project-roadmap';
 
 type PanelRow =
   | { kind: 'group'; group: 'shipped' | 'parked'; label: string }
@@ -208,11 +205,8 @@ export function RoadmapPanel({
   onStartAgent?: (item: RoadmapItemView) => Promise<boolean>;
   onStartRemediation?: () => Promise<boolean>;
   onAttachSession?: (tabId: string, itemId: string) => boolean;
-  onWrite?: (
-    action: RoadmapWriteAction,
-    confirmed?: boolean
-  ) => Promise<RoadmapWriteResult>;
-  onUndo?: (token: string) => Promise<RoadmapUndoResult>;
+  onWrite?: ProjectRoadmap['write'];
+  onUndo?: ProjectRoadmap['undo'];
 }) {
   const color = projectColor ?? HUD.cyan;
   const liveUntriaged = useUntriagedFeedbackCount(
@@ -251,7 +245,7 @@ export function RoadmapPanel({
   }, []);
   const [writeState, setWriteState] = useState<
     | { phase: 'idle' }
-    | { phase: 'pending'; action: RoadmapWriteAction }
+    | { phase: 'pending' }
     | { phase: 'permission'; action: RoadmapWriteAction; message: string }
     | { phase: 'applied'; undoToken: string; message: string }
     | { phase: 'failed'; message: string }
@@ -269,14 +263,16 @@ export function RoadmapPanel({
 
   // project switch re-scopes the panel: drill resets, selection returns home
   useEffect(() => {
-    writeScope.current += 1;
     mutationInFlight.current = false;
-    if (undoTimer.current) clearTimeout(undoTimer.current);
     setWriteState({ phase: 'idle' });
     setDrillId(null);
     setSel(0);
     setShippedOpen(false);
     setParkedOpen(false);
+    return () => {
+      writeScope.current += 1;
+      if (undoTimer.current) clearTimeout(undoTimer.current);
+    };
   }, [projectDir]);
 
   // the context chip's summon (S12) opens the panel drilled into its item;
@@ -427,31 +423,43 @@ export function RoadmapPanel({
     [projectDir]
   );
 
+  // Apply and Undo share the same pending control and the same Project
+  // scope. A previous success timer cannot release a later operation.
   const mutate = useCallback(
-    async (action: RoadmapWriteAction, confirmed = false) => {
+    async (action: RoadmapWriteAction | string, confirmed = false) => {
       if (mutationInFlight.current) return;
       mutationInFlight.current = true;
       const scope = writeScope.current;
-      setWriteState({ phase: 'pending', action });
+      if (undoTimer.current) clearTimeout(undoTimer.current);
+      setWriteState({ phase: 'pending' });
       try {
-        const result = await onWrite(action, confirmed);
+        const result =
+          typeof action === 'string'
+            ? await onUndo(action)
+            : await onWrite(action, confirmed);
         if (scope !== writeScope.current) return;
-        if (result.status === 'permission-required') {
+        if (
+          result.status === 'permission-required' &&
+          typeof action !== 'string'
+        ) {
           setWriteState({
             phase: 'permission',
             action,
             message: result.message,
           });
         } else if (result.status === 'applied') {
-          if (undoTimer.current) clearTimeout(undoTimer.current);
+          const undoToken =
+            'undoToken' in result && typeof result.undoToken === 'string'
+              ? result.undoToken
+              : '';
           setWriteState({
             phase: 'applied',
-            undoToken: result.undoToken,
-            message: 'Roadmap updated',
+            undoToken,
+            message: undoToken ? 'Roadmap updated' : 'Change undone',
           });
           undoTimer.current = setTimeout(
             () => setWriteState({ phase: 'idle' }),
-            10_000
+            undoToken ? 10_000 : 2500
           );
         } else {
           setWriteState({ phase: 'failed', message: result.message });
@@ -460,25 +468,8 @@ export function RoadmapPanel({
         if (scope === writeScope.current) mutationInFlight.current = false;
       }
     },
-    [onWrite]
+    [onWrite, onUndo]
   );
-
-  const undo = useCallback(async () => {
-    if (writeState.phase !== 'applied') return;
-    if (undoTimer.current) clearTimeout(undoTimer.current);
-    const result = await onUndo(writeState.undoToken);
-    setWriteState(
-      result.status === 'applied'
-        ? { phase: 'applied', undoToken: '', message: 'Change undone' }
-        : { phase: 'failed', message: result.message }
-    );
-    if (result.status === 'applied') {
-      undoTimer.current = setTimeout(
-        () => setWriteState({ phase: 'idle' }),
-        2500
-      );
-    }
-  }, [onUndo, writeState]);
 
   const activateRow = (row: PanelRow) => {
     if (row.kind === 'group') {
@@ -769,7 +760,11 @@ export function RoadmapPanel({
             </>
           )}
           {writeState.phase === 'applied' && writeState.undoToken && (
-            <Button size="sm" variant="ghost" onClick={() => void undo()}>
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => void mutate(writeState.undoToken)}
+            >
               Undo
             </Button>
           )}
