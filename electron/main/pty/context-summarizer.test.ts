@@ -16,9 +16,12 @@ import {
 } from '../analytics-bridge';
 import {
   COMMUNITY_DISTRIBUTION,
+  CompatibleServiceProblemError,
+  CompatibleServiceUnansweredError,
   type DistributionContractV2,
 } from '@exawatt/core/distribution';
 import type { PtyReentryRecap } from '@exawatt/core/desktop-bridge';
+import goalVisualContract from '../../../contracts/services/v1/schemas/goal-visuals.schema.json';
 
 const OFFICIAL_ENRICHMENT_DISTRIBUTION = {
   ...COMMUNITY_DISTRIBUTION,
@@ -382,10 +385,18 @@ describe('hosted Session context ownership', () => {
     expect(generateGoalVisual).not.toHaveBeenCalled();
   });
 
-  it('retries one transient visual failure, then accepts the result', async () => {
+  it('retries a visual refused before generation, then accepts the result', async () => {
     vi.useFakeTimers();
     generateGoalVisual
-      .mockRejectedValueOnce(new Error('offline'))
+      .mockRejectedValueOnce(
+        new CompatibleServiceProblemError({
+          type: 'about:blank',
+          title: 'Authentication unavailable',
+          status: 503,
+          code: 'authentication_unavailable',
+          retryable: true,
+        })
+      )
       .mockResolvedValueOnce({
         identityKey: 'retried-goal',
         dataUrl: 'data:image/jpeg;base64,YWJj',
@@ -394,6 +405,8 @@ describe('hosted Session context ownership', () => {
     service.correct('session-1', 'Corrected human goal');
     await flush();
     expect(service.getGoalVisual('session-1')?.state).toBe('fallback');
+    service.setAccessToken('refreshed');
+    expect(generateGoalVisual).toHaveBeenCalledOnce();
     await vi.advanceTimersByTimeAsync(2_000);
     await flush();
     expect(generateGoalVisual).toHaveBeenCalledTimes(2);
@@ -404,6 +417,38 @@ describe('hosted Session context ownership', () => {
     });
     vi.useRealTimers();
   });
+
+  it.each([
+    new CompatibleServiceUnansweredError('transport', 'sending', null),
+    new CompatibleServiceUnansweredError('timeout', 'sending', null),
+    new CompatibleServiceUnansweredError('transport', 'reading', 200),
+    new CompatibleServiceUnansweredError('aborted', 'reading', 200),
+    ...['generation_failed', 'deadline_exceeded', 'quota_unavailable'].map(
+      code =>
+        new CompatibleServiceProblemError({
+          type: 'about:blank',
+          title: 'Unavailable',
+          status: code === 'generation_failed' ? 502 : 503,
+          code,
+          retryable: true,
+        })
+    ),
+  ])(
+    'keeps the local visual after a possibly charged request (%s)',
+    async failure => {
+      vi.useFakeTimers();
+      try {
+        generateGoalVisual.mockRejectedValueOnce(failure);
+        service.setAccessToken('jwt');
+        service.correct('session-1', 'Corrected human goal');
+        await vi.runAllTimersAsync();
+        expect(generateGoalVisual).toHaveBeenCalledOnce();
+        expect(service.getGoalVisual('session-1')?.state).toBe('fallback');
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  );
 
   it('restores only bounded ready visuals and sheds transitional state', () => {
     const ready = service.restoreGoalVisual('session-1', {
@@ -690,6 +735,65 @@ describe('distribution-owned enrichment capability', () => {
       expect.objectContaining({ retryMs: 3_600_000 })
     );
     service.stop();
+  });
+
+  it('delivers one cold generation to the Session even after a long wait', async () => {
+    vi.useFakeTimers();
+    // Node's native AbortSignal.timeout runs outside the virtual clock.
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(), ms);
+      return controller.signal;
+    });
+    let release!: () => void;
+    const reply = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    // A valid V1 image can exceed 2 MiB once the JPEG is base64-encoded.
+    const prefix = 'data:image/jpeg;base64,';
+    const limit =
+      goalVisualContract.$defs.response.properties.dataUrl.maxLength;
+    const image =
+      prefix + 'YWJj'.repeat(Math.floor((limit - prefix.length) / 4));
+    const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
+      const { identityKey } = JSON.parse(String(init?.body));
+      await reply;
+      init?.signal?.throwIfAborted();
+      return serviceResponse({
+        schemaVersion: 1,
+        identityKey,
+        dataUrl: image,
+      });
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const service = new ContextSummarizer({
+      distribution: OFFICIAL_ENRICHMENT_DISTRIBUTION,
+    });
+    try {
+      service.attach(new FakeManager() as unknown as PtySessionManager);
+      service.setAccessToken('jwt');
+      service.correct('session-1', 'Corrected human goal');
+      await vi.advanceTimersByTimeAsync(57_000);
+      release();
+      await vi.runAllTimersAsync();
+      expect(fetcher).toHaveBeenCalledOnce();
+      const ready = service.getGoalVisual('session-1');
+      if (!ready) throw new Error('Session has no visual');
+      expect(ready.state).toBe('ready');
+      expect(ready.dataUrl?.length).toBe(image.length);
+      expect(service.restoreGoalVisual('session-2', ready)?.state).toBe(
+        'ready'
+      );
+      expect(
+        service.restoreGoalVisual('session-3', {
+          ...ready,
+          dataUrl: image + 'YWJj',
+        })
+      ).toBeNull();
+    } finally {
+      timeout.mockRestore();
+      service.stop();
+    }
   });
 
   it('does not retry a goal visual response without a protocol header', async () => {

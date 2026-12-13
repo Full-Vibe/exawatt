@@ -19,6 +19,12 @@ import {
  */
 export const COMPATIBLE_SERVICE_DEADLINE_MS = 30_000;
 
+/** Leave time to receive a cold generation after the route's 58s budget. */
+const GOAL_VISUAL_DEADLINE_MS = 65_000;
+
+/** V1 measures the whole data URL, including the base64 expansion. */
+export const MAX_GOAL_VISUAL_DATA_URL_CHARS = 2_666_731;
+
 export interface CompatibleServiceCallOptions {
   fetcher?: CompatibleServiceFetch;
   /** The caller's own cancellation; it never replaces the deadline. */
@@ -303,7 +309,7 @@ function decodeGoalVisual(
     input.identityKey !== expectedIdentityKey ||
     !GOAL_IDENTITY.test(expectedIdentityKey) ||
     typeof input.dataUrl !== 'string' ||
-    input.dataUrl.length > 2_666_731 ||
+    input.dataUrl.length > MAX_GOAL_VISUAL_DATA_URL_CHARS ||
     !JPEG_DATA_URL.test(input.dataUrl)
   ) {
     throw new TypeError('goal-visual response is invalid');
@@ -430,7 +436,7 @@ export function createGoalVisual(
     request,
     [200],
     value => decodeGoalVisual(value, request.identityKey),
-    options
+    { ...options, deadlineMs: options.deadlineMs ?? GOAL_VISUAL_DEADLINE_MS }
   );
 }
 

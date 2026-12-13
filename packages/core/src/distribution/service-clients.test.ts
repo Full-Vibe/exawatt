@@ -136,16 +136,6 @@ const EVERY_OPERATION: Array<
       ),
   ],
   [
-    'goal visual',
-    options =>
-      createGoalVisual(
-        endpoint,
-        'token',
-        { schemaVersion: 1, identityKey: 'a'.repeat(64) },
-        options
-      ),
-  ],
-  [
     'feedback capability',
     options =>
       getProductFeedbackCapability(endpoint, 'token', value => value, options),
@@ -198,6 +188,26 @@ describe('every hosted call has a deadline and one classified outcome', () => {
       expect(vi.getTimerCount()).toBe(0);
     }
   );
+
+  it('bounds a cold goal visual while honoring caller cancellation', async () => {
+    vi.useFakeTimers();
+    const fetcher = vi.fn(unansweredFetch);
+    const request = { schemaVersion: 1 as const, identityKey: 'a'.repeat(64) };
+    const call = (signal?: AbortSignal) =>
+      createGoalVisual(endpoint, 'token', request, { fetcher, signal })
+        .catch((cause: unknown) => classifyCompatibleServiceFailure(cause));
+    const timedOut = call();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(fetcher.mock.calls[0][1]?.signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await timedOut).toMatchObject({ class: 'timeout' });
+
+    const caller = new AbortController();
+    const cancelled = call(caller.signal);
+    caller.abort();
+    expect(await cancelled).toMatchObject({ class: 'aborted' });
+    expect(vi.getTimerCount()).toBe(0);
+  });
 
   it('a caller may name a different deadline, and an answered call releases its timer', async () => {
     vi.useFakeTimers();

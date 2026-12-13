@@ -8,6 +8,7 @@ import {
 } from '../analytics-bridge';
 import {
   COMMUNITY_DISTRIBUTION,
+  MAX_GOAL_VISUAL_DATA_URL_CHARS,
   createContextLabel,
   createGoalVisual,
   isCompatibleServiceProblemError,
@@ -37,9 +38,15 @@ const RECAP_CALL_TIMEOUT_MS = 45_000;
 const RECAP_MAX_OUTPUT_CHARS = 256 * 1024;
 const RETRY_BASE_MS = 30_000;
 const RETRY_MAX_MS = 10 * 60_000;
-const MAX_GOAL_VISUAL_DATA_URL_CHARS = 2 * 1024 * 1024;
 const GOAL_VISUAL_RETRY_MS = 2_000;
 const GOAL_VISUAL_MAX_ATTEMPTS = 2;
+// Only these refusals precede any charge. A generation can be billed even
+// when the image is lost, and an identity key is not an idempotency key.
+const RETRYABLE_VISUAL_REFUSALS = new Set([
+  'authentication_unavailable',
+  'cache_unavailable',
+  'quota_reached',
+]);
 const PROMPT_END = '\n</untrusted-scrollback>';
 const RECAP_PROMPT =
   'You summarize what changed in a terminal session while its operator was ' +
@@ -919,6 +926,7 @@ export class ContextSummarizer extends EventEmitter<ContextSummarizerEvents> {
       !this.hostedGoalVisualsAllowed() ||
       !this.accessToken ||
       !pending ||
+      this.goalVisualRetryTimers.has(durableId) ||
       this.goalVisualInFlight.has(durableId)
     )
       return;
@@ -978,17 +986,17 @@ export class ContextSummarizer extends EventEmitter<ContextSummarizerEvents> {
         rejected,
         error: error instanceof Error ? error.message : String(error),
       });
-      const isProtocolError = isCompatibleServiceProtocolError(error);
-      const shouldRetry = isCompatibleServiceProblemError(error)
-        ? error.retryable
-        : !isProtocolError;
-      if (shouldRetry && pending.attempt < GOAL_VISUAL_MAX_ATTEMPTS) {
+      if (
+        isCompatibleServiceProblemError(error) &&
+        error.retryable &&
+        RETRYABLE_VISUAL_REFUSALS.has(error.code) &&
+        pending.attempt < GOAL_VISUAL_MAX_ATTEMPTS
+      ) {
         this.goalVisualPending.set(durableId, {
           ...pending,
           attempt: pending.attempt + 1,
         });
         const delay =
-          isCompatibleServiceProblemError(error) &&
           error.retryAfterSeconds !== null
             ? error.retryAfterSeconds * 1_000
             : GOAL_VISUAL_RETRY_MS;
@@ -1018,9 +1026,7 @@ export class ContextSummarizer extends EventEmitter<ContextSummarizerEvents> {
     const endpoint = this.goalVisualEndpoint;
     if (!endpoint) throw new Error('goal visuals are not configured');
     try {
-      return await createGoalVisual(endpoint, token, request, {
-        signal: AbortSignal.timeout(30_000),
-      });
+      return await createGoalVisual(endpoint, token, request);
     } catch (error) {
       if (this.hostedGoalVisualsAllowed()) {
         if (isCompatibleServiceProblemError(error)) {
