@@ -5,7 +5,7 @@
 This inventory records the declared distribution basis for 814 third-party
 package versions in the current macOS pnpm dependency graph. Platform binary
 families use a `<platform>` placeholder so the same policy is checkable on Linux.
-Lockfile SHA-256: `9f6f841e15c85c7bc2f4d6512b5fca97fb083eb448b17ea3f7ad667b0883fb5b`.
+Lockfile SHA-256: `a4ff6440bea61a27f92c49b69372d8300dd80316dbe50bb8098afb07043ac571`.
 
 Regenerate it on macOS
 with `pnpm licenses:generate`; `pnpm licenses:check` fails when the graph,
@@ -356,7 +356,7 @@ license texts that need special handling are preserved under
 | core-util-is                             | 1.0.2         | MIT                     |
 | cross-dirname                            | 0.1.0         | MIT                     |
 | cross-env                                | 7.0.3         | MIT                     |
-| cross-spawn                              | 7.0.6         | MIT                     |
+| cross-spawn                              | 7.1.2         | MIT                     |
 | css-tree                                 | 3.2.1         | MIT                     |
 | css.escape                               | 1.5.1         | MIT                     |
 | cssstyle                                 | 5.3.7         | MIT                     |
@@ -385,7 +385,7 @@ license texts that need special handling are preserved under
 | doctrine                                 | 2.1.0         | Apache-2.0              |
 | dom-accessibility-api                    | 0.5.16        | MIT                     |
 | dom-accessibility-api                    | 0.6.3         | MIT                     |
-| dompurify                                | 3.4.17        | (MPL-2.0 OR Apache-2.0) |
+| dompurify                                | 3.5.1         | (MPL-2.0 OR Apache-2.0) |
 | dotenv                                   | 16.6.1        | BSD-2-Clause            |
 | dotenv-expand                            | 11.0.7        | BSD-2-Clause            |
 | draco3d                                  | 1.5.7         | Apache-2.0              |
@@ -848,7 +848,7 @@ license texts that need special handling are preserved under
 | word-wrap                                | 1.2.5         | MIT                     |
 | wrap-ansi                                | 7.0.0         | MIT                     |
 | wrappy                                   | 1.0.2         | ISC                     |
-| ws                                       | 8.21.0        | MIT                     |
+| ws                                       | 8.23.2        | MIT                     |
 | xml-name-validator                       | 5.0.0         | Apache-2.0              |
 | xmlbuilder                               | 15.1.1        | MIT                     |
 | xmlchars                                 | 2.2.0         | MIT                     |
