@@ -8,3 +8,5 @@ onlyBuiltDependencies:
 
 patchedDependencies:
   cmdk: patches/cmdk.patch
+  temp@0.9.4: patches/temp.patch
+  node-gyp@12.4.0: patches/node-gyp.patch
