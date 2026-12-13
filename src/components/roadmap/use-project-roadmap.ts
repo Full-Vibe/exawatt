@@ -115,15 +115,30 @@ export function useProjectRoadmap(
   const activityReads = useLatestRequest();
 
   const load = useCallback(() => {
+    // Invalidate the previous Project even when the new one has no folder.
+    const ticket = documentReads.begin();
     const api = window.electron?.roadmap;
-    const readVia: RoadmapReadSource | undefined =
-      readSource ?? (api ? dir => api.read(dir) : undefined);
-    if (!projectDir || !readVia) {
+    if (!projectDir || (!readSource && !api)) {
       setRead({ status: 'loading' });
       return;
     }
-    const ticket = documentReads.begin();
-    void Promise.resolve(readVia(projectDir))
+    const readDocument = async (): Promise<RoadmapReadResult> => {
+      if (readSource) return readSource(projectDir);
+      const outcome = await callBridge('roadmap.read', () =>
+        api!.read(projectDir)
+      );
+      if (outcome.status === 'answered' && outcome.value.status !== 'error')
+        return outcome.value;
+      // A rejected invoke and a typed file error can both include local paths.
+      return {
+        status: 'error',
+        error:
+          outcome.status === 'unanswered'
+            ? 'The read timed out. Check the file before editing again.'
+            : 'Check that the roadmap file is accessible.',
+      };
+    };
+    void readDocument()
       .then(result => {
         if (!ticket.current) return;
         if (result.status === 'ok') {
@@ -132,7 +147,9 @@ export function useProjectRoadmap(
             file: result.file,
           });
           setRead(prev =>
-            prev.status === 'ok' && prev.doc.contentHash === doc.contentHash
+            prev.status === 'ok' &&
+            prev.doc.contentHash === doc.contentHash &&
+            prev.doc.file === doc.file
               ? prev
               : { status: 'ok', doc, mtimeMs: result.mtimeMs }
           );
@@ -142,11 +159,11 @@ export function useProjectRoadmap(
           setRead({ status: 'error', error: result.error });
         }
       })
-      .catch(reason => {
+      .catch(() => {
         if (!ticket.current) return;
         setRead({
           status: 'error',
-          error: reason instanceof Error ? reason.message : String(reason),
+          error: 'Check the roadmap file and its format.',
         });
       });
   }, [documentReads, projectDir, readSource]);
@@ -322,7 +339,9 @@ export function useProjectRoadmap(
       // it, and keep listening for the file-change broadcast.
       if (
         ticket.current &&
-        (outcome.status === 'unanswered' || outcome.value.status === 'applied')
+        (outcome.status === 'unanswered' ||
+          outcome.value.status === 'applied' ||
+          outcome.value.status === 'refused')
       )
         load();
       return outcome.status === 'answered'

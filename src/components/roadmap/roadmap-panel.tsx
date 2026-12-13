@@ -246,7 +246,13 @@ export function RoadmapPanel({
   const [writeState, setWriteState] = useState<
     | { phase: 'idle' }
     | { phase: 'pending' }
-    | { phase: 'permission'; action: RoadmapWriteAction; message: string }
+    | {
+        phase: 'permission';
+        action: RoadmapWriteAction;
+        message: string;
+        contentHash: string | undefined;
+        file: string | null;
+      }
     | { phase: 'applied'; undoToken: string; message: string }
     | { phase: 'failed'; message: string }
   >({ phase: 'idle' });
@@ -423,6 +429,20 @@ export function RoadmapPanel({
     [projectDir]
   );
 
+  // A milestone edit names a line. A new document could put a different
+  // milestone on that line, so the old permission cannot follow a refresh.
+  const contentHash = view.trust?.contentHash;
+  useLayoutEffect(() => {
+    if (
+      writeState.phase === 'permission' &&
+      (writeState.contentHash !== contentHash || writeState.file !== view.file)
+    )
+      setWriteState({
+        phase: 'failed',
+        message: 'The roadmap changed. Review the item before editing again.',
+      });
+  }, [writeState, contentHash, view.file]);
+
   // Apply and Undo share the same pending control and the same Project
   // scope. A previous success timer cannot release a later operation.
   const mutate = useCallback(
@@ -444,6 +464,8 @@ export function RoadmapPanel({
         ) {
           setWriteState({
             phase: 'permission',
+            contentHash,
+            file: view.file,
             action,
             message: result.message,
           });
@@ -468,7 +490,7 @@ export function RoadmapPanel({
         if (scope === writeScope.current) mutationInFlight.current = false;
       }
     },
-    [onWrite, onUndo]
+    [onWrite, onUndo, contentHash, view.file]
   );
 
   const activateRow = (row: PanelRow) => {
