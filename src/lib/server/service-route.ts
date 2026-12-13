@@ -125,6 +125,8 @@ export type ServiceRouteConfig<Body = undefined> = ServiceRouteBase<Body> &
     : { body: ServiceRouteBody<Body> });
 
 export interface ServiceRouteBoundary {
+  /** Retain already-started cleanup when the response deadline wins. */
+  afterResponse?: (work: Promise<void>) => void;
   authenticate: (
     token: string,
     options: AuthenticateOptions
@@ -308,6 +310,9 @@ export async function runServiceRoute<Body = undefined>(
   const settled = await Promise.race([answer, expired]);
   clearTimeout(timer);
   const expiredFirst = settled === null;
+  // The caller gets its answer now. On hosted paid routes the platform
+  // also needs to know about the handler's bounded accounting cleanup.
+  if (expiredFirst) boundary.afterResponse?.(answer.then(() => undefined));
   const ending: Ending = settled ?? {
     ...problem({
       status: 503,
