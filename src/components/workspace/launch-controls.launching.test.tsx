@@ -63,18 +63,14 @@ describe('Agent composer · launching', () => {
         roadmapItemId: undefined,
       })
     );
-    expect(recordAgentSourceUse).toHaveBeenCalledWith(
-      '/project',
-      'claude',
-      expect.any(Number)
-    );
     await settled(() =>
-      expect(setAgentPermissionMode).toHaveBeenCalledWith(
+      expect(recordAgentSourceUse).toHaveBeenCalledWith(
         '/project',
         'claude',
-        'unrestricted'
+        expect.any(Number)
       )
     );
+    expect(setAgentPermissionMode).not.toHaveBeenCalled();
     // the task draft clears after a successful launch (D24: the composer
     // is the pane of a draft tab — the surface itself stays)
     expect(screen.getByLabelText('Initial task for the new Agent')).toHaveValue(
@@ -224,15 +220,147 @@ describe('Agent composer · launching', () => {
         })
       )
     );
-    // Persisting the policy is its own async step after the launch resolves,
-    // so it is waited for rather than read off the same turn.
-    await settled(() =>
-      expect(setAgentPermissionMode).toHaveBeenCalledWith(
-        '/project',
-        'codex',
-        'auto'
-      )
+    await settled(() => expect(recordAgentSourceUse).toHaveBeenCalled());
+    expect(setAgentPermissionMode).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { status: 'unreadable' },
+    { status: 'ready', settings: {}, unreadablePermissions: 'all' },
+    {
+      status: 'ready',
+      settings: {},
+      unreadablePermissions: { '/project': 'all' },
+    },
+    {
+      status: 'ready',
+      settings: {},
+      unreadablePermissions: { '/project': ['claude'] },
+    },
+  ])(
+    'uses prompt without saving it over an unreadable permission (%j)',
+    async read => {
+      window.electron!.settings!.get = vi.fn().mockResolvedValue(read);
+      const onLaunch = vi.fn(async () => true);
+      renderComposer(
+        <AgentComposer
+          projectDir="/project"
+          projectName="Project"
+          onLaunch={onLaunch}
+        />
+      );
+      await composerReady();
+      await act(async () => {
+        fireEvent.click(startButton());
+      });
+      await settled(() => expect(recordAgentSourceUse).toHaveBeenCalled());
+      expect(onLaunch).toHaveBeenCalledWith(
+        expect.objectContaining({ permissionMode: 'prompt' })
+      );
+      expect(setAgentPermissionMode).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([
+    {
+      status: 'ready',
+      settings: {},
+      unreadablePermissions: { '/project': ['claude'] },
+    },
+    readySettings({
+      agentSources: {
+        projectLastUsed: {},
+        sourceRecency: {},
+        projectPermissionModes: { '/project': { claude: 'prompt' } },
+      },
+    }),
+  ])(
+    'rechecks the Project permission when Start is pressed (%j)',
+    async read => {
+      const onLaunch = vi.fn(async () => true);
+      renderComposer(
+        <AgentComposer
+          projectDir="/project"
+          projectName="Project"
+          onLaunch={onLaunch}
+        />
+      );
+      await composerReady();
+      window.electron!.settings!.get = vi.fn().mockResolvedValue(read);
+      fireEvent.click(startButton());
+      await settled(() => expect(recordAgentSourceUse).toHaveBeenCalled());
+      expect(onLaunch).toHaveBeenCalledWith(
+        expect.objectContaining({ permissionMode: 'prompt' })
+      );
+      expect(setAgentPermissionMode).not.toHaveBeenCalled();
+    }
+  );
+
+  it('does not overwrite a permission changed during launch', async () => {
+    let finish!: (ok: boolean) => void;
+    const onLaunch = vi.fn(
+      () =>
+        new Promise<boolean>(resolve => {
+          finish = resolve;
+        })
     );
+    renderComposer(
+      <AgentComposer
+        projectDir="/project"
+        projectName="Project"
+        onLaunch={onLaunch}
+      />
+    );
+    await composerReady();
+    fireEvent.click(startButton());
+    await settled(() => expect(onLaunch).toHaveBeenCalled());
+    window.electron!.settings!.get = vi.fn().mockResolvedValue({
+      status: 'ready',
+      settings: {},
+      unreadablePermissions: { '/project': ['claude'] },
+    });
+    await act(async () => {
+      finish(true);
+    });
+    await settled(() => expect(recordAgentSourceUse).toHaveBeenCalled());
+    expect(setAgentPermissionMode).not.toHaveBeenCalled();
+  });
+
+  it('waits for an explicit picker save and never loosens the selected mode', async () => {
+    let finish!: () => void;
+    setAgentPermissionMode.mockImplementationOnce(
+      () =>
+        new Promise<void>(resolve => {
+          finish = resolve;
+        })
+    );
+    const onLaunch = vi.fn(async () => true);
+    renderComposer(
+      <AgentComposer
+        projectDir="/project"
+        projectName="Project"
+        onLaunch={onLaunch}
+      />
+    );
+    await openSetupDrawer();
+    await chooseLauncherAxis('Permission', /Ask first/);
+    await settled(() => expect(setAgentPermissionMode).toHaveBeenCalled());
+    const get = vi.fn().mockResolvedValue(readySettings({}));
+    window.electron!.settings!.get = get;
+    await act(async () => {
+      fireEvent.click(startButton());
+    });
+    expect(get).not.toHaveBeenCalled();
+    expect(onLaunch).not.toHaveBeenCalled();
+    await act(async () => {
+      finish();
+    });
+    await settled(() => expect(recordAgentSourceUse).toHaveBeenCalled());
+    expect(get).toHaveBeenCalled();
+    expect(onLaunch).toHaveBeenCalledWith(
+      expect.objectContaining({ permissionMode: 'prompt' })
+    );
+    expect(setAgentPermissionMode).toHaveBeenCalledTimes(1);
   });
 
   it('blocks launch until the remembered Project policy is ready', async () => {
@@ -275,6 +403,9 @@ describe('Agent composer · launching', () => {
 
     // The restored policy is the one that launches — asserted through the
     // launch itself rather than a chip, because the launch is the contract.
+    window.electron!.settings!.get = vi
+      .fn()
+      .mockResolvedValue(readySettings({}));
     fireEvent.click(startButton());
     await settled(() =>
       expect(onLaunch).toHaveBeenCalledWith(

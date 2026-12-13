@@ -20,6 +20,7 @@ import type {
   PtyCreateResult,
   PtySessionInfo,
   PtySessionRecord,
+  SettingsRead,
 } from '@exawatt/core/desktop-bridge';
 import {
   installBridgeDouble,
@@ -156,7 +157,7 @@ function sessionOwner(broadcast: {
  * Main: the Session owner above, and `pty-ipc`'s door to it. `hold` stands in
  * for a slow readiness probe, which `ensureRunning` runs inside the start.
  */
-function fakeMain() {
+function fakeMain(settings: SettingsRead = { status: 'ready', settings: {} }) {
   let layout: unknown = savedLayout();
   let hold: { asked(): void; until: Promise<void> } | null = null;
   const windows = new Set<{
@@ -268,7 +269,7 @@ function fakeMain() {
           }),
         recovery: () => invoke(() => ({ previousRunInterrupted: false })),
       },
-      settings: { get: () => invoke(() => ({}) as never) },
+      settings: { get: () => invoke(() => settings) },
     });
     return {
       /** A reload: the page goes, and with it every answer still owed it. */
@@ -317,6 +318,30 @@ function agentTab(view: Awaited<ReturnType<typeof mountWindow>>['view']) {
 }
 
 describe('Session custody (BUG-305)', () => {
+  it.each([
+    [{ [project]: ['claude'] }, 'prompt'],
+    [{ [project]: ['codex'] }, 'unrestricted'],
+    [{ '/another': ['claude'] }, 'unrestricted'],
+  ] as const)(
+    'resumes with a safe fallback only for the affected policy (%j)',
+    async (unreadablePermissions, permissionMode) => {
+      const main = fakeMain({
+        status: 'ready',
+        settings: {},
+        unreadablePermissions,
+      });
+      const { view } = await mountWindow(main);
+      const start = vi.spyOn(main.manager, 'ensureRunning');
+      await act(async () => {
+        expect(await view.result.current.resumeTab('tab-1')).toBe(true);
+      });
+      expect(start.mock.calls[0][0]).toMatchObject({
+        harness: 'claude',
+        permissionMode,
+      });
+    }
+  );
+
   it('a reload during a resume attaches the tab to the process that started', async () => {
     const main = fakeMain();
     const first = await mountWindow(main);

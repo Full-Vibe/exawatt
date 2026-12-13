@@ -7,6 +7,8 @@ import {
   loadSettings,
   readSafetyControls,
   readSettings,
+  recordAgentSourceUse,
+  setAgentPermissionMode,
   setAttentionNotifications,
   setKeepAwakePolicy,
 } from './settings-store';
@@ -212,13 +214,56 @@ it('a safety control that is stored and not plainly on or off is unreadable, nev
   expect(readSafetyControls()).toEqual({ status: 'ready', controls: {} });
 });
 
-it('damaged agent-source choices stay on disk through an unrelated save', () => {
-  const agentSources = {
-    projectPermissionModes: { '/project': { claude: 'broken' } },
+it.each([
+  [null, 'all'],
+  [{ projectPermissionModes: [] }, 'all'],
+  [{ projectPermissionModes: { '/project': false } }, { '/project': 'all' }],
+  [
+    {
+      projectPermissionModes: {
+        '/project': { claude: 'future-mode', codex: 'auto' },
+      },
+    },
+    { '/project': ['claude'] },
+  ],
+])(
+  'reports the scope of an unreadable permission without changing saved choices (%j)',
+  (agentSources, unreadablePermissions) => {
+    fs.writeFileSync(settingsPath(), JSON.stringify({ agentSources }));
+    expect(readSettings()).toMatchObject({
+      status: 'ready',
+      unreadablePermissions,
+    });
+    setAttentionNotifications(true);
+    expect(storedSettings().agentSources).toEqual(agentSources);
+  }
+);
+
+it('keeps an unfamiliar permission through launch until the operator replaces it', () => {
+  const projectPermissionModes = {
+    '/project': { claude: 'future-mode', codex: 'auto' },
   };
-  fs.writeFileSync(settingsPath(), JSON.stringify({ agentSources }));
-  setAttentionNotifications(true);
-  expect(storedSettings().agentSources).toEqual(agentSources);
+  fs.writeFileSync(
+    settingsPath(),
+    JSON.stringify({ agentSources: { projectPermissionModes } })
+  );
+  recordAgentSourceUse('/project', 'claude', 1);
+  expect(storedSettings().agentSources).toMatchObject({
+    projectPermissionModes,
+  });
+  expect(readSettings()).toMatchObject({
+    unreadablePermissions: { '/project': ['claude'] },
+    settings: {
+      agentSources: {
+        projectPermissionModes: { '/project': { codex: 'auto' } },
+      },
+    },
+  });
+  setAgentPermissionMode('/project', 'claude', 'prompt');
+  expect(readSettings()).not.toHaveProperty('unreadablePermissions');
+  expect(storedSettings().agentSources).toMatchObject({
+    projectPermissionModes: { '/project': { claude: 'prompt', codex: 'auto' } },
+  });
 });
 
 it('unreadable settings still permit the recovery window without enabling outbound work', () => {

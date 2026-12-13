@@ -304,6 +304,9 @@ describe('Agent composer · interactions and drafts', () => {
     const startingButton = screen.getByRole('button', { name: 'Starting…' });
     expect(startingButton).toBeDisabled();
     expect(startingButton).toHaveAttribute('aria-busy', 'true');
+    // Starting includes the final permission read. Reject only after
+    // the request reaches the launch owner.
+    await settled(() => expect(onLaunch).toHaveBeenCalled());
     rejectLaunch?.(new Error('IPC unavailable'));
 
     await settled(() =>

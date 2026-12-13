@@ -49,6 +49,7 @@ import type {
   ExawattSettings as WireSettings,
   SettingsRead as WireSettingsRead,
   TerminalFontSettings,
+  UnreadablePermissions,
 } from '@exawatt/core/desktop-bridge';
 
 /**
@@ -668,6 +669,38 @@ function readStoredDocument(): StoredDocumentRead {
 }
 
 /**
+ * Keep unreadable choices distinct from absent ones. The launch default is
+ * unrestricted. An unrecognized choice cannot authorize it (BUG-359/364).
+ * Compare with the parser's actual output so a rejected value never silently
+ * becomes a first launch.
+ */
+function unreadablePermissionsFor(
+  raw: unknown,
+  settings: StoredSettings
+): UnreadablePermissions | undefined {
+  if (raw === undefined) return;
+  if (!isRecord(raw)) return 'all';
+  const modes = raw.projectPermissionModes;
+  if (modes === undefined) return;
+  if (!isRecord(modes)) return 'all';
+  const parsed = settings.agentSources?.projectPermissionModes;
+  const issues: Array<[string, 'all' | string[]]> = [];
+  for (const [dir, choices] of Object.entries(modes)) {
+    if (!isRecord(choices)) {
+      issues.push([dir, 'all']);
+      continue;
+    }
+    const missing = Object.keys(choices).filter(
+      source =>
+        isSafeSourceId(source) &&
+        !Object.prototype.hasOwnProperty.call(parsed?.[dir] ?? {}, source)
+    );
+    if (missing.length) issues.push([dir, missing]);
+  }
+  return issues.length ? Object.fromEntries(issues) : undefined;
+}
+
+/**
  * The settings as stored, or `unreadable`. An absent file is an empty answer;
  * an inaccessible or damaged one is no answer at all, and a caller holding a
  * choice that must not silently revert (a safety control, the analytics
@@ -676,9 +709,17 @@ function readStoredDocument(): StoredDocumentRead {
  */
 export function readSettings(): SettingsRead {
   const read = readStoredDocument();
-  return read.status === 'ready'
-    ? { status: 'ready', settings: settingsFrom(read.raw) }
-    : read;
+  if (read.status !== 'ready') return read;
+  const settings = settingsFrom(read.raw);
+  const unreadablePermissions = unreadablePermissionsFor(
+    read.raw.agentSources,
+    settings
+  );
+  return {
+    status: 'ready',
+    settings,
+    ...(unreadablePermissions ? { unreadablePermissions } : {}),
+  };
 }
 
 /**

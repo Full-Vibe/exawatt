@@ -10,7 +10,8 @@ import {
 } from './launch-controls.test-support';
 
 describe('Agent composer · recent conversations', () => {
-  installComposerTestHarness();
+  const { recordAgentSourceUse, setAgentPermissionMode } =
+    installComposerTestHarness();
 
   it('shows full recent IDs and resumes the selected conversation immediately', async () => {
     const conversation = {
@@ -107,6 +108,48 @@ describe('Agent composer · recent conversations', () => {
         restoredSubtitle: conversation.title,
       })
     );
+  });
+
+  it('resumes a recent with prompt without replacing its unreadable policy', async () => {
+    const conversation = {
+      id: 'recent-claude',
+      harness: 'claude' as const,
+      cwd: '/project',
+      startedAt: 1,
+      updatedAt: 2,
+      title: 'Review changes',
+      description: 'Review changes',
+      titleSource: 'native' as const,
+      needsSummary: false,
+      providerSessionId: 'recent-claude',
+      continuation: { kind: 'provider' as const },
+    };
+    window.electron!.pty!.listRecentConversations = vi
+      .fn()
+      .mockResolvedValue([conversation]);
+    const onLaunch = vi.fn(async () => true);
+    renderComposer(
+      <AgentComposer
+        projectDir="/project"
+        projectName="Project"
+        onLaunch={onLaunch}
+      />
+    );
+    await composerReady();
+    window.electron!.settings!.get = vi.fn().mockResolvedValue({
+      status: 'ready',
+      settings: {},
+      unreadablePermissions: { '/project': ['claude'] },
+    });
+    fireEvent.click(await settled(() => screen.getByText(conversation.id)));
+    await settled(() => expect(recordAgentSourceUse).toHaveBeenCalled());
+    expect(onLaunch).toHaveBeenCalledWith(
+      expect.objectContaining({
+        resumeSessionId: conversation.id,
+        permissionMode: 'prompt',
+      })
+    );
+    expect(setAgentPermissionMode).not.toHaveBeenCalled();
   });
 
   it('reopens a Project Session recent without spawning another provider process', async () => {

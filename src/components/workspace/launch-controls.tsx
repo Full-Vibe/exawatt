@@ -1061,6 +1061,46 @@ export function AgentComposer({
     [permissionSaves, projectDir]
   );
 
+  // The composer can outlive a settings change in another window. Wait for
+  // explicit edits, then cap the launch at both the displayed choice and
+  // the current Project policy. Only picker edits ever persist a permission.
+  const launchWithPermission = async (
+    options: LaunchOptions & { harness: AgentSourceId }
+  ) => {
+    if (!sourcePreferences) return false;
+    const visit = projectVisit.current();
+    const edit = permissionSaves.current();
+    await permissionSaveQueue.current;
+    if (!visit.current || !edit.current) return false;
+    const latest = await loadAgentSourcePreferences();
+    if (!visit.current || !edit.current) return false;
+    const selected =
+      options.harness === effectiveSource
+        ? permissionMode
+        : permissionModeFor(
+            sourcePreferences,
+            projectDir,
+            options.harness,
+            usedSafePreferenceFallback
+              ? 'prompt'
+              : DEFAULT_AGENT_PERMISSION_MODE
+          );
+    const stored = permissionModeFor(
+      latest.preferences,
+      projectDir,
+      options.harness,
+      latest.usedSafeFallback ? 'prompt' : DEFAULT_AGENT_PERMISSION_MODE
+    );
+    const mode =
+      selected === 'prompt' || stored === 'prompt'
+        ? 'prompt'
+        : selected === 'auto' || stored === 'auto'
+          ? 'auto'
+          : 'unrestricted';
+    if (options.harness === effectiveSource) setPermissionMode(mode);
+    return onLaunch({ ...options, permissionMode: mode });
+  };
+
   const launchAgent = async () => {
     if (
       controlsDisabled ||
@@ -1080,10 +1120,9 @@ export function AgentComposer({
     const branchUntouched = branchEdits.begin();
     let ok = false;
     try {
-      ok = await onLaunch({
+      ok = await launchWithPermission({
         harness: effectiveSource,
         dir: projectDir,
-        permissionMode,
         model:
           modelCatalog?.effectiveModelSource === 'account-default' &&
           model === modelCatalog.effectiveModel
@@ -1101,7 +1140,6 @@ export function AgentComposer({
     }
     if (!ok) return;
     void rememberAgentSource(projectDir, effectiveSource);
-    void persistPermissionMode(effectiveSource, permissionMode);
     if (launchedConfiguration) {
       void recordLaunchConfigurationSuccess(projectDir, launchedConfiguration)
         .then(setConfigurationPool)
@@ -1242,21 +1280,12 @@ export function AgentComposer({
             ? conversation.id
             : null))
         : null;
-    let permissionToPersist: AgentPermissionMode | null = null;
     let continueConversation: (() => Promise<boolean>) | null = null;
     if (exactProviderId) {
-      if (!sourcePreferences) return false;
-      permissionToPersist = permissionModeFor(
-        sourcePreferences,
-        projectDir,
-        conversation.harness,
-        usedSafePreferenceFallback ? 'prompt' : DEFAULT_AGENT_PERMISSION_MODE
-      );
       continueConversation = () =>
-        onLaunch({
+        launchWithPermission({
           harness: conversation.harness,
           dir: conversation.cwd,
-          permissionMode: permissionToPersist!,
           resumeSessionId: exactProviderId,
           statedTask: conversation.description ?? conversation.title,
           ...(conversation.titleSource === 'generated'
@@ -1268,28 +1297,20 @@ export function AgentComposer({
       if (!onReopenConversation) return false;
       continueConversation = () => onReopenConversation(reopenSessionId);
     } else {
-      if (!sourcePreferences) return false;
-      permissionToPersist = permissionModeFor(
-        sourcePreferences,
-        projectDir,
-        conversation.harness,
-        usedSafePreferenceFallback ? 'prompt' : DEFAULT_AGENT_PERMISSION_MODE
-      );
-      const launchOptions: LaunchOptions = {
-        harness: conversation.harness,
-        dir: conversation.cwd,
-        permissionMode: permissionToPersist,
-        ...(mode === 'resume'
-          ? {
-              resumeSessionId: conversation.id,
-              statedTask: conversation.description ?? conversation.title,
-              ...(conversation.titleSource === 'generated'
-                ? { restoredSubtitle: conversation.title }
-                : {}),
-            }
-          : { initialPrompt: freshConversationPrompt(conversation) }),
-      };
-      continueConversation = () => onLaunch(launchOptions);
+      continueConversation = () =>
+        launchWithPermission({
+          harness: conversation.harness,
+          dir: conversation.cwd,
+          ...(mode === 'resume'
+            ? {
+                resumeSessionId: conversation.id,
+                statedTask: conversation.description ?? conversation.title,
+                ...(conversation.titleSource === 'generated'
+                  ? { restoredSubtitle: conversation.title }
+                  : {}),
+              }
+            : { initialPrompt: freshConversationPrompt(conversation) }),
+        });
     }
     setLaunching('agent');
     let ok = false;
@@ -1302,9 +1323,6 @@ export function AgentComposer({
     }
     if (ok) {
       void rememberAgentSource(projectDir, conversation.harness);
-      if (permissionToPersist) {
-        void persistPermissionMode(conversation.harness, permissionToPersist);
-      }
       setTask('');
     }
     return ok;

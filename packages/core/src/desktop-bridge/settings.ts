@@ -163,13 +163,26 @@ export interface ExawattSettings<ThemeId extends string = string> {
 }
 
 /**
+ * A stored launch policy this build cannot interpret. A damaged map affects
+ * all its children, never a different Project or a sibling source.
+ */
+export type UnreadablePermissions =
+  | 'all'
+  | Record<string, 'all' | readonly string[]>;
+
+/**
  * The settings as main read them, or `unreadable`: the file is there and
  * could not be read, or is damaged and waiting on the operator's recovery
  * choice. `unreadable` is not "no settings stored" and not "defaults": a
  * caller shows it as unreadable and acts on nothing it would have read.
  */
 export type SettingsRead<ThemeId extends string = string> =
-  | { status: 'ready'; settings: ExawattSettings<ThemeId> }
+  | {
+      status: 'ready';
+      settings: ExawattSettings<ThemeId>;
+      /** Read evidence only. Never part of the settings written to disk. */
+      unreadablePermissions?: UnreadablePermissions;
+    }
   | { status: 'unreadable' };
 
 /** BUG-171: main's record of this device's product analytics identity. */

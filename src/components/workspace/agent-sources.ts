@@ -19,7 +19,10 @@ import type {
   AgentSourceRegistrySnapshot,
   AgentSourceSnapshot,
 } from '@exawatt/core';
-import type { AgentModelCatalog } from '@exawatt/core/desktop-bridge';
+import type {
+  AgentModelCatalog,
+  UnreadablePermissions,
+} from '@exawatt/core/desktop-bridge';
 import { callBridge } from '@/lib/bridge';
 
 export type AgentSourceId = AgentHarness;
@@ -383,6 +386,7 @@ export function launchSourceSnapshots(
 }
 
 export interface AgentSourcePreferenceState {
+  unreadablePermissions?: UnreadablePermissions;
   projectLastUsed: Record<string, AgentSourceId>;
   sourceRecency: Partial<Record<AgentSourceId, number>>;
   projectPermissionModes: Record<
@@ -398,7 +402,7 @@ const emptyPreferences = (): AgentSourcePreferenceState => ({
 });
 
 export function isAgentSourceId(value: unknown): value is AgentSourceId {
-  return typeof value === 'string' && value in AGENT_SOURCE_META;
+  return typeof value === 'string' && Object.hasOwn(AGENT_SOURCE_META, value);
 }
 
 export function parseAgentSourcePreferences(
@@ -535,6 +539,20 @@ export function recommendLaunchableAgentSource(
   };
 }
 
+/** A fallback protects a launch but is never an operator preference. */
+function permissionUnreadable(
+  state: AgentSourcePreferenceState,
+  projectDir: string,
+  source: AgentSourceId
+): boolean {
+  const issues = state.unreadablePermissions;
+  if (issues === 'all') return true;
+  const project = issues?.[projectDir];
+  return (
+    project === 'all' || (Array.isArray(project) && project.includes(source))
+  );
+}
+
 export function permissionModeFor(
   state: AgentSourcePreferenceState,
   projectDir: string,
@@ -544,6 +562,7 @@ export function permissionModeFor(
   const supported = AGENT_SOURCE_META[source].capabilities.permissionModes;
   const saved = state.projectPermissionModes[projectDir]?.[source];
   if (saved && supported.includes(saved)) return saved;
+  if (permissionUnreadable(state, projectDir, source)) return 'prompt';
   return supported.includes(fallbackMode)
     ? fallbackMode
     : (supported[0] ?? 'prompt');
@@ -556,9 +575,9 @@ export function recordAgentSourceUse(
   usedAt: number
 ): AgentSourcePreferenceState {
   return {
+    ...state,
     projectLastUsed: { ...state.projectLastUsed, [projectDir]: source },
     sourceRecency: { ...state.sourceRecency, [source]: usedAt },
-    projectPermissionModes: state.projectPermissionModes,
   };
 }
 
@@ -599,10 +618,10 @@ export async function loadAgentSourcePreferences(): Promise<AgentSourcePreferenc
     if (read.status !== 'ready') {
       return { preferences: emptyPreferences(), usedSafeFallback: true };
     }
-    return {
-      preferences: parseAgentSourcePreferences(read.settings.agentSources),
-      usedSafeFallback: false,
-    };
+    const preferences = parseAgentSourcePreferences(read.settings.agentSources);
+    if (read.unreadablePermissions)
+      preferences.unreadablePermissions = read.unreadablePermissions;
+    return { preferences, usedSafeFallback: false };
   } catch {
     return { preferences: emptyPreferences(), usedSafeFallback: true };
   }
