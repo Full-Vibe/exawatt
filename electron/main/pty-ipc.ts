@@ -141,6 +141,7 @@ import type {
   ClosedSessionEntry,
   DesktopBridgePush,
   DesktopBridgePushChannel,
+  DesktopBridgeArgs,
   PtyCreateOptions,
   PtySessionInfo,
   PtySessionRecord,
@@ -258,7 +259,8 @@ export function registerPtyIPC(
     undefined,
     undefined,
     {
-      openSessionIds: async () => layoutSessionIds(await loadWorkspaceForReap()),
+      openSessionIds: async () =>
+        layoutSessionIds(await loadWorkspaceForReap()),
       record: diagnostics,
     }
   );
@@ -914,7 +916,11 @@ export function registerPtyIPC(
   // record.
   handleTrusted(
     'pty:close-session',
-    async (_event, durableSessionId: string, discard = false) => {
+    async (
+      _event,
+      durableSessionId: string,
+      discard: DesktopBridgeArgs<'pty:close-session'>[1] = false
+    ) => {
       await ptySessions.closeSession(durableSessionId, discard);
       return true;
     }

@@ -466,6 +466,201 @@ describe('terminal history across a start', () => {
     return made;
   }
 
+  /** Stall a real journal append after its snapshot has committed. */
+  async function blockedSave() {
+    const made = await persistent();
+    const sessions = made.manager;
+    const options = {
+      harness: 'codex' as const,
+      cwd,
+      durableSessionId: 'session-blocked',
+      resumeSessionId: 'saved-conversation',
+    };
+    const { session } = await sessions.ensureRunning(options);
+    const proc = spawned.at(-1)!;
+    proc.emit('snapshot\r\n');
+    await sessions.flushHistory();
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    let started!: () => void;
+    const writing = new Promise<void>(resolve => {
+      started = resolve;
+    });
+    const append = fs.promises.appendFile.bind(fs.promises);
+    vi.spyOn(fs.promises, 'appendFile').mockImplementationOnce(
+      async (...args) => {
+        started();
+        await blocked;
+        await append(...args);
+      }
+    );
+    proc.emit('queued tail\r\n');
+    const saving = sessions.flushHistory();
+    await writing;
+    return { ...made, options, session, release, saving };
+  }
+
+  it('closes a different Session while a journal append is blocked', async () => {
+    const {
+      manager: sessions,
+      recorded,
+      release,
+      saving,
+    } = await blockedSave();
+    try {
+      const { session } = await sessions.ensureRunning({
+        harness: 'shell',
+        cwd,
+        durableSessionId: 'session-other',
+      });
+      const closed = vi.fn();
+      const closing = sessions
+        .closeSession(session.durableSessionId)
+        .then(closed);
+      await vi.waitFor(() => expect(closed).toHaveBeenCalledOnce());
+      await closing;
+      expect(recorded.map(line => line.event)).not.toContain(
+        'session.history-checkpoint-timed-out'
+      );
+      expect(sessions.list().map(item => item.id)).not.toContain(session.id);
+    } finally {
+      release();
+      await saving;
+    }
+  });
+
+  it('refuses a discard behind a stalled append before stopping the process', async () => {
+    const {
+      manager: sessions,
+      recorded,
+      options,
+      session,
+      release,
+      saving,
+    } = await blockedSave();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const refusal = expect(
+        sessions.closeSession(session.durableSessionId, true)
+      ).rejects.toThrow();
+      await vi.advanceTimersByTimeAsync(10_000);
+      await refusal;
+      expect(recorded.map(line => line.event)).toContain(
+        'session.discard-blocked'
+      );
+      expect(groups.asked).toBe(0);
+      expect((await sessions.ensureRunning(options)).answer).toBe('running');
+    } finally {
+      release();
+      await saving;
+    }
+    expect(sessions.buffer(session.id)).toContain('queued tail');
+    await sessions.closeSession(session.durableSessionId, true);
+    expect(await sessions.retainedHistory(session.durableSessionId)).toEqual({
+      status: 'absent',
+    });
+  });
+
+  it('keeps an already exited Session when discard is blocked and never discards a replacement', async () => {
+    const {
+      manager: sessions,
+      options,
+      session,
+      release,
+      saving,
+    } = await blockedSave();
+    spawned.at(-1)!.exit({ exitCode: 0 });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const refusal = expect(
+        sessions.closeSession(session.durableSessionId, true)
+      ).rejects.toThrow();
+      await vi.advanceTimersByTimeAsync(10_000);
+      await refusal;
+      expect(sessions.list()).toMatchObject([{ id: session.id, exited: true }]);
+    } finally {
+      release();
+      await saving;
+    }
+    const replacement = await sessions.ensureRunning(options);
+    await expect(
+      sessions.closeSession(session.durableSessionId, {
+        discardExitedPtyId: session.id,
+      })
+    ).rejects.toThrow();
+    expect(groups.asked).toBe(0);
+    expect(sessions.buffer(replacement.session.id)).toContain('queued tail');
+    spawned.at(-1)!.exit({ exitCode: 0 });
+    await expect(
+      sessions.closeSession(session.durableSessionId, {
+        discardExitedPtyId: session.id,
+      })
+    ).rejects.toThrow();
+    expect(sessions.buffer(replacement.session.id)).toContain('queued tail');
+    await sessions.closeSession(session.durableSessionId, {
+      discardExitedPtyId: replacement.session.id,
+    });
+    expect(await sessions.retainedHistory(session.durableSessionId)).toEqual({
+      status: 'absent',
+    });
+  });
+
+  it.each(['pause', 'model', 'close'])(
+    'releases %s after exit even if the stopped Session’s own write is stuck',
+    async action => {
+      const {
+        manager: sessions,
+        recorded,
+        options,
+        session,
+        release,
+        saving,
+      } = await blockedSave();
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const done = vi.fn();
+        const operation =
+          action === 'model'
+            ? sessions.changeModel(session.id, { model: 'next' })
+            : action === 'pause'
+              ? sessions.pauseSession(session.id)
+              : sessions.closeSession(session.durableSessionId);
+        const result = operation.then(done);
+        await vi.advanceTimersByTimeAsync(10_000);
+        await vi.waitFor(() => expect(done).toHaveBeenCalledOnce());
+        await result;
+        expect(recorded).toContainEqual({
+          event: 'session.history-checkpoint-timed-out',
+          fields: expect.objectContaining({
+            sessionId: session.durableSessionId,
+          }),
+        });
+        const { session: resumed, answer } =
+          await sessions.ensureRunning(options);
+        expect(answer).toBe(action === 'model' ? 'running' : 'started');
+        if (action === 'model') expect(resumed.launchModel).toBe('next');
+        expect(sessions.buffer(resumed.id)).toContain('queued tail');
+        spawned.at(-1)!.emit('resumed output\r\n');
+      } finally {
+        release();
+        await saving;
+        await sessions.flushHistory();
+      }
+      const cold = await persistent();
+      const retained = await cold.manager.retainedHistory(
+        session.durableSessionId
+      );
+      expect(retained).toMatchObject({
+        text: expect.stringContaining('queued tail'),
+      });
+      expect(retained).toMatchObject({
+        text: expect.stringContaining('resumed output'),
+      });
+    }
+  );
+
   it('keeps output the last flush had not reached when a Session resumes in the same run', async () => {
     const { manager: sessions } = await persistent();
     const first = await sessions.ensureRunning({

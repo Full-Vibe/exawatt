@@ -30,8 +30,9 @@ import type {
  * rather than these fields with empty values in them.
  */
 export interface SessionTab {
-  /** Stop and reconciliation both failed. Recheck before attaching. */
-  unconfirmedClose?: boolean;
+  /** Renderer-only. A stop still needs reconciliation, or a stopped
+   * Session still needs its requested discard to complete. */
+  unconfirmedClose?: true | { discardExitedPtyId: string };
   /** A create whose reply and reconciliation did not establish an answer.
    * Renderer-only. The layout persists the durable id, never a command. */
   unconfirmedStart?:

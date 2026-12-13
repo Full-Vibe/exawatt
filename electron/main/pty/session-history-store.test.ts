@@ -663,6 +663,79 @@ describe('a failed save', () => {
     }
   });
 
+  it.each(['same batch', 'earlier timer', 'newer output'])(
+    'saves a pending append despite a stalled peer (%s)',
+    async scenario => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      const { value, recorded, reopen } = await store();
+      const first = live('first');
+      const second = live('second');
+      value.queue('first', first, 1);
+      value.queue('second', second, 1);
+      await value.flush();
+      // The directory exists. Let fake timers drive each batch up to the
+      // actual append without racing an asynchronous mkdir or chmod.
+      vi.spyOn(value, 'initialize').mockResolvedValue(undefined);
+      let release!: () => void;
+      const blocked = new Promise<void>(resolve => {
+        release = resolve;
+      });
+      const original = fs.promises.appendFile.bind(fs.promises);
+      let finishSecond!: () => void;
+      const writingSecond = new Promise<void>(resolve => {
+        finishSecond = resolve;
+      });
+      let attempts = 0;
+      const append = vi
+        .spyOn(fs.promises, 'appendFile')
+        .mockImplementation(async (...args) => {
+          if (String(args[0]).endsWith('first.journal')) await blocked;
+          else if (++attempts === 1) {
+            if (scenario === 'newer output') await writingSecond;
+            else throw diskFull();
+          }
+          await original(...args);
+        });
+      try {
+        first.append(' tail');
+        second.append(' tail');
+        if (scenario !== 'earlier timer') value.queue('first', first, 2);
+        value.queue('second', second, 2);
+        await vi.advanceTimersByTimeAsync(1);
+        await vi.waitFor(() => expect(attempts).toBe(1));
+        if (scenario === 'newer output') {
+          second.append(' more');
+          value.queue('second', second, 3);
+          await vi.advanceTimersByTimeAsync(1);
+          finishSecond();
+          await value.pendingOperation('second');
+        } else {
+          expect(recorded.map(line => line.event)).toContain(
+            'session-history.flush-failed'
+          );
+          if (scenario === 'earlier timer') {
+            value.queue('first', first, 2);
+            await vi.advanceTimersByTimeAsync(1);
+          }
+        }
+        expect(value.pendingOperation('first')).toBeDefined();
+        await vi.advanceTimersByTimeAsync(60_000);
+        await vi.waitFor(() => expect(attempts).toBe(2));
+        await value.pendingOperation('second');
+        expect(await reopen().load('second')).toMatchObject({
+          text:
+            scenario === 'newer output' ? 'second tail more' : 'second tail',
+        });
+      } finally {
+        finishSecond();
+        release();
+        append.mockRestore();
+        await value.flush();
+        vi.useRealTimers();
+      }
+    }
+  );
+
   it('does not hold back the Sessions that can be saved', async () => {
     const { value } = await store();
     const stuck = live('stuck\n');

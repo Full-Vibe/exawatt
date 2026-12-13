@@ -2610,7 +2610,11 @@ export function WorkspaceClient() {
                           >
                             {tab.unconfirmedClose ? (
                               <PaneRetry
-                                message="Couldn’t confirm the stop."
+                                message={
+                                  tab.unconfirmedClose !== true
+                                    ? 'The Session stopped. Try again to finish discarding it.'
+                                    : 'Couldn’t confirm the stop.'
+                                }
                                 retry={() => void requestClose(tab.id)}
                               />
                             ) : tab.unconfirmedStart ? (

@@ -604,6 +604,63 @@ describe('recovering workspace operations (BUG-361)', () => {
     expect(pty.archiveSession).not.toHaveBeenCalled();
   });
 
+  it('keeps a refused discard retryable after the process has exited', async () => {
+    const { view, pty } = await mountedWorkspace([liveSession(DURABLE, PTY)]);
+    const tabId = view.result.current.activeTab!.id;
+    pty.closeSession.mockRejectedValueOnce(new Error('still saving'));
+    pty.list.mockResolvedValue([liveSession(DURABLE, PTY, { exited: true })]);
+    await act(async () => {
+      expect(await view.result.current.closeTab(tabId)).toMatchObject({
+        kind: 'noop',
+        reason: expect.any(String),
+      });
+    });
+    expect(view.result.current.activeTab).toMatchObject({
+      id: tabId,
+      sessionId: null,
+      unconfirmedClose: { discardExitedPtyId: PTY },
+    });
+    await act(async () => {
+      expect(await view.result.current.closeTab(tabId)).toMatchObject({
+        kind: 'discarded',
+      });
+    });
+    expect(pty.closeSession).toHaveBeenNthCalledWith(2, DURABLE, {
+      discardExitedPtyId: PTY,
+    });
+    expect(pty.archiveSession).not.toHaveBeenCalled();
+    expect(view.result.current.activeTab).toBeNull();
+  });
+
+  it.each([false, true])(
+    'does not carry a discard across a replacement (exited %s)',
+    async exited => {
+      const { view, pty } = await mountedWorkspace([liveSession(DURABLE, PTY)]);
+      const tabId = view.result.current.activeTab!.id;
+      pty.closeSession.mockRejectedValue(new Error('discard refused'));
+      pty.list
+        .mockResolvedValueOnce([liveSession(DURABLE, PTY, { exited: true })])
+        .mockResolvedValue([
+          liveSession(DURABLE, 'replacement', { exited, engaged: true }),
+        ]);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await act(async () => {
+          expect((await view.result.current.closeTab(tabId)).kind).toBe('noop');
+        });
+      }
+      expect(view.result.current.activeTab).toMatchObject({
+        sessionId: exited ? null : 'replacement',
+        unconfirmedClose: undefined,
+      });
+      await act(async () => {
+        expect((await view.result.current.closeTab(tabId)).kind).toBe(
+          exited ? 'closed' : 'needs-confirm'
+        );
+      });
+      expect(pty.closeSession).toHaveBeenCalledTimes(2);
+    }
+  );
+
   it('rolls an archive failure back to a stopped tab, never a running one', async () => {
     const { view, pty } = await mountedWorkspace([
       liveSession(DURABLE, PTY, { engaged: true }),

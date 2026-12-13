@@ -352,7 +352,10 @@ interface RequestTable {
   'pty:report-paint': Call<[report: PtyPaintReport], void>;
   'pty:kill': Call<[id: string], void>;
   'pty:close-session': Call<
-    [durableSessionId: string, discard: boolean],
+    [
+      durableSessionId: string,
+      discard: boolean | { discardExitedPtyId: string },
+    ],
     boolean
   >;
   'pty:archive-session': Call<

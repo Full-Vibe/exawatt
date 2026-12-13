@@ -185,7 +185,7 @@ export function useRecentlyClosed({
           !engaged &&
           !goal &&
           !tab.unconfirmedStart &&
-          !tab.unconfirmedClose;
+          tab.unconfirmedClose !== true;
         if (live && !discard) {
           if (!opts.force) {
             const sessionDelegation = tab.sessionId
@@ -238,7 +238,8 @@ export function useRecentlyClosed({
         // Roll it back once, without taking focus from a later gesture.
         const restore = (
           recovered: SessionTab,
-          reason: string
+          reason: string,
+          observedEngagement = false
         ): CloseOutcome => {
           if (pendingLaunch && recovered.unconfirmedStart)
             operations.deferLaunch(recovered.durableSessionId, pendingLaunch);
@@ -275,7 +276,7 @@ export function useRecentlyClosed({
           setActiveDir(current => current ?? g.dir);
           if (goal)
             setSummaries(prev => ({ ...prev, [tab.durableSessionId]: goal }));
-          if (engaged && recovered.sessionId) {
+          if ((engaged || observedEngagement) && recovered.sessionId) {
             const id = recovered.sessionId;
             setEngaged(prev => ({ ...prev, [id]: true }));
           }
@@ -295,25 +296,49 @@ export function useRecentlyClosed({
           : tab;
         try {
           if (live) {
+            const retry =
+              discard && typeof tab.unconfirmedClose === 'object'
+                ? tab.unconfirmedClose
+                : undefined;
             const stop = await callBridge('pty.closeSession', () =>
-              api.closeSession(tab.durableSessionId, discard)
+              api.closeSession(tab.durableSessionId, retry ?? discard)
             );
             if (stop.status !== 'answered' || !stop.value) {
               const list = await callBridge('pty.list', () => api.list());
               if (list.status !== 'answered')
                 return restore(
-                  { ...tab, unconfirmedClose: true },
+                  { ...tab, unconfirmedClose: retry ?? true },
                   'Couldn’t confirm the stop. Check this tab again.'
                 );
               const current = list.value.find(
-                item =>
-                  item.durableSessionId === tab.durableSessionId && !item.exited
+                item => item.durableSessionId === tab.durableSessionId
               );
-              if (current) {
+              if (current && !current.exited) {
                 void pendingLaunch?.transfer();
                 return restore(
                   { ...tab, ...runtimeAdoptionPatch(tab, current, undefined) },
-                  'The Session is still running. Try closing it again.'
+                  'The Session is still running. Try closing it again.',
+                  current.engaged
+                );
+              }
+              if (discard) {
+                const originalId = retry?.discardExitedPtyId ?? tab.sessionId;
+                if (current && current.id === originalId)
+                  return restore(
+                    {
+                      ...stopped,
+                      unconfirmedClose: { discardExitedPtyId: current.id },
+                    },
+                    'The Session stopped. Try closing again to finish discarding it.'
+                  );
+                return restore(
+                  current
+                    ? {
+                        ...tab,
+                        ...runtimeAdoptionPatch(tab, current, undefined),
+                      }
+                    : stopped,
+                  'Couldn’t confirm the discard. Check this Session before closing.'
                 );
               }
               if (tab.unconfirmedStart)

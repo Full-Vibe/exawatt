@@ -54,6 +54,7 @@ import {
   type SessionIdentityRecord,
 } from './session-identity-store';
 import type {
+  DesktopBridgeArgs,
   PtyCreateOptions,
   PtySessionRecord,
   ReconciledResumeIdentity,
@@ -74,6 +75,8 @@ const LAUNCH_READINESS_DEADLINE_MS = 30_000;
 const LAUNCH_PREPARATION_DEADLINE_MS = 25_000;
 /** One small write. Past this the process is not kept waiting on it. */
 const IDENTITY_CHECKPOINT_DEADLINE_MS = 10_000;
+/** A local stop may leave a slow journal write with the history store. */
+const HISTORY_CHECKPOINT_DEADLINE_MS = 2_000;
 /** How long typed input is held for the catalog read that precedes it. */
 const IDENTITY_BASELINE_DEADLINE_MS = 15_000;
 
@@ -1789,8 +1792,21 @@ export class PtySessionManager extends EventEmitter {
     const s = this.sessions.get(id);
     if (!s || s.info.exited) return;
     await this.stopProcesses([s]);
+    if (!this.history) return;
+    const sessionId = s.info.durableSessionId;
     try {
-      await this.flushHistory();
+      // Only shutdown needs the fleet-wide barrier. A pause, close or model
+      // change gives its own transcript a bounded chance to reach disk.
+      const saved = await settledWithin(
+        this.history.flush(sessionId),
+        HISTORY_CHECKPOINT_DEADLINE_MS
+      );
+      if (saved.timedOut) {
+        this.record('session.history-checkpoint-timed-out', {
+          sessionId,
+          deadlineMs: HISTORY_CHECKPOINT_DEADLINE_MS,
+        });
+      }
     } catch (error) {
       // The process stopped; that is what was asked. Output the store could
       // not save stays queued there, recorded and retried, and a quit still
@@ -1823,7 +1839,10 @@ export class PtySessionManager extends EventEmitter {
     }
   }
 
-  async closeSession(durableSessionId: string, discard = false): Promise<void> {
+  async closeSession(
+    durableSessionId: string,
+    discard: DesktopBridgeArgs<'pty:close-session'>[1] = false
+  ): Promise<void> {
     await this.stopAndForget(durableSessionId, {
       discard,
       settleIdentity: true,
@@ -1847,16 +1866,54 @@ export class PtySessionManager extends EventEmitter {
 
   private async stopAndForget(
     durableSessionId: string,
-    { discard, settleIdentity }: { discard: boolean; settleIdentity: boolean }
+    {
+      discard,
+      settleIdentity,
+    }: {
+      discard: DesktopBridgeArgs<'pty:close-session'>[1];
+      settleIdentity: boolean;
+    }
   ): Promise<void> {
     const release = this.acquireSessionOperation(durableSessionId);
     try {
       const session = [...this.sessions.values()].find(
         item => item.info.durableSessionId === durableSessionId
       );
+      // A later incarnation may have started and even exited before the
+      // retry reached main. Only the originally stopped PTY may be discarded.
+      if (
+        typeof discard !== 'boolean' &&
+        (!session?.info.exited ||
+          session.info.id !== discard.discardExitedPtyId)
+      ) {
+        throw new Error('The Session changed. Check it before closing.');
+      }
+      // Keep a busy file from turning a discard into a deferred deletion.
+      // Give an existing write time to finish before stopping a live PTY.
+      const pending =
+        discard && this.history?.pendingOperation(durableSessionId);
+      if (pending) {
+        const settled = await settledWithin(
+          pending,
+          HISTORY_CHECKPOINT_DEADLINE_MS
+        );
+        if (settled.timedOut) {
+          this.record('session.discard-blocked', {
+            sessionId: durableSessionId,
+          });
+          throw new Error(
+            'Terminal history is still saving. Try closing again.'
+          );
+        }
+      }
       if (session && !session.info.exited) {
         if (settleIdentity) await this.settleProviderIdentity(session.info.id);
         await this.stopAndConfirmExit(session.info.id);
+      }
+      // A final write may have started while the process was stopping.
+      if (discard && this.history?.pendingOperation(durableSessionId)) {
+        this.record('session.discard-blocked', { sessionId: durableSessionId });
+        throw new Error('Terminal history is still saving. Try closing again.');
       }
       this.forgetExited(durableSessionId);
       // Forgotten once, just above; a discard then deletes what was retained.

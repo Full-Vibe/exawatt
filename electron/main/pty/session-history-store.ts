@@ -1,7 +1,10 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { describeUnreadableConfig } from '@exawatt/core/server';
-import { replaceFileAtomicAsync, setAsideDamagedFile } from '../atomic-json-file';
+import {
+  replaceFileAtomicAsync,
+  setAsideDamagedFile,
+} from '../atomic-json-file';
 import type { DiagnosticRecorder } from '../diagnostics-log';
 import { sessionFailureCode } from './session-failure-code';
 import { jsonStateGrammar, readPersistedState } from '../persisted-state-file';
@@ -322,6 +325,10 @@ export class SessionHistoryStore {
   async load(id: string): Promise<SessionHistoryRead> {
     this.file(id);
     if (this.deleted.has(id)) return { status: 'absent' };
+    // A just-closed Session can reopen before its final save completes.
+    // The queue owns its latest bytes even while the file is unavailable.
+    const queued = this.queuedRead(id);
+    if (queued) return queued;
     return this.serialize(id, async () => {
       // Look at the queue when the read actually runs. A write ahead of us
       // may have failed, or a newer window may have been queued meanwhile.
@@ -580,31 +587,34 @@ export class SessionHistoryStore {
     this.timer.unref?.();
   }
 
-  /**
-   * Save everything queued, now. Rejects with `SessionHistoryFlushError` when
-   * any Session's output could not be saved; those Sessions stay queued, so
-   * asking again retries them.
-   */
-  async flush(): Promise<void> {
-    await this.save(true);
+  /** Flush one stopped Session, or all Sessions for shutdown. The timer
+   * continues to own retries for anything that could not be written. */
+  async flush(onlyId?: string): Promise<void> {
+    await this.save(true, onlyId);
+  }
+
+  /** A destructive close must never queue a deletion behind a stalled
+   * write that could finish after the Session was reopened. */
+  pendingOperation(id: string): Promise<void> | undefined {
+    return this.operationTails.get(id);
   }
 
   /**
-   * `everything` is the caller who is waiting (a stop, a quit): it tries
-   * every queued Session. The timer leaves a Session whose save just failed
-   * until its retry is due, so one unwritable file does not turn the flush
-   * into a loop, and does not delay the Sessions that can be saved.
+   * Explicit flushes join active writes. The timer leaves a Session whose
+   * save just failed until its retry is due, so one unwritable file does
+   * not delay the Sessions that can be saved.
    */
-  private async save(everything: boolean): Promise<void> {
-    if (this.timer) {
+  private async save(explicit: boolean, onlyId?: string): Promise<void> {
+    if (this.timer && onlyId === undefined) {
       clearTimeout(this.timer);
       this.timer = null;
     }
     const failures: unknown[] = [];
     const attempted = new Set<string>();
     const due = (id: string) =>
+      (onlyId === undefined || id === onlyId) &&
       !attempted.has(id) &&
-      (everything ||
+      (explicit ||
         (!this.saving.has(id) &&
           (this.failing.get(id)?.retryAt ?? 0) <= Date.now()));
     try {
@@ -623,22 +633,31 @@ export class SessionHistoryStore {
     for (;;) {
       const batch = Array.from(this.dirty.entries()).filter(([id]) => due(id));
       if (batch.length === 0) break;
-      await Promise.all(
-        batch.map(async ([id, entry]) => {
-          attempted.add(id);
-          if (this.deleted.has(id)) return;
-          try {
-            await this.writeQueued(id, entry);
-          } catch (error) {
-            failures.push(error);
-          }
-        })
-      );
+      const writes = batch.map(async ([id, entry]) => {
+        attempted.add(id);
+        if (this.deleted.has(id)) return;
+        try {
+          await this.writeQueued(id, entry);
+        } catch (error) {
+          failures.push(error);
+        }
+      });
+      // This batch can consume an earlier timer while another Session is
+      // backing off. Restore that wakeup before waiting on any writes.
+      this.schedulePending();
+      await Promise.all(writes);
       // A Session saved in this pass may have produced more output since.
       for (const id of attempted) {
         if (!this.failing.has(id)) attempted.delete(id);
       }
     }
+    this.schedulePending();
+    if (failures.length > 0) {
+      throw new SessionHistoryFlushError(failures.length, failures[0]);
+    }
+  }
+
+  private schedulePending(): void {
     const retryAt = Math.min(
       ...Array.from(this.dirty.keys(), id =>
         this.saving.has(id) ? Infinity : (this.failing.get(id)?.retryAt ?? 0)
@@ -646,9 +665,6 @@ export class SessionHistoryStore {
     );
     if (Number.isFinite(retryAt)) {
       this.schedule(Math.max(this.flushDelayMs, retryAt - Date.now()));
-    }
-    if (failures.length > 0) {
-      throw new SessionHistoryFlushError(failures.length, failures[0]);
     }
   }
 
@@ -661,6 +677,8 @@ export class SessionHistoryStore {
       try {
         await this.persist(id, entry);
         if (this.dirty.get(id) === entry) this.dirty.delete(id);
+        // The timer for fresh output may have fired during this append.
+        else if (this.dirty.has(id)) this.schedule(this.flushDelayMs);
         this.damaged.delete(id);
         this.saveSucceeded(id);
       } catch (error) {
@@ -686,13 +704,13 @@ export class SessionHistoryStore {
         attempt: attempts,
       });
     }
-    this.failing.set(id, {
-      attempts,
-      code,
-      retryAt:
-        Date.now() +
-        Math.min(RETRY_CAP_MS, RETRY_BASE_MS * 2 ** Math.min(attempts - 1, 16)),
-    });
+    const delay = Math.min(
+      RETRY_CAP_MS,
+      RETRY_BASE_MS * 2 ** Math.min(attempts - 1, 16)
+    );
+    this.failing.set(id, { attempts, code, retryAt: Date.now() + delay });
+    // A peer in this batch might never finish. Arm this retry now.
+    this.schedule(delay);
   }
 
   private saveSucceeded(id: string): void {

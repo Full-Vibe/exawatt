@@ -2,6 +2,7 @@ import type {
   AgentSourceScope,
   BridgeInvoke,
   BridgeSubscribe,
+  DesktopBridgeArgs,
   DesktopBridgeResult,
   HoldsFunction,
 } from './channels';
@@ -149,10 +150,11 @@ interface DesktopPtyApi {
   reportPaint: BridgeInvoke<'pty:report-paint'>;
   kill: BridgeInvoke<'pty:kill'>;
   /** One-stroke close (D24): stop, await death, forget the runtime record.
-   *  `discard` also sheds retained history (never-started Sessions). */
+   *  `discard` also sheds retained history (never-started Sessions).
+   *  A discard retry cannot stop a replacement process. */
   closeSession: (
     durableSessionId: string,
-    discard?: boolean
+    discard?: DesktopBridgeArgs<'pty:close-session'>[1]
   ) => Promise<DesktopBridgeResult<'pty:close-session'>>;
   /** Soft-closes a STOPPED Session into the Recently-closed ledger (D23);
    *  history survives until the ledger reaps it. */
