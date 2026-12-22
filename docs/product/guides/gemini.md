@@ -28,6 +28,22 @@ you to sign in, choose **Sign in to Google in Antigravity**. A Shell tab opens
 running `agy`: finish its first-run steps, sign in with Google in your
 browser, then choose **Recheck**.
 
+You can also sign in from Terminal before you open Exawatt. Antigravity CLI
+1.5.28 (December 10, 2026) added a login command, and Google's sign-in docs
+cover it as of December 22, 2026. Run it, finish in your browser, then choose
+**Recheck** in Exawatt:
+
+```sh
+agy login
+```
+
+`agy login --status` exits 0 when you're signed in and 1 when you aren't. If
+your CLI doesn't know the command, run `agy update` first
+([Google's sign-in docs](https://antigravity.google/docs/install/),
+[1.5.28 release notes](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.28)).
+Recheck asks Antigravity for your models, which works only once you're signed
+in.
+
 Google's terms don't cover third-party launchers on consumer plans. Exawatt
 runs your own `agy` with your own Google sign-in
 ([Google's FAQ](https://antigravity.google/docs/faq/)).
