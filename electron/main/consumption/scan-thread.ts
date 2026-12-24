@@ -42,7 +42,7 @@ const PASS_THREAD_ENTRY = path.join(
  * could not load, threw, ran out of memory, exited) ends it here with the
  * reason, so the service never waits on a pass that is gone. What it posted
  * before that is delivered first: Node drains the port before it reports the
- * exit.
+ * exit, which is why the exit ends the stream and a throw does not.
  */
 export function launchPassThread(
   request: ConsumptionPassRequest,
@@ -62,9 +62,14 @@ export function launchPassThread(
   // A result that could not cross is a result lost, and the watermark behind
   // it would certify samples main never saw. Nothing after it may be merged.
   worker.on('messageerror', error => died(consumptionPassFailure(error)));
-  worker.on('error', error => died(consumptionPassFailure(error)));
+  // A throw arrives on another channel than the results and can overtake them,
+  // so it only names the failure; the exit that follows it ends the stream.
+  let thrown: ConsumptionPassFailure | null = null;
+  worker.on('error', error => {
+    thrown = consumptionPassFailure(error);
+  });
   worker.on('exit', code =>
-    died({ name: 'UsageScanThreadExit', code: String(code) })
+    died(thrown ?? { name: 'UsageScanThreadExit', code: String(code) })
   );
   return {
     onMessage: listener => {

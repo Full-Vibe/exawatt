@@ -8,6 +8,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { Worker } from 'worker_threads';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NodeConsumptionFileSystem } from '@exawatt/core/server';
 import type {
@@ -1113,6 +1114,43 @@ describe('the pass thread', () => {
       expect(reads.has(done)).toBe(false);
     }
   );
+
+  it('a throw that overtakes results already posted does not cut them off', async () => {
+    // Node reports a throw on another channel than the results, so it can
+    // arrive first when main is busy. The events are delivered in that order
+    // here, on a real thread that is only waiting.
+    const waiting = await threadRunning("port.on('message', () => {});");
+    const listening = vi.spyOn(Worker.prototype, 'on');
+    let thread: Worker;
+    let pass: ReturnType<typeof waiting>;
+    try {
+      pass = waiting({
+        claudeRoot,
+        codexRoot,
+        grokRoot: path.join(root, 'grok-sessions'),
+        watermarks: {},
+        reread: [],
+        maxChunkBytes: 64,
+      });
+      thread = listening.mock.contexts[0] as Worker;
+    } finally {
+      listening.mockRestore();
+    }
+    const received: ConsumptionPassMessage[] = [];
+    pass.onMessage(message => received.push(message));
+    const result: ConsumptionPassMessage = {
+      kind: 'file-scanned',
+      mark: { path: 'posted', size: 0, mtimeMs: 0, consumedBytes: 0 },
+    };
+    thread.emit('error', new TypeError('/a/path'));
+    thread.emit('message', result);
+    thread.emit('exit', 1);
+    pass.close();
+    expect(received).toEqual([
+      result,
+      { kind: 'end', sources: [], failure: { name: 'TypeError' } },
+    ]);
+  });
 
   it('disposing mid-pass asks the thread to stop and waits for it', async () => {
     // Ends only when told to: without the cancel, `dispose` never resolves.
