@@ -5,7 +5,7 @@
 This inventory records the declared distribution basis for 805 third-party
 package versions in the current macOS pnpm dependency graph. Platform binary
 families use a `<platform>` placeholder so the same policy is checkable on Linux.
-Lockfile SHA-256: `c5dafa314f72bb10ee6b0acfbfe49982d3531e44ebf890c042e9e8485235a4aa`.
+Lockfile SHA-256: `9d911c12c7bc8384ca092be6c816e2c685f5a8830cbda59f18706f072ac62b27`.
 
 Regenerate it on macOS
 with `pnpm licenses:generate`; `pnpm licenses:check` fails when the graph,
@@ -714,9 +714,9 @@ license texts that need special handling are preserved under
 | saxes                                    | 6.0.0         | ISC                     |
 | scheduler                                | 0.27.0        | MIT                     |
 | semver                                   | 5.7.2         | ISC                     |
-| semver                                   | 6.3.1         | ISC                     |
+| semver                                   | 6.3.2         | ISC                     |
 | semver                                   | 7.7.3         | ISC                     |
-| semver                                   | 7.8.5         | ISC                     |
+| semver                                   | 7.8.6         | ISC                     |
 | semver-compare                           | 1.0.0         | MIT                     |
 | serialize-error                          | 7.0.1         | MIT                     |
 | set-function-length                      | 1.2.2         | MIT                     |
